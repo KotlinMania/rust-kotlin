@@ -367,7 +367,7 @@ class SingleFileTranslationTypesAndLoweringTest {
             ).text
         assertContains(kotlin, "import io.github.kotlinmania.rustlang.core.ffi.CFnPtr")
         assertContains(kotlin, "public var saHandler: CFnPtr? = null")
-        assertContains(kotlin, "handler.rawAddress.toInt()")
+        assertContains(kotlin, "handler.rawAddress.toUsize()")
     }
 
     @Test fun foldNoneIdentityClosureLowersToLastOrNullWithoutNothingMismatch() {
@@ -435,7 +435,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                     finalClasses = true,
                 ),
             ).text
-        assertContains(kt, "PrimitiveLayouts.U64).readNative(addr)")
+        assertContains(kt, "PrimitiveLayouts.USIZE).readNative(addr)")
         assertContains(kt, "PrimitiveArrayLayouts.uByteArray(8)).readNative(addr + 8L)")
         assertContains(kt, ".writeNative(addr + 8L, value.name)")
         assertContains(kt, "public val TYPE_LAYOUT: StructTypeLayout<SmallBuf> =")
@@ -612,7 +612,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         kotlin.test.assertTrue(valIdx in 0..<mapIdx, "Expected local class Value before CapturesDebugMap:\n$loweredKt")
         assertContains(loweredKt, "this.field0")
         assertFalse(loweredKt.contains("Result.failure"), loweredKt)
-        assertContains(loweredKt, "public open fun extract(n: Int): Int")
+        assertContains(loweredKt, "public open fun extract(n: Usize): Usize")
         assertContains(loweredKt, "check(n == this.items.len())")
         assertContains(loweredKt, "matches: MutableList<Boolean>")
         assertContains(loweredKt, "pat: String")
@@ -1082,7 +1082,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertFalse(kt.contains("?: ."), "or_else(top_level_fn) should not emit stray dot:\n$kt")
         assertContains(kt, "?: fallbackFn()")
         assertFalse(kt.contains("::parse<"), "Callable reference must not carry type args:\n$kt")
-        assertContains(kt, ".toIntOrNull()")
+        assertContains(kt, ".toULongOrNull()?.toUsize()")
         assertFalse(kt.contains("0b11111111.0f"), "Binary int coerced to Float must not get .0f suffix:\n$kt")
         assertFalse(kt.contains("0xFF.0"), "Hex int coerced to Float/Double must not get .0/.0f suffix:\n$kt")
         assertContains(kt, "(0xFF).toFloat()")
@@ -1407,10 +1407,10 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(solarishKt, "speed.toULong()")
 
         val freebsd11Kt = renderSingleKotlinFile(freebsd11Mod, ctx("unix/freebsd/freebsd11/mod.rs", "io.github.kotlinmania.libc.unix.freebsd.freebsd11")).text
-        assertContains(freebsd11Kt, "(PrimitiveLayouts.I64).readNative(")
+        assertContains(freebsd11Kt, "(PrimitiveLayouts.ISIZE).readNative(")
 
         val openbsdKt = renderSingleKotlinFile(openbsdMod, ctx("unix/openbsd/mod.rs", "io.github.kotlinmania.libc.unix.openbsd")).text
-        assertContains(openbsdKt, "1uL shl")
+        assertContains(openbsdKt, "1u.toUsize() shl MAX_PAGE_SHIFT.toInt()")
         assert(!openbsdKt.contains("import io.github.kotlinmania.mem.")) { "Unexpected io.github.kotlinmania.mem import:\n$openbsdKt" }
 
         val ntoKt = renderSingleKotlinFile(ntoMod, ctx("unix/nto/mod.rs", "io.github.kotlinmania.libc.unix.nto")).text
@@ -1531,7 +1531,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                 freebsd11Mod,
                 ctx("unix/freebsd/freebsd11/mod.rs", "io.github.kotlinmania.libc.unix.freebsd.freebsd11"),
             ).text
-        assertContains(freebsd11Kt, "(TDNAMLEN + 1)")
+        assertContains(freebsd11Kt, "(TDNAMLEN + 1u)")
         assert(!freebsd11Kt.contains("TDNAMLEN + 1uL")) { "Unexpected 1uL for Int const:\n$freebsd11Kt" }
 
         val uclibcKt =
@@ -1540,7 +1540,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                 ctx("unix/uclibc/mod.rs", "io.github.kotlinmania.libc.unix.uclibc"),
             ).text
         assertContains(uclibcKt, "constPtrFromRustCast(this)")
-        assertContains(uclibcKt, "(sizeOf<ULong>(typeLayoutT = PrimitiveLayouts.U64) * 8).toULong()")
+        assertContains(uclibcKt, "(sizeOf<ULong>(typeLayoutT = PrimitiveLayouts.U64) * 8u).toULong()")
     }
 
     @Test
@@ -1814,7 +1814,7 @@ class SingleFileTranslationTypesAndLoweringTest {
             pub const CDTRCTS: u32 = 4;
             pub const CHWFLOW: u32 = (MDMBUF | CRTSCTS as u32) | CDTRCTS;
             pub const MAX_PAGE_SHIFT: usize = 12;
-            pub const PTHREAD_STACK_MIN: u64 = 1usize << MAX_PAGE_SHIFT;
+            pub const PTHREAD_STACK_MIN: usize = 1usize << MAX_PAGE_SHIFT;
             """.trimIndent()
         val vxKt =
             renderSingleKotlinFile(
@@ -1828,7 +1828,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(vxKt, "PrimitiveArrayLayouts.uByteArray(SIZEOF_LOCK)")
+        assertContains(vxKt, "PrimitiveArrayLayouts.uByteArray(SIZEOF_LOCK.toIndex())")
         assert(!vxKt.contains("PrimitiveArrayLayouts.uByteArray((SIZEOF_LOCK).toInt())")) { "Unexpected redundant .toInt() on SIZEOF_LOCK:\n$vxKt" }
         assert(!vxKt.contains("Nfsstat.NfserrWflush.value.toInt()")) { "Unexpected redundant .value.toInt():\n$vxKt" }
         assert(!vxKt.contains("cmsgAlign(n).toInt()")) { "Unexpected redundant cmsgAlign(n).toInt():\n$vxKt" }

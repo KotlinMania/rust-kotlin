@@ -565,7 +565,11 @@ internal data class ExternalCrateAbiMetadata(
 )
 
 /** The Kotlin integers that the library's names for C's are. */
-private val C_NUMBER_TYPES: Map<String, String> = mapOf("SizeT" to "ULong", "SsizeT" to "Long", "CInt" to "Int", "CUint" to "UInt")
+private val C_NUMBER_TYPES: Map<String, String> = mapOf("SizeT" to "Usize", "SsizeT" to "Isize", "CInt" to "Int", "CUint" to "UInt")
+
+/** What a `usize` or an `isize` starts as, and its kind. */
+private val USIZE_ZERO: Pair<String?, String?> = "0u.toUsize()" to "USIZE"
+private val ISIZE_ZERO: Pair<String?, String?> = "0.toIsize()" to "ISIZE"
 
 private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
     wordSet(
@@ -1456,7 +1460,7 @@ private class CrateAbiSessionScanner(
                         } else {
                             when (val kind = resolveTokenTypeScalarKind(decl.typeTokens, decl.subpkg)) {
                                 "BOOL" -> "${decl.fieldKtName}:BOOL:DIRECT_CTOR"
-                                "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "F32", "F64" ->
+                                "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "ISIZE", "USIZE", "F32", "F64" ->
                                     "${decl.fieldKtName}:$kind:DIRECT_CTOR"
                                 else -> {
                                     // A newtype over a fixed array has no scalar to cross as; taken by reference
@@ -1650,43 +1654,13 @@ private class CrateAbiSessionScanner(
         when (leaf) {
             "c_long" -> if (ptrWidth == 64 && !isWindows) "0L" to "I64" else "0" to "I32"
             "c_ulong" -> if (ptrWidth == 64 && !isWindows) "0uL" to "U64" else "0u" to "U32"
-            "isize" ->
-                if (rawAbiMode || isCPointerWidthSignedTypeName(ownerKtName) || ownerKtName in ffiReferencedIdents) {
-                    when (ptrWidth) {
-                        64 -> "0L" to "I64"
-                        16 -> "0" to "I16"
-                        else -> "0" to "I32"
-                    }
-                } else {
-                    "0" to "I32"
-                }
-            "usize" ->
-                if (rawAbiMode || isCPointerWidthUnsignedTypeName(ownerKtName) || ownerKtName in ffiReferencedIdents) {
-                    when (ptrWidth) {
-                        64 -> "0uL" to "U64"
-                        16 -> "0u" to "U16"
-                        else -> "0u" to "U32"
-                    }
-                } else {
-                    "0" to "I32"
-                }
+            "isize" -> ISIZE_ZERO
+            "usize" -> USIZE_ZERO
             "bool" -> "false" to null
             "()" -> "Unit" to null
             else -> {
-                if (isCPointerWidthSignedTypeName(leaf)) {
-                    return when (ptrWidth) {
-                        64 -> "0L" to "I64"
-                        16 -> "0" to "I16"
-                        else -> "0" to "I32"
-                    }
-                }
-                if (isCPointerWidthUnsignedTypeName(leaf)) {
-                    return when (ptrWidth) {
-                        64 -> "0uL" to "U64"
-                        16 -> "0u" to "U16"
-                        else -> "0u" to "U32"
-                    }
-                }
+                if (isCPointerWidthSignedTypeName(leaf)) return ISIZE_ZERO
+                if (isCPointerWidthUnsignedTypeName(leaf)) return USIZE_ZERO
                 val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf]
                 val desc = kind?.let(SCANNER_SCALAR_DESCRIPTORS_BY_KIND::get)
                 if (desc != null) desc.defaultExpr to desc.kind else null to null
@@ -2209,6 +2183,8 @@ private class CrateAbiSessionScanner(
         }
     }
 
+    private fun pointerSizedKotlinType(signed: Boolean): String = if (signed) "Isize" else "Usize"
+
     private fun extractAssocSelfKeys(unwrappedSelf: SynType): List<String> =
         when (unwrappedSelf) {
             is SynType.Tuple ->
@@ -2235,8 +2211,8 @@ private class CrateAbiSessionScanner(
                         "u32" -> listOf("UInt")
                         "i64" -> listOf("Long")
                         "u64" -> listOf("ULong")
-                        "isize" -> listOf(if (ptrWidth == 64) "Long" else "Int")
-                        "usize" -> listOf(if (ptrWidth == 64) "ULong" else "UInt")
+                        "isize" -> listOf(pointerSizedKotlinType(signed = true))
+                        "usize" -> listOf(pointerSizedKotlinType(signed = false))
                         "f32" -> listOf("Float")
                         "f64" -> listOf("Double")
                         "char" -> listOf("Char")
@@ -2275,8 +2251,8 @@ private class CrateAbiSessionScanner(
             "u32" -> "UInt" to null
             "i64" -> "Long" to null
             "u64" -> "ULong" to null
-            "isize" -> (if (ptrWidth == 64) "Long" else "Int") to null
-            "usize" -> (if (ptrWidth == 64) "ULong" else "UInt") to null
+            "isize" -> pointerSizedKotlinType(signed = true) to null
+            "usize" -> pointerSizedKotlinType(signed = false) to null
             "f32" -> "Float" to null
             "f64" -> "Double" to null
             "char" -> "Char" to null
@@ -4061,10 +4037,9 @@ private class CrateAbiSessionScanner(
         val pathIdents = cursor.extractLeadingPathIdents(0).first
         val leaf = cursor.simplePathLeafIdent() ?: return null
         if ((0 until cursor.size).any { cursor.punctCharAt(it) == '<' }) return null
-        val useTargetPointerWidth = rawAbiMode || insideExternBlock
         when (leaf) {
-            "isize" -> return if (useTargetPointerWidth && ptrWidth == 64) "I64" else "I32"
-            "usize" -> return if (useTargetPointerWidth) (if (ptrWidth == 64) "U64" else "U32") else "I32"
+            "isize" -> return "ISIZE"
+            "usize" -> return "USIZE"
         }
         (SCANNER_RUST_TO_SCALAR_KIND[leaf] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf])?.let { return it }
         val ktIdent = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
@@ -4301,7 +4276,7 @@ private class CrateAbiSessionScanner(
                     "I64" -> pName
                     "F32" -> "($pName.toRawBits().toLong() and 0xFFFF_FFFFL)"
                     "F64" -> "$pName.toRawBits()"
-                    "I8", "U8", "I16", "U16", "I32", "U32", "U64" -> "$pName.toLong()"
+                    "I8", "U8", "I16", "U16", "I32", "U32", "U64", "ISIZE", "USIZE" -> "$pName.toLong()"
                     else -> {
                         val leaf = RustTokenCursor(paramTokens).simplePathLeafIdent()
                         val ktIdent = leaf?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = rawAbiMode) }
@@ -4564,8 +4539,10 @@ private class CrateAbiSessionScanner(
 internal fun lexScannerTokens(sourceText: String): List<TokenTree> =
     scannerTokensCache.getOrPut(sourceText) { lexRustTokenTrees(sourceText) }
 
-private fun scalarKindSizeAndAlign(kind: String): Pair<Int, Int>? =
-    SCANNER_SCALAR_DESCRIPTORS_BY_KIND[kind]?.sizeAlign
+private fun scalarKindSizeAndAlign(kind: String): Pair<Int, Int>? {
+    if (kind == "ISIZE" || kind == "USIZE") return (TranslationSession.cfgTargetProfile.pointerWidth / 8).let { it to it }
+    return SCANNER_SCALAR_DESCRIPTORS_BY_KIND[kind]?.sizeAlign
+}
 
 private fun parseArrayLenIntFromTokens(lenTokens: List<TokenTree>): Int? =
     lenTokens.singleOrNull()?.let { RustTokenCursor(listOf(it)).intLiteralAt(0) }
@@ -4597,6 +4574,7 @@ private fun appendLittleEndianByteWrites(
         "I32", "U32" -> appendShiftedBytes(4, "$valueExpr.toInt()")
         "F32" -> appendShiftedBytes(4, "$valueExpr.toRawBits()")
         "I64", "U64" -> appendShiftedBytes(8, "$valueExpr.toLong()")
+        "ISIZE", "USIZE" -> appendShiftedBytes(TranslationSession.cfgTargetProfile.pointerWidth / 8, "$valueExpr.toLong()")
         "F64" -> appendShiftedBytes(8, "$valueExpr.toRawBits()")
         "I128", "U128" -> stmtsOut += "$valueExpr.toLeBytes().asByteArray().copyInto($bufVar, destinationOffset = $baseOffset)"
         else -> return false
@@ -4652,6 +4630,8 @@ private fun packScalarBitsToLong(valueExpr: String, kind: String, bitOffset: Int
         when (kind) {
             "I64" -> valueExpr
             "U64" -> "$valueExpr.toLong()"
+            "ISIZE", "USIZE" ->
+                if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "$valueExpr.toLong()" else "($valueExpr.toLong() and 0xFFFF_FFFFL)"
             "F64" -> "$valueExpr.toRawBits()"
             "F32" -> "($valueExpr.toRawBits().toLong() and 0xFFFF_FFFFL)"
             "I32", "U32" -> "($valueExpr.toLong() and 0xFFFF_FFFFL)"
@@ -4702,6 +4682,8 @@ private fun coerceRawLongToScalarKind(rawLongExpr: String, kind: String, boolMas
         "U32" -> "$rawLongExpr.toUInt()"
         "I64" -> rawLongExpr
         "U64" -> "$rawLongExpr.toULong()"
+        "ISIZE" -> "$rawLongExpr.toIsize()"
+        "USIZE" -> "$rawLongExpr.toUsize()"
         "F32" -> "Float.fromBits($rawLongExpr.toInt())"
         "F64" -> "Double.fromBits($rawLongExpr)"
         "BOOL" -> "(($rawLongExpr and $boolMask) != 0L)"
@@ -4978,7 +4960,15 @@ private fun renderScannerConstOrStaticTypeQuick(
                 "u16" -> "UShortArray"
                 "i16" -> "ShortArray"
                 "u32" -> "UIntArray"
-                "i32", "isize", "usize" -> "IntArray"
+                "i32" -> "IntArray"
+                "isize", "usize" ->
+                    if (rawAbiMode) {
+                        "IntArray"
+                    } else if (elemRaw == "usize") {
+                        "List<Usize>"
+                    } else {
+                        "List<Isize>"
+                    }
                 "u64" -> "ULongArray"
                 "i64" -> "LongArray"
                 "f32" -> "FloatArray"

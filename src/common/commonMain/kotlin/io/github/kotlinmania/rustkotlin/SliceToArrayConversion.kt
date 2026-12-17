@@ -206,7 +206,7 @@ internal fun KotlinJ2KEmitter.sliceConversionTarget(type: SynType, selfTypeName:
     val isMutableBorrow = (unwrapSynType(type) as? SynType.Reference)?.mutability != null
     val declared = declaredArray(type)
     if (declared != null) {
-        val length = renderTypedNumericInitializer(declared.len, NumericKind.I32, "", selfTypeName)
+        val length = renderKotlinBound(declared.len, "", selfTypeName)
         return SliceConversionTarget(arrayTypeOf(declared.elem, isMutableBorrow, selfTypeName), length)
     }
     val array = crateArrayTypes()?.resolve(type, null) ?: return null
@@ -406,8 +406,8 @@ private fun KotlinJ2KEmitter.isRangeOfLength(expr: Expr, length: String, selfTyp
     val place = (if (source is Expr.Reference) unwrapParenOrGroupExpr(source.expr) else source) as? Expr.Index ?: return false
     val range = unwrapParenOrGroupExpr(place.index) as? Expr.Range ?: return false
     if (range.limits is RangeLimits.Closed) return false
-    val end = range.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, "", selfTypeName) } ?: return false
-    val start = range.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, "", selfTypeName) } ?: "0"
+    val end = range.end?.let { renderKotlinBound(it, "", selfTypeName) } ?: return false
+    val start = range.start?.let { renderKotlinBound(it, "", selfTypeName) } ?: "0"
     if (start == "0") return end == length
     val bounds = listOf(start, end, length).map { it.toLongOrNull() ?: return false }
     return bounds[1] - bounds[0] == bounds[2]

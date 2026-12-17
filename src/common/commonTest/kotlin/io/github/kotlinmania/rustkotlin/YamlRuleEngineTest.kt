@@ -126,7 +126,7 @@ class YamlRuleEngineTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.writeBytes")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.offsetFrom")
         assertContains(kt, "!ptr.isNull()")
-        assertContains(kt, "ptr.writeBytes(0.toUByte(), 4, PrimitiveLayouts.U32)")
+        assertContains(kt, "ptr.writeBytes(0.toUByte(), 4u.toUsize(), PrimitiveLayouts.U32)")
         assertContains(kt, "ptr.offsetFrom((other).asConstPtr(), PrimitiveLayouts.U32)")
         assertContains(kt, "if (cond) 10 else 20")
         assertContains(kt, "(bits).toRawBits().toUInt()")
@@ -165,7 +165,7 @@ class YamlRuleEngineTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource, FileHeaderContext(packageName = "sample.wave2")).text
-        assertContains(kt, "Vec.withCapacity<Int>(4, PrimitiveLayouts.I32)")
+        assertContains(kt, "Vec.withCapacity<Int>(4u.toUsize(), PrimitiveLayouts.I32)")
         assertContains(kt, "val boxed = 7")
         assertContains(kt, "items.push(boxed)")
         assertContains(kt, "val cow: String = text")
@@ -177,7 +177,7 @@ class YamlRuleEngineTest {
         assertContains(kt, "1.1920929E-7f")
         assertContains(kt, "32u")
         assertContains(kt, "opt?.let({ v -> v + 1 }) ?: 0")
-        assertContains(kt, "minOf(mapped, items.len())")
+        assertContains(kt, "minOf(mapped, items.len().toInt())")
     }
 
     @Test
@@ -237,7 +237,7 @@ class YamlRuleEngineTest {
                     when (srcFile.name) {
                         "type-and-method-patterns.yml" ->
                             original.replace(
-                                "replace: \"Vec.withCapacity{turbofish}({arg0I32})\"",
+                                "replace: \"Vec.withCapacity{turbofish}({arg0Usize})\"",
                                 "replace: \"CustomVecPool.allocate({arg0})\"",
                             )
                         "paths-consts-and-c-abi.yml" ->
@@ -270,7 +270,7 @@ class YamlRuleEngineTest {
                     renderSingleKotlinFile(rustSnippet, FileHeaderContext(packageName = "sample.custom")).text
                 }
             assertContains(customRendered, "CustomPanic.todoAbort()")
-            assertContains(customRendered, "CustomVecPool.allocate(16)")
+            assertContains(customRendered, "CustomVecPool.allocate(16u.toUsize())")
             assertContains(customRendered, "CustomMath.TAU_CONST")
 
             val inputRs = KmPath("$customDir/probe.rs")
@@ -287,12 +287,12 @@ class YamlRuleEngineTest {
             )
             val cliKt = SystemFileSystem.readString(outputKt)
             assertContains(cliKt, "CustomPanic.todoAbort()")
-            assertContains(cliKt, "CustomVecPool.allocate(16)")
+            assertContains(cliKt, "CustomVecPool.allocate(16u.toUsize())")
             assertContains(cliKt, "CustomMath.TAU_CONST")
 
             val restoredDefault = renderSingleKotlinFile(rustSnippet, FileHeaderContext(packageName = "sample.restored")).text
             assertContains(restoredDefault, "error(\"unsupported\")")
-            assertContains(restoredDefault, "Vec.withCapacity<Int>(16, PrimitiveLayouts.I32)")
+            assertContains(restoredDefault, "Vec.withCapacity<Int>(16u.toUsize(), PrimitiveLayouts.I32)")
             assertContains(restoredDefault, "import io.github.kotlinmania.rustlang.core.num.f64.TAU")
             assertContains(restoredDefault, "return TAU")
         } finally {

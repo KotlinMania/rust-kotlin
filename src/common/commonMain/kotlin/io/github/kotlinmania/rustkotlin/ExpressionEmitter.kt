@@ -326,7 +326,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
     if (expressionTypes?.isLentToGrow(expr) == true) renderGrowingVec(expr, indent, selfTypeName)?.let { return it }
     val copied = currentCopiedRead?.takeIf { it.source === expr }
     if (copied != null) currentCopiedRead = null
-    val rendered = withUsizeFloor(expr, renderExprForm(expr, indent, selfTypeName), selfTypeName)
+    val rendered = renderExprForm(expr, indent, selfTypeName)
     return if (copied == null) rendered else copyReadValue(expr, rendered, copied.isWritten, selfTypeName)
 }
 
@@ -442,8 +442,8 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
             }
         }
         is Expr.Await -> renderExpr(expr.base, indent, selfTypeName)
-        is Expr.Cast -> renderWidestUsize(expr) ?: renderExprCast(expr, indent, selfTypeName)
-        is Expr.Call -> renderWidestUsize(expr) ?: renderExprCall(expr, indent, selfTypeName)
+        is Expr.Cast -> renderExprCast(expr, indent, selfTypeName)
+        is Expr.Call -> renderExprCall(expr, indent, selfTypeName)
         is Expr.MethodCall -> renderExprMethodCall(expr, indent, selfTypeName)
         is Expr.Field -> {
             if (currentHeldArrays.isNotEmpty()) currentHeldArrays[keyOf(expr)]?.let { return it }
@@ -529,8 +529,8 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                 val indexExpr = expr.index
                 val isVecBase = isMutableVecExpr(expr.expr, base, selfTypeName) || (asRefInnerBaseTy ?: rawBaseTy)?.asKotlinRenderedType()?.simpleName == "Vec"
                 if (indexExpr is Expr.Range) {
-                    val start = indexExpr.start?.let { renderExpr(it, indent, selfTypeName) }
-                    val end = indexExpr.end?.let { renderExpr(it, indent, selfTypeName) }
+                    val start = indexExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
+                    val end = indexExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
                     val op =
                         when (indexExpr.limits) {
                             is RangeLimits.HalfOpen -> " until "
@@ -542,7 +542,7 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                             val startIdx = start ?: "0"
                             val endExcl =
                                 when {
-                                    end == null -> "($base).len()"
+                                    end == null -> if (headerContext.rawAbiMode) "($base).len()" else "($base).len().toIndex()"
                                     indexExpr.limits is RangeLimits.Closed -> "(($end) + 1)"
                                     else -> end
                                 }
@@ -594,10 +594,12 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         }
                     }
                 } else {
-                    val idx = renderExpr(indexExpr, indent, selfTypeName)
                     val idxRenderedTy = inferExprRenderedType(indexExpr, selfTypeName)?.removeSuffix("?")?.trim()
                     val baseTyForIdx = asRefInnerBaseTy ?: rawBaseTy
-                    if (idxRenderedTy == "IntRange") {
+                    if (idxRenderedTy == "IntRange" || idxRenderedTy == "UsizeRange") {
+                        val range = renderExpr(indexExpr, indent, selfTypeName)
+                        val idx =
+                            if (idxRenderedTy == "IntRange") range else "${atomicRecvExpr(indexExpr, range)}.let { it.start.toIndex()..it.endInclusive.toIndex() }"
                         val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
                         when {
                             isVecBase -> "$baseAtom.asSlice().slice($idx)"
@@ -607,14 +609,9 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         }
                     } else if (isVecBase) {
                         val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
-                        val idxNorm =
-                            if (inferExprNumericKind(indexExpr, selfTypeName).let { it != null && it != NumericKind.I32 }) {
-                                normalizeArrayLengthToIntExpr(idx, indexExpr, selfTypeName)
-                            } else {
-                                idx
-                            }
-                        "$baseAtom.get($idxNorm)"
+                        "$baseAtom.get(${renderVecIndex(indexExpr, indent, selfTypeName)})"
                     } else {
+                        val idx = renderIndexOf(indexExpr, baseTyForIdx, indent, selfTypeName)
                         val ownerBase = baseTyForIdx?.headKotlinTypePath()?.simpleKotlinTypeName()
                         val hasExplicitIndexMethod =
                             ownerBase != null &&
@@ -738,7 +735,7 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                 1 -> renderExpr(elems[0], indent, selfTypeName)
                 2 -> "$pairCtor(${renderTupleElem(0)}, ${renderTupleElem(1)})"
                 3 -> "$tripleCtor(${renderTupleElem(0)}, ${renderTupleElem(1)}, ${renderTupleElem(2)})"
-                else -> "listOf(${elems.joinToString(", ") { renderExpr(it, indent, selfTypeName) }})"
+                else -> "listOf(${elems.joinToString(", ") { renderUntypedElement(it, indent, selfTypeName) }})"
             }
         }
         is Expr.Array -> renderArrayOrRepeatExpr(expr, expr.elems.toList(), null, indent, selfTypeName)
@@ -910,12 +907,16 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         NumericKind.I8 -> "0.toByte()"
                         NumericKind.I16 -> "0.toShort()"
                         NumericKind.I64, NumericKind.I128 -> "0L"
+                        NumericKind.USIZE -> "0u.toUsize()"
+                        NumericKind.ISIZE -> "0.toIsize()"
                         else -> "0"
                     }
                 val openRange = (expectedRenderedType(expr) ?: currentExpectedParseTargetType).takeIf { end == null }?.headKotlinTypePath()?.takeIf { it.simpleKotlinTypeName() == "RangeFrom" }
                 when {
                     start != null && end != null -> "$start$op$end"
                     start != null && openRange != null -> "$openRange($start)"
+                    start != null && (startKind == NumericKind.USIZE || startKind == NumericKind.ISIZE) ->
+                        "$start..${numericKindToPureTypeName(startKind)}.MAX"
                     start != null -> "$start${op}Int.MAX_VALUE"
                     end != null -> "$zeroForEnd$op$end"
                     else -> "0 until 0"
@@ -1320,7 +1321,7 @@ private fun KotlinJ2KEmitter.constArgumentsOf(path: Path, ctorBase: String, inde
             .toList()
             .filterIsInstance<GenericParam.ConstParam>()
             .map { rustValueIdentToKotlin(it.ident.cleanIdent()) }
-    return names.zip(values).map { (name, value) -> "$name = ${renderExpr(value.expr, indent, selfTypeName)}" }
+    return names.zip(values).map { (name, value) -> "$name = ${renderConstArgument(value.expr, indent, selfTypeName)}" }
 }
 
 /** The list that [value] becomes in a field of the type parameter [parameter] of [literal], which its functions only convert to a slice. */

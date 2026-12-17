@@ -37,8 +37,8 @@ class MachineWordMethodTranslationTest {
             """.trimIndent()
         val header = FileHeaderContext(rawAbiMode = true, cfgTargetProfile = CfgTargetProfile(pointerWidth = 64))
         val output = translateRustSourceToKotlin(recognizeRust(source), header)
-        assertContains(output, "id: ULong")
-        assertContains(output, "fun new(id: ULong)")
+        assertContains(output, "id: Usize")
+        assertContains(output, "fun new(id: Usize)")
         assertFalse(output.contains("fun new(id: Int)"))
     }
 }

@@ -639,7 +639,7 @@ private class MethodCallLoweringContext(
         when {
             ownedStringGuardPointee != null -> "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.value"
             asRefForwardingTargetTy != null -> "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.asRef()"
-            else -> dereferencedReceiver
+            else -> emitter.iteratedRange(effectiveReceiverExpr, initialRecvTyForAsRef, rawMethod, dereferencedReceiver)
         }
 
     val coreNs: String
@@ -796,7 +796,7 @@ private class MethodCallLoweringContext(
                     val renderedArgs = mutableListOf<String>()
                     for (ga in tf.args.toList()) {
                         when (ga) {
-                            is GenericArgument.ConstArg -> explicitMethodConstArgs += emitter.renderExpr(ga.expr, indent, selfTypeName)
+                            is GenericArgument.ConstArg -> explicitMethodConstArgs += emitter.renderConstArgument(ga.expr, indent, selfTypeName)
                             is GenericArgument.TypeArg -> {
                                 emitter.runtimeConstTypeArgument(ga)?.let { explicitMethodConstArgs += it }
                                 val unwrappedMacro = unwrapSynType(ga.type) as? SynType.Macro
@@ -855,6 +855,9 @@ private class MethodCallLoweringContext(
             } else {
                 null
             }
+        if (rawMethod == "clamp" && recvNumericKindForMethod?.isIntegerNumericKind() == true) {
+            CoreIntrinsicLowering.registerCoreImport(emitter, "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.cmp.clamp")
+        }
         emitter.currentExpectedNumericKind =
             when {
                 rawMethod == "to_digit" -> NumericKind.U32
@@ -1263,7 +1266,8 @@ private class MethodCallLoweringContext(
                                                 ?.filterIsInstance<GenericArgument.TypeArg>()
                                                 ?.firstOrNull()
                                                 ?.let { emitter.renderType(it.type, selfTypeName).trim() }
-                                    argIdx == 0 && rawMethod in setOf("copy_within", "drain", "splice") -> "Int"
+                                    argIdx == 0 && rawMethod in setOf("copy_within", "drain", "splice") ->
+                                        if (emitter.headerContext.rawAbiMode) "Int" else "Usize"
                                     else -> null
                                 }
                             } else {
@@ -1888,6 +1892,21 @@ private class MethodCallLoweringContext(
                         }
                     }
                 "arg1" -> if (preArg) null else renderedValueArgs.getOrNull(1)
+                "arg0Usize" ->
+                    if (preArg || renderedValueArgs.isEmpty()) {
+                        null
+                    } else {
+                        allMethodArgs.getOrNull(0)?.let { emitter.renderUsizeArgument(it, renderedValueArgs[0], "Usize", indent, selfTypeName) }
+                    }
+                "listIndex0" ->
+                    if (preArg) {
+                        null
+                    } else {
+                        allMethodArgs.getOrNull(0)?.let { index ->
+                            val rendered = emitter.renderUsize(index, indent, selfTypeName)
+                            emitter.countedByKotlin(rendered) ?: rendered.also { emitter.importSliceFunction("getOrNull") }
+                        }
+                    }
                 "arg0U32" ->
                     if (preArg) {
                         null
@@ -2110,6 +2129,12 @@ private object RawPointerMethodCallRule : MethodLoweringRule() {
                 "arg0I32" -> emitter.coerceNumericArgIfNeeded(nonUnitArgs[0], rawArgAt(0), NumericKind.I32, ctx.selfTypeName)
                 "arg0U8" -> emitter.coerceNumericArgIfNeeded(nonUnitArgs[0], rawArgAt(0), NumericKind.U8, ctx.selfTypeName)
                 "arg1I32" -> emitter.coerceNumericArgIfNeeded(nonUnitArgs[1], rawArgAt(1), NumericKind.I32, ctx.selfTypeName)
+                "arg0Usize" -> emitter.renderUsizeArgument(nonUnitArgs[0], rawArgAt(0), "Usize", ctx.indent, ctx.selfTypeName)
+                "arg1Usize" -> emitter.renderUsizeArgument(nonUnitArgs[1], rawArgAt(1), "Usize", ctx.indent, ctx.selfTypeName)
+                "offset0" -> {
+                    val type = if (ktMethod.endsWith("ffset")) "Isize" else "Usize"
+                    emitter.renderUsizeArgument(nonUnitArgs[0], rawArgAt(0), type, ctx.indent, ctx.selfTypeName)
+                }
                 else -> null
             }
         }
@@ -2246,14 +2271,6 @@ private object TryIntoStdlibIntegerMethodRule : MethodLoweringRule() {
             return "$resName.Ok<$dstOwner, kotlin.Nothing>($dstOwner.from(${ctx.receiver}))"
         }
         if (srcSimple == dstSimple) {
-            val srcRaw = (emitter.sourceInitializerType(ctx.expr.receiver)?.let(::unwrapSynType) as? SynType.Path)?.path?.lastIdentText()
-            val dstRaw = (emitter.currentEnclosingReturnSynType?.let(::unwrapSynType) as? SynType.Path)?.path?.lastIdentText()
-            if (srcSimple == "Int" &&
-                ((srcRaw == "usize" && (dstRaw == "i32" || dstRaw == "isize")) || (dstRaw == "usize" && (srcRaw == "i32" || srcRaw == "isize")))
-            ) {
-                ctx.registerCoreSubpkgImport("convert.num", "tryFrom")
-                return "$dstOwner.tryFrom(${ctx.receiver})"
-            }
             return "$resName.Ok<$dstOwner, kotlin.Nothing>(${ctx.receiver})"
         }
         ctx.registerCoreSubpkgImport("convert.num", "tryFrom")
@@ -2897,6 +2914,7 @@ private object DeclarativePostArgMethodRule : MethodLoweringRule() {
                     NumericKind.I16 -> NumericKind.U16
                     NumericKind.I32 -> NumericKind.I32
                     NumericKind.I64 -> NumericKind.U64
+                    NumericKind.ISIZE -> NumericKind.USIZE
                     else -> null
                 }
             if (effectiveKind != null && effectiveKind.isIntegerNumericKind()) {
@@ -2906,6 +2924,7 @@ private object DeclarativePostArgMethodRule : MethodLoweringRule() {
                     NumericKind.I32, NumericKind.I64 -> "(${ctx.recvAtom} $op ($a0))"
                     NumericKind.U32 -> "(${ctx.recvAtom} $op ($a0).toUInt())"
                     NumericKind.U64 -> "(${ctx.recvAtom} $op ($a0).toULong())"
+                    NumericKind.USIZE -> "(${ctx.recvAtom} $op ($a0).toUsize())"
                     NumericKind.U8 -> "((${ctx.recvAtom}.toInt() $op ($a0).toInt()).toUByte())"
                     NumericKind.U16 -> "((${ctx.recvAtom}.toInt() $op ($a0).toInt()).toUShort())"
                     NumericKind.I8 -> "((${ctx.recvAtom}.toInt() $op ($a0).toInt()).toByte())"
@@ -2965,9 +2984,9 @@ private object DeclarativePostArgMethodRule : MethodLoweringRule() {
                 buildString {
                     append("run {\n")
                     append("${i1}val $sTmp = $receiver\n")
-                    append("${i1}val $outTmp = ArrayDeque<Pair<Int, RustChar>>($sTmp.length)\n")
+                    append("${i1}val $outTmp = ArrayDeque<Pair<Usize, RustChar>>($sTmp.length)\n")
                     append("${i1}var $iTmp = 0\n")
-                    append("${i1}var $bTmp = 0\n")
+                    append("${i1}var $bTmp = 0u.toUsize()\n")
                     append("${i1}while ($iTmp < $sTmp.length) {\n")
                     append("${i2}val $hiTmp = $sTmp[$iTmp].code\n")
                     append("${i2}val $chTmp =\n")
@@ -2989,12 +3008,12 @@ private object DeclarativePostArgMethodRule : MethodLoweringRule() {
                 buildString {
                     append("run {\n")
                     append("${i1}val $sTmp = $receiver\n")
-                    append("${i1}val $outTmp = ArrayDeque<Pair<Int, Char>>($sTmp.length)\n")
+                    append("${i1}val $outTmp = ArrayDeque<Pair<Usize, Char>>($sTmp.length)\n")
                     append("${i1}var $iTmp = 0\n")
                     append("${i1}var $bTmp = 0\n")
                     append("${i1}while ($iTmp < $sTmp.length) {\n")
                     append("${i2}val $chTmp = $sTmp[$iTmp]\n")
-                    append("$i2$outTmp.addLast(Pair($bTmp, $chTmp))\n")
+                    append("$i2$outTmp.addLast(Pair($bTmp.toUsize(), $chTmp))\n")
                     append("${i2}val cCode = $chTmp.code\n")
                     append("$i2$bTmp += if (cCode < 0x80) 1 else if (cCode < 0x800) 2 else 3\n")
                     append("$i2$iTmp += 1\n")
@@ -3044,10 +3063,20 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         get() = activeRules().words("rawAbiByteOffsetMethods")
 
     private val COMPARABLE_SCALAR_ELEM_TYPES: Set<String> =
-        wordSet("Int UInt Long ULong Byte UByte Short UShort Float Double Char String")
+        wordSet("Int UInt Long ULong Byte UByte Short UShort Isize Usize Float Double Char String")
+
+    /** A sum of `usize`s or `isize`s in a Kotlin collection, whose `sum()` is for Kotlin's own integers. */
+    private fun renderPointerSizedSum(ctx: MethodCallLoweringContext): String? {
+        if (ctx.emitter.headerContext.rawAbiMode || ctx.emitter.hasCrateDeclaredTrait("Iterator")) return null
+        val element = ctx.inferredRecvTy?.let { ctx.emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }?.trim()
+        val written = ctx.typeArgs.removeSurrounding("<", ">").trim()
+        val type = listOf(written, element).firstOrNull { it == "Usize" || it == "Isize" } ?: return null
+        return "${ctx.recvAtom}.fold($type.ZERO) { sum, item -> sum + item }"
+    }
 
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.rawMethod == "collect" && ctx.renderedValueArgs.isEmpty()) return tryRenderCollect(ctx)
+        if (ctx.rawMethod == "sum" && ctx.renderedValueArgs.isEmpty()) renderPointerSizedSum(ctx)?.let { return it }
         if (ctx.rawMethod == "sum" && ctx.renderedValueArgs.isEmpty() && ctx.typeArgs.isNotEmpty()) {
             val recvHead =
                 ctx.inferredRecvTy
@@ -3079,6 +3108,11 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             if (elemTy in setOf("Int?", "UInt?", "Long?", "ULong?", "Double?")) {
                 return "(${ctx.recvAtom}).let { optElems -> if (optElems.any { it == null }) null else optElems.sumOf { it!! } }"
             }
+            if (elemTy == "Usize?" || elemTy == "Isize?") {
+                val type = elemTy.removeSuffix("?")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.$type")
+                return "(${ctx.recvAtom}).let { optElems -> if (optElems.any { it == null }) null else optElems.fold($type.ZERO) { sum, item -> sum + item!! } }"
+            }
         }
         if ((rawMethod == "max" || rawMethod == "min") && args.isEmpty()) {
             val elemTy = ctx.inferredRecvTy?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }?.trim()
@@ -3102,9 +3136,11 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                         .singleOrNull()
                         ?.takeIf { emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) is Expr.Lit }
                         ?.let { emitter.inferExprNumericKind(it, ctx.selfTypeName) }
+                    ?: emitter.inferredRenderedType(ctx.expr.receiver, ctx.selfTypeName)?.let(emitter::resolveNumericKind)
             if (numericRecvKind != null && numericRecvKind !in setOf(NumericKind.I128, NumericKind.U128, NumericKind.F16, NumericKind.F128)) {
                 val helper = if (rawMethod == "max") "maxOf" else "minOf"
-                return "$helper($receiver, ${args[0]})"
+                val other = emitter.renderTypedNumericInitializer(ctx.allMethodArgs[0], numericRecvKind, ctx.indent, ctx.selfTypeName)
+                return "$helper($receiver, $other)"
             }
         }
         if ((rawMethod == "max" || rawMethod == "min") && args.size == 1 && ctx.recvNumericKindForMethod == null) {
@@ -3172,7 +3208,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 if (idxKind != null && idxKind !in setOf(NumericKind.F16, NumericKind.F32, NumericKind.F64, NumericKind.F128)) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                     CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.rustDerefPtr")
-                    val idxExpr = if (idxKind == NumericKind.I32) args[0] else "(${args[0]}).toInt()"
+                    val idxExpr = emitter.renderIndexOf(ctx.allMethodArgs[0], ptrListPointee, ctx.indent, ctx.selfTypeName)
                     return "(rustDerefPtr<$ptrListPointee>(${ctx.recvAtom}))[$idxExpr]"
                 }
             }
@@ -3181,12 +3217,12 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                     recvListTy.asKotlinRenderedType()?.simpleName == "Vec" &&
                     "Vec" !in emitter.inspector.declaredTypeNames
             if (isVecUncheckedRecv && arg0Unwrapped is Expr.Range) {
-                val startStr = arg0Unwrapped.start?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
-                val endStr = arg0Unwrapped.end?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
+                val startStr = arg0Unwrapped.start?.let { emitter.renderKotlinBound(it, ctx.indent, ctx.selfTypeName) }
+                val endStr = arg0Unwrapped.end?.let { emitter.renderKotlinBound(it, ctx.indent, ctx.selfTypeName) }
                 val isClosed = arg0Unwrapped.limits is io.github.kotlinmania.syn.RangeLimits.Closed
                 return when {
                     startStr == null && endStr == null -> "${ctx.recvAtom}.asSlice()"
-                    startStr != null && endStr == null -> "${ctx.recvAtom}.asSlice().subList($startStr, ${ctx.recvAtom}.len())"
+                    startStr != null && endStr == null -> "${ctx.recvAtom}.asSlice().subList($startStr, ${ctx.recvAtom}.len().toIndex())"
                     startStr == null && endStr != null -> {
                         val endExpr = if (isClosed) "($endStr) + 1" else endStr
                         "${ctx.recvAtom}.asSlice().subList(0, $endExpr)"
@@ -3199,8 +3235,8 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             }
             if (recvListTy != null && (recvListTy.startsWith("List<") || recvListTy.startsWith("MutableList<"))) {
                 if (arg0Unwrapped is Expr.Range) {
-                    val startStr = arg0Unwrapped.start?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
-                    val endStr = arg0Unwrapped.end?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
+                    val startStr = arg0Unwrapped.start?.let { emitter.renderKotlinBound(it, ctx.indent, ctx.selfTypeName) }
+                    val endStr = arg0Unwrapped.end?.let { emitter.renderKotlinBound(it, ctx.indent, ctx.selfTypeName) }
                     val isClosed = arg0Unwrapped.limits is io.github.kotlinmania.syn.RangeLimits.Closed
                     return when {
                         startStr == null && endStr == null -> receiver
@@ -3220,8 +3256,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                     idxKind !in setOf(NumericKind.F16, NumericKind.F32, NumericKind.F64, NumericKind.F128) &&
                     args.size == 1
                 ) {
-                    val idxExpr = if (idxKind == NumericKind.I32) args[0] else "(${args[0]}).toInt()"
-                    return "${ctx.recvAtom}[$idxExpr]"
+                    return "${ctx.recvAtom}[${emitter.renderIndexOf(ctx.allMethodArgs[0], recvListTy, ctx.indent, ctx.selfTypeName)}]"
                 }
             }
         }
@@ -3271,7 +3306,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         }
         if (rawMethod == "take" && args.size == 1) {
             emitter.unwrapRepeatSourceArg(expr.receiver)?.let { repArg ->
-                return "List(${args[0]}) { ${emitter.renderExpr(repArg, ctx.indent, ctx.selfTypeName)} }"
+                return "List(${emitter.renderKotlinBound(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName)}) { ${emitter.renderExpr(repArg, ctx.indent, ctx.selfTypeName)} }"
             }
             if (!emitter.hasCrateDeclaredTrait("Iterator")) {
                 val recvCall = emitter.unwrapParenOrGroupExpr(expr.receiver) as? Expr.Call
@@ -3280,7 +3315,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 if (recvCall != null && recvCallLast == "repeat_with" && recvCall.args.len() == 1) {
                     val genRendered = emitter.renderExpr(recvCall.args.toList()[0], ctx.indent, ctx.selfTypeName)
                     val genAtom = emitter.atomicRecvExpr(recvCall.args.toList()[0], genRendered)
-                    return "List(${args[0]}) { $genAtom() }"
+                    return "List(${emitter.renderKotlinBound(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName)}) { $genAtom() }"
                 }
                 if (recvCall != null && recvCallLast == "ByRefSized" && recvCall.args.len() == 1) {
                     val innerArg = recvCall.args.toList()[0]
@@ -3290,7 +3325,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                         val innerRendered = emitter.renderExpr(innerArg, ctx.indent, ctx.selfTypeName)
                         val itTmp = "takeIt${emitter.closureLabelCounter++}"
                         val remTmp = "takeRem${emitter.closureLabelCounter++}"
-                        return "run { val $itTmp = $innerRendered; var $remTmp = ${args[0]}; object : Iterator<$innerElem> { override fun hasNext(): Boolean = $remTmp > 0 && $itTmp.hasNext(); override fun next(): $innerElem { $remTmp--; return $itTmp.next() } } }"
+                        return "run { val $itTmp = $innerRendered; var $remTmp = ${emitter.renderKotlinBound(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName)}; object : Iterator<$innerElem> { override fun hasNext(): Boolean = $remTmp > 0 && $itTmp.hasNext(); override fun next(): $innerElem { $remTmp--; return $itTmp.next() } } }"
                     }
                 }
             }
@@ -3323,6 +3358,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                         "Long" -> "0L"
                         "UInt" -> "0u"
                         "ULong" -> "0uL"
+                        "Usize", "Isize" -> "$mapRetTy.ZERO"
                         "Float" -> "0.0f"
                         "Double" -> "0.0"
                         else -> null
@@ -3833,7 +3869,7 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 emitter.currentDirectStmtExpr === ctx.expr &&
                     emitter.currentDirectTailReturnExpr !== ctx.expr
             return if (isDiscardedDirectStmt) {
-                "repeat(minOf(${args[0]}, ${ctx.recvAtom}.size)) { ${ctx.recvAtom}.$removeOp }"
+                "repeat(minOf(${emitter.renderKotlinCount(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName)}, ${ctx.recvAtom}.size)) { ${ctx.recvAtom}.$removeOp }"
             } else {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.result.Result")
@@ -3841,7 +3877,7 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.num.nonzero.NonZeroUsizeInner")
                 val advN = "advN${emitter.closureLabelCounter++}"
                 val advAvail = "advAvail${emitter.closureLabelCounter++}"
-                "run { val $advN = ${args[0]}; val $advAvail = ${ctx.recvAtom}.size; repeat(minOf($advN, $advAvail)) { ${ctx.recvAtom}.$removeOp }; if ($advN <= $advAvail) Result.Ok<Unit, NonZero<Int, NonZeroUsizeInner>>(Unit) else Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked($advN - $advAvail)) }"
+                "run { val $advN = ${emitter.renderUsize(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName)}; val $advAvail = ${ctx.recvAtom}.size.toUsize(); repeat(minOf($advN, $advAvail).toIndex()) { ${ctx.recvAtom}.$removeOp }; if ($advN <= $advAvail) Result.Ok<Unit, NonZero<Usize, NonZeroUsizeInner>>(Unit) else Result.Err<Unit, NonZero<Usize, NonZeroUsizeInner>>(NonZero.newUnchecked($advN - $advAvail)) }"
             }
         }
         if (noTypeArgs && rawMethod in setOf("ends_with", "starts_with") && args.size == 1 && emitter.isRenderedRustOwnedString(ctx.inferredRecvTy)) {
@@ -3960,7 +3996,7 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             }
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "__iterator_get_unchecked" && args.size == 1) {
-            return "${ctx.recvAtom}[${args[0]}]"
+            return "${ctx.recvAtom}[${emitter.renderIndexOf(ctx.allMethodArgs[0], "ArrayDeque", ctx.indent, ctx.selfTypeName)}]"
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "rfold" && args.size == 2) {
             if ('\n' in ctx.recvAtom) {
@@ -4031,6 +4067,8 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     NumericKind.U16 -> "0u.toUShort()"
                     NumericKind.U32 -> "0u"
                     NumericKind.U64 -> "0uL"
+                    NumericKind.USIZE -> "Usize.ZERO"
+                    NumericKind.ISIZE -> "Isize.ZERO"
                     else -> null
                 }
             if (zeroLit != null) {
@@ -4074,9 +4112,14 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         if (noTypeArgs && rawMethod == "len" && args.isEmpty()) {
             val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
             val rangeElem = cleanRecv?.asKotlinRenderedType()?.singleArgOf("Range")
-            if (rangeElem == "Int") {
-                val rTmp = "rngLen${emitter.closureLabelCounter++}"
-                return "run { val $rTmp = ${ctx.recvAtom}; ($rTmp.end - $rTmp.start).coerceAtLeast(0) }"
+            val isRange = rangeElem == "Usize" || rangeElem == "Int" || isPointerSizedRange(cleanRecv)
+            val rTmp = if (isRange) "rngLen${emitter.closureLabelCounter++}" else ""
+            if (rangeElem == "Usize") {
+                return "run { val $rTmp = ${ctx.recvAtom}; if ($rTmp.start < $rTmp.end) $rTmp.end - $rTmp.start else Usize.ZERO }"
+            }
+            if (rangeElem == "Int") return "run { val $rTmp = ${ctx.recvAtom}; ($rTmp.end - $rTmp.start).coerceAtLeast(0).toUsize() }"
+            if (isPointerSizedRange(cleanRecv)) {
+                return "run { val $rTmp = ${ctx.recvAtom}; if ($rTmp.isEmpty()) Usize.ZERO else ($rTmp.endInclusive - $rTmp.start).toUsize() + 1u }"
             }
         }
         if (noTypeArgs && rawMethod == "as_mut" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("AsMut")) {
@@ -4103,14 +4146,18 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     ?.trim()
                     ?.headKotlinTypePath()
             ) {
-                "IntRange", "UIntRange" -> return "${ctx.recvAtom}.step(${args[0]})"
+                "IntRange", "UIntRange" ->
+                    return "${ctx.recvAtom}.step(${emitter.renderKotlinBound(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName)})"
                 "LongRange", "ULongRange" -> return "${ctx.recvAtom}.step((${args[0]}).toLong())"
+                "UsizeRange", "IsizeRange" ->
+                    return "${ctx.recvAtom}.step(${emitter.asRightOperand(ctx.allMethodArgs[0], emitter.renderUsize(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName), NumericKind.USIZE)})"
             }
         }
         if (noTypeArgs && rawMethod == "rev" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {
             val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
             val recvHead = cleanRecv?.headKotlinTypePath()
             when {
+                isPointerSizedRange(cleanRecv) -> return "ArrayDeque(${ctx.recvAtom}.reversed())"
                 emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) is Expr.Range ||
                     recvHead in setOf("IntRange", "LongRange", "UIntRange", "ULongRange", "IntProgression", "LongProgression", "UIntProgression", "ULongProgression") ->
                     return "ArrayDeque(${ctx.recvAtom}.reversed().toList())"
@@ -4164,12 +4211,11 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             if (cleanRecvTy?.headKotlinTypePath() in PRIMITIVE_ARRAY_TYPES) {
                 val arg0 = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
                 if (arg0 !is Expr.Range) {
-                    val idxKind = emitter.inferExprNumericKind(arg0, ctx.selfTypeName)
                     val idxText =
-                        if (idxKind != null && idxKind != NumericKind.I32) {
+                        if (emitter.headerContext.rawAbiMode) {
                             emitter.normalizeArrayLengthToIntExpr(args[0], arg0, ctx.selfTypeName)
                         } else {
-                            args[0]
+                            emitter.renderIndexOf(arg0, cleanRecvTy, ctx.indent, ctx.selfTypeName)
                         }
                     return "${ctx.recvAtom}[$idxText]"
                 }
@@ -4185,29 +4231,20 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             if (isListOrMutList) {
                 val arg0 = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
                 if (arg0 is Expr.Range) {
-                    val exprStart = arg0.start
-                    val exprEnd = arg0.end
-                    return when {
-                        exprStart == null && exprEnd == null -> ctx.recvAtom
-                        exprEnd == null -> {
-                            val startText = emitter.renderTypedNumericInitializer(exprStart!!, NumericKind.I32, ctx.indent, ctx.selfTypeName)
-                            "run { val rRecv = ${ctx.recvAtom}; val rStart = $startText; if (rStart in 0..rRecv.size) rRecv.subList(rStart, rRecv.size) else null }"
-                        }
-                        else ->
-                            "run { val rRecv = ${ctx.recvAtom}; val rRng = ${args[0]}; if (rRng.first >= 0 && rRng.last + 1 <= rRecv.size && rRng.first <= rRng.last + 1) rRecv.subList(rRng.first, rRng.last + 1) else null }"
-                    }
+                    if (arg0.start == null && arg0.end == null) return ctx.recvAtom
+                    return emitter.renderCheckedPart(ctx.recvAtom, arg0, ctx.indent, ctx.selfTypeName)
                 }
                 // A range held in a value is the runtime's range object: its bounds are read once and checked as Rust checks them.
                 when (emitter.rangeValueBoundsKind(arg0, ctx.selfTypeName)) {
                     RangeValueBounds.START_END ->
                         return "run { val rRecv = ${ctx.recvAtom}; val rArg = ${args[0]}; val rStart = rArg.start; val rEnd = rArg.end; " +
-                            "if (rStart in 0..rEnd && rEnd <= rRecv.size) rRecv.subList(rStart, rEnd) else null }"
+                            "if (rStart <= rEnd && rEnd <= rRecv.size.toUsize()) rRecv.subList(rStart.toIndex(), rEnd.toIndex()) else null }"
                     RangeValueBounds.START ->
                         return "run { val rRecv = ${ctx.recvAtom}; val rStart = ${emitter.atomicRecvExpr(arg0, args[0])}.start; " +
-                            "if (rStart in 0..rRecv.size) rRecv.subList(rStart, rRecv.size) else null }"
+                            "if (rStart <= rRecv.size.toUsize()) rRecv.subList(rStart.toIndex(), rRecv.size) else null }"
                     RangeValueBounds.END ->
                         return "run { val rRecv = ${ctx.recvAtom}; val rEnd = ${emitter.atomicRecvExpr(arg0, args[0])}.end; " +
-                            "if (rEnd in 0..rRecv.size) rRecv.subList(0, rEnd) else null }"
+                            "if (rEnd <= rRecv.size.toUsize()) rRecv.subList(0, rEnd.toIndex()) else null }"
                     null -> Unit
                 }
             }
@@ -4233,21 +4270,18 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                         )
                 )
             ) {
-                return "Pair(0, null)"
+                return "Pair(Usize.ZERO, null)"
             }
             if (parsedRecv != null && parsedRecv.simpleName in setOf("Range", "RangeIter") && parsedRecv.typeArgs.size == 1) {
                 val elemTy = parsedRecv.typeArgs[0].trim().removeSuffix("?")
                 val elemKind = emitter.resolveNumericKind(elemTy)
-                val unsignedIntKinds = setOf(NumericKind.U8, NumericKind.U16, NumericKind.U32, NumericKind.U64)
-                val signedIntKinds = setOf(NumericKind.I8, NumericKind.I16, NumericKind.I32, NumericKind.I64)
-                if (elemKind in unsignedIntKinds || elemKind in signedIntKinds) {
+                val is128Bit = elemKind == NumericKind.I128 || elemKind == NumericKind.U128
+                if (elemKind?.isIntegerNumericKind() == true && !is128Bit) {
                     val rangeExpr = if (parsedRecv.simpleName == "RangeIter") "${ctx.recvAtom}.value" else ctx.recvAtom
                     val tmpR = "rangeHint${emitter.closureLabelCounter++}"
-                    return if (elemKind in unsignedIntKinds || elemKind == NumericKind.I64) {
-                        "run { val $tmpR = $rangeExpr; val diff = if ($tmpR.start < $tmpR.end) ($tmpR.end.toULong() - $tmpR.start.toULong()) else 0uL; Pair(diff.coerceAtMost(Int.MAX_VALUE.toULong()).toInt(), if (diff <= Int.MAX_VALUE.toULong()) diff.toInt() else null) }"
-                    } else {
-                        "run { val $tmpR = $rangeExpr; val diff = if ($tmpR.start < $tmpR.end) ($tmpR.end.toLong() - $tmpR.start.toLong()) else 0L; Pair(diff.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), if (diff <= Int.MAX_VALUE.toLong()) diff.toInt() else null) }"
-                    }
+                    val (start, end) = if (elemKind == NumericKind.USIZE) "start" to "end" else "start.toLong()" to "end.toLong()"
+                    val count = if (elemKind == NumericKind.USIZE) "$tmpR.$end - $tmpR.$start" else "($tmpR.$end - $tmpR.$start).toUsize()"
+                    return "run { val $tmpR = $rangeExpr; val count = if ($tmpR.start < $tmpR.end) $count else Usize.ZERO; Pair(count, count) }"
                 }
             }
         }
@@ -4263,9 +4297,9 @@ internal fun renderVecView(vec: String, elem: String): String {
     val fixed = "throw UnsupportedOperationException(\"a slice has a fixed length\")"
     val members =
         listOf(
-            "override val size: Int get() = lentVec.len()",
-            "override fun get(index: Int): $elem = lentVec[index]",
-            "override fun set(index: Int, element: $elem): $elem = lentVec.set(index, element)",
+            "override val size: Int get() = lentVec.len().toIndex()",
+            "override fun get(index: Int): $elem = lentVec.get(index.toUsize())",
+            "override fun set(index: Int, element: $elem): $elem = lentVec.set(index.toUsize(), element)",
             "override fun add(index: Int, element: $elem): Unit = $fixed",
             "override fun removeAt(index: Int): $elem = $fixed",
         )
@@ -4300,11 +4334,7 @@ private fun renderArrayRange(ctx: MethodCallLoweringContext): String? {
             "get" -> "${ctx.recvAtom}.asList()"
             else -> emitter.renderLiveArrayView(ctx.receiver, type) ?: renderOwnArrayView(ctx.receiver, type ?: return null, ctx.indent)
         }
-
-    fun bound(e: Expr): String = emitter.renderTypedNumericInitializer(e, NumericKind.I32, ctx.indent, ctx.selfTypeName)
-    val start = range.start?.let(::bound) ?: "0"
-    val end = range.end?.let(::bound)?.let { if (range.limits is RangeLimits.Closed) "$it + 1" else it } ?: "rRecv.size"
-    return "run { val rRecv = $list; val rStart = $start; val rEnd = $end; if (rStart in 0..rEnd && rEnd <= rRecv.size) rRecv.subList(rStart, rEnd) else null }"
+    return emitter.renderCheckedPart(list, range, ctx.indent, ctx.selfTypeName)
 }
 
 private object UncheckedShiftAndUnconstrainedCmpRule : MethodLoweringRule() {
@@ -5176,7 +5206,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             val lbl = "advBlock${emitter.closureLabelCounter++}"
             val nTmp = "advN${emitter.closureLabelCounter++}"
             val iTmp = "advI${emitter.closureLabelCounter++}"
-            return "run $lbl@{ val $nTmp = ${adjustedRenderedValueArgs[0]}; for ($iTmp in 0 until $nTmp) { if ($recvAtom.$resolvedSpecMethod() == null) return@$lbl $resName.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked<NonZeroUsizeInner, Int>($nTmp - $iTmp)) }; $resName.Ok<Unit, NonZero<Int, NonZeroUsizeInner>>(Unit) }"
+            return "run $lbl@{ val $nTmp = ${adjustedRenderedValueArgs[0]}; for ($iTmp in 0 until $nTmp) { if ($recvAtom.$resolvedSpecMethod() == null) return@$lbl $resName.Err<Unit, NonZero<Usize, NonZeroUsizeInner>>(NonZero.newUnchecked<NonZeroUsizeInner, Int>($nTmp - $iTmp)) }; $resName.Ok<Unit, NonZero<Usize, NonZeroUsizeInner>>(Unit) }"
         }
     }
     val inferredRecvOwnerSimple =
@@ -5848,9 +5878,9 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     val isSliceLike = targetOwner in setOf("List", "MutableList") || derefTarget in PRIMITIVE_ARRAY_TYPES
                     when {
                         targetOwner == "String" && rawMethod == "len" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
-                            "$receiver$defaultSingleDerefAccessor.length"
+                            "$receiver$defaultSingleDerefAccessor.length${if (emitter.headerContext.rawAbiMode) "" else ".toUsize()"}"
                         isSliceLike && rawMethod == "len" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
-                            "$receiver$defaultSingleDerefAccessor.size"
+                            "$receiver$defaultSingleDerefAccessor.size${if (emitter.headerContext.rawAbiMode) "" else ".toUsize()"}"
                         (isSliceLike || targetOwner == "String") && rawMethod == "is_empty" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
                             "$receiver$defaultSingleDerefAccessor.isEmpty()"
                         else -> null
@@ -6824,9 +6854,12 @@ internal fun KotlinJ2KEmitter.renderIntToBytesMethodCall(
             return "$recvAtom.$fn()"
         }
     }
-    if (recvKind == NumericKind.U128 || recvKind == NumericKind.I128 || recvKind == NumericKind.F16 || recvKind == NumericKind.F128) {
+    if (recvKind.isLibraryType) {
         val recvAtom = if (isAtomicPostfixReceiver(sourceReceiver, receiver)) receiver else "($receiver)"
         val fn = if (isBigEndian) "toBeBytes" else "toLeBytes"
+        if (recvKind == NumericKind.USIZE || recvKind == NumericKind.ISIZE) {
+            CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.num.$fn")
+        }
         return "$recvAtom.$fn()"
     }
     val inferredReceiverType = inferExprRenderedType(sourceReceiver, selfTypeName)
@@ -6845,6 +6878,7 @@ internal fun KotlinJ2KEmitter.renderIntToBytesMethodCall(
                         if (inferredReceiverType == "ULong") receiver else coerceRenderedNumericExpr(sourceReceiver, receiver, NumericKind.U64)
                     NumericKind.F32 -> "($receiver).toRawBits().toUInt()"
                     NumericKind.F64 -> "($receiver).toRawBits().toULong()"
+                    else -> error("$recvKind writes its own bytes")
                 }
             val bitWidths =
                 when (recvKind) {

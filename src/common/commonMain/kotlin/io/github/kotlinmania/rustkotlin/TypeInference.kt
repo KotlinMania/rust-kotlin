@@ -563,7 +563,7 @@ internal class TypeInference(
                 is GenericParam.ConstParam ->
                     arguments[parameter.ident.cleanIdent()] =
                         when (given) {
-                            is GenericArgument.ConstArg -> constant(given.expr, scope)
+                            is GenericArgument.ConstArg -> constant(given.expr, scope).also { types[given.expr] = typeOf(parameter.ty, TypeScope(module)) }
                             is GenericArgument.TypeArg -> constantNamed(given.type, scope)
                             else -> unknown()
                         }
@@ -1068,6 +1068,10 @@ internal class TypeInference(
         if (callee is Expr.Path && callee.path.lastCleanIdent() == "once" && arguments.size == 1 && crate.resolve(callee.path.cleanIdentStrings(), scope.module) == null) {
             return named(RustType.ITERATOR, arguments.single())
         }
+        if (callee is Expr.Path && callee.path.lastCleanIdent() in SMALLER_OR_GREATER && arguments.size == 2 && crate.resolve(callee.path.cleanIdentStrings(), scope.module) == null) {
+            unify(arguments[0], arguments[1])
+            return arguments[0]
+        }
         val result = unknown()
         whenKnown(expr(e.func)) { type -> functionOf(type)?.let { unify(result, apply(it, arguments, e.args.toList())) } }
         noteArrays(e.func, e.args.toList())
@@ -1269,7 +1273,7 @@ internal class TypeInference(
 
     /** `u64::to_be_bytes` and the functions of its kind, whose arrays are as long as the integer. */
     private fun integerFunction(type: RustType.Named, name: String): RustType.Named? {
-        RustType.NON_ZERO[type.name]?.let { return if (name == "new") named(RustType.FN, named(it), named("Option", type)) else null }
+        heldByNonZero(type)?.let { return if (name == "new") named(RustType.FN, it, named("Option", type)) else null }
         val bytes = INTEGER_BYTES[type.name] ?: return null
         val array = named(RustType.ARRAY, named("u8"), RustType.Constant(integer(bytes), null))
         return when (name) {
@@ -1279,6 +1283,10 @@ internal class TypeInference(
             else -> null
         }
     }
+
+    /** The integer of `NonZeroUsize` and of `NonZero<usize>`, which are one type. */
+    private fun heldByNonZero(type: RustType.Named): RustType? =
+        RustType.NON_ZERO[type.name]?.let { named(it) } ?: type.arguments.singleOrNull().takeIf { type.name == "NonZero" && type.item == null }
 
     /** Whether [a] and [b] are known to be two types. */
     fun differ(a: RustType, b: RustType): Boolean = !accepts(a, b)
@@ -1497,11 +1505,18 @@ internal class TypeInference(
             receiver.name in FALLIBLE -> fallible(name, receiver, arguments, result)
             receiver.name == MAYBE_UNINIT -> receiver.arguments.firstOrNull()?.let { uninitialized(name, it, arguments, result) }
             elem != null -> sequence(name, elem, receiver, arguments, result)
-            receiver.name in RustType.NON_ZERO -> if (name == "get") unify(result, named(RustType.NON_ZERO.getValue(receiver.name)))
+            heldByNonZero(receiver) != null -> if (name == "get") unify(result, requireNotNull(heldByNonZero(receiver)))
             receiver.name in ATOMICS -> atomic(name, named(ATOMICS.getValue(receiver.name)), arguments, result)
-            name in SAME_INTEGER || INTEGER_PREFIXES.any(name::startsWith) -> unify(result, receiver)
-            name.startsWith("checked_") -> unify(result, named("Option", receiver))
-            name.startsWith("overflowing_") -> unify(result, named(RustType.TUPLE, receiver, named("bool")))
+            name in SAME_INTEGER || INTEGER_PREFIXES.any(name::startsWith) || name.startsWith("checked_") || name.startsWith("overflowing_") -> {
+                if (name in OF_TWO_ALIKE) arguments.firstOrNull()?.let { unify(it, receiver) }
+                val gives =
+                    when {
+                        name.startsWith("checked_") -> named("Option", receiver)
+                        name.startsWith("overflowing_") -> named(RustType.TUPLE, receiver, named("bool"))
+                        else -> receiver
+                    }
+                unify(result, gives)
+            }
             else -> integerFunction(receiver, name)?.takeIf { name.startsWith("to_") }?.let { unify(result, it.arguments.last()) }
         }
     }
@@ -1676,6 +1691,7 @@ internal class TypeInference(
     private fun sequence(name: String, elem: RustType, receiver: RustType.Named, arguments: List<RustType>, result: RustType) {
         val given = arguments.firstOrNull() ?: unknown()
         val slice = named(if ("_mut" in name) RustType.MUT_SLICE else RustType.SLICE, elem)
+        COUNTS[name]?.forEach { at -> arguments.getOrNull(at)?.let { unify(it, named("usize")) } }
         when (name) {
             "iter", "iter_mut", "into_iter", "rev", "skip", "take", "step_by", "by_ref", "copied", "cloned", "peekable", "fuse", "filter" ->
                 unify(result, named(RustType.ITERATOR, elem))
@@ -1714,14 +1730,20 @@ internal class TypeInference(
             "as_flattened", "as_flattened_mut" ->
                 whenKnown(elem) { if (it.name in SEQUENCES) unify(result, named(slice.name, it.arguments.first())) }
             "fill", "push", "contains" -> unify(given, elem)
-            "resize" -> arguments.getOrNull(1)?.let { unify(it, elem) }
+            "resize", "insert" -> arguments.getOrNull(1)?.let { unify(it, elem) }
+            "count" -> unify(result, named("usize"))
+            "partition_point" -> {
+                unify(given, named(RustType.FN, elem, named("bool")))
+                unify(result, named("usize"))
+            }
+            "binary_search", "binary_search_by", "binary_search_by_key" -> unify(result, named("Result", named("usize"), named("usize")))
             "collect" ->
                 whenKnown(result) { if (it.name == "Vec") it.arguments.firstOrNull()?.let { made -> unify(made, elem) } }
             "copy_from_slice", "clone_from_slice", "extend_from_slice", "extend", "starts_with", "ends_with" ->
                 whenKnown(given) { type -> elementOf(type)?.let { unify(it, elem) } }
-            "any", "all", "position" -> {
+            "any", "all", "position", "rposition" -> {
                 unify(given, named(RustType.FN, elem, named("bool")))
-                unify(result, if (name == "position") named("Option", named("usize")) else named("bool"))
+                unify(result, if (name.endsWith("position")) named("Option", named("usize")) else named("bool"))
             }
             "as_ptr" -> unify(result, named(RustType.POINTER, elem))
             "as_mut_ptr" -> unify(result, named(RustType.MUT_POINTER, elem))
@@ -1738,7 +1760,8 @@ internal class TypeInference(
         val POINTERS = setOf(RustType.POINTER, RustType.MUT_POINTER)
         val ITERATORS = setOf(RustType.ITERATOR, "Iter", "IterMut")
         val RANGES = setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive")
-        val OF_ITERATORS = setOf("for_each", "map", "enumerate", "zip", "fold", "any", "all", "position")
+        val OF_ITERATORS = setOf("for_each", "map", "enumerate", "zip", "fold", "any", "all", "position", "count")
+        val SMALLER_OR_GREATER = setOf("min", "max")
         val SIZES = setOf("size_of", "size_of_val", "align_of", "align_of_val")
 
         /** C's integers that have one size on every target. */
@@ -1755,13 +1778,26 @@ internal class TypeInference(
 
         const val WRAPPING = "Wrapping"
         val ARRAY_FROM_FUNCTION = listOf("array", "from_fn")
-        val INTEGER_BYTES = mapOf("usize" to 4, "isize" to 4, "u8" to 1, "i8" to 1, "u16" to 2, "i16" to 2, "u32" to 4, "i32" to 4, "u64" to 8, "i64" to 8, "u128" to 16, "i128" to 16)
+        val INTEGER_BYTES = mapOf("usize" to 8, "isize" to 8, "u8" to 1, "i8" to 1, "u16" to 2, "i16" to 2, "u32" to 4, "i32" to 4, "u64" to 8, "i64" to 8, "u128" to 16, "i128" to 16)
         val ATOMICS = RustType.ofIntegers("Atomic") + ("AtomicBool" to "bool")
         val FALLIBLE = setOf("Option", "Result")
         val TEXTS = setOf("str", "String")
         val SAME = setOf("clone", "to_owned", "borrow", "borrow_mut", "deref", "deref_mut")
         val ITERATES = setOf("iter", "iter_mut", "into_iter", "by_ref", "rev", "skip", "take")
-        val SAME_INTEGER = setOf("pow", "swap_bytes", "to_be", "to_le", "reverse_bits", "min", "max", "abs_diff", "next_multiple_of")
+        val SAME_INTEGER = setOf("pow", "swap_bytes", "to_be", "to_le", "reverse_bits", "min", "max", "abs_diff", "next_multiple_of", "div_ceil")
+
+        /** The methods of an integer that take another of its type. */
+        val OF_TWO_ALIKE =
+            setOf("wrapping", "checked", "overflowing", "saturating").flatMap { way -> listOf("add", "sub", "mul", "div", "rem").map { "${way}_$it" } } +
+                listOf("min", "max", "abs_diff", "next_multiple_of", "checked_next_multiple_of", "div_ceil")
+
+        /** Which arguments of a method of a slice, a `Vec` or an iterator are `usize`. */
+        val COUNTS: Map<String, List<Int>> =
+            listOf("split_at", "split_at_mut", "split_at_checked", "split_at_mut_checked", "split_off", "chunks", "chunks_mut", "chunks_exact")
+                .plus(listOf("chunks_exact_mut", "rchunks", "rchunks_mut", "rchunks_exact", "windows", "rotate_left", "rotate_right", "repeat"))
+                .plus(listOf("skip", "take", "step_by", "nth", "nth_back", "advance_by", "truncate", "reserve", "reserve_exact", "remove", "swap_remove"))
+                .plus(listOf("insert", "resize", "splitn", "rsplitn", "select_nth_unstable"))
+                .associateWith { listOf(0) } + mapOf("swap" to listOf(0, 1), "copy_within" to listOf(1))
         val INTEGER_PREFIXES = listOf("wrapping_", "rotate_", "saturating_")
     }
 }

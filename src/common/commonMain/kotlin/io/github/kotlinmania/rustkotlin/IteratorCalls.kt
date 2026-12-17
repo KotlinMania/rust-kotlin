@@ -25,8 +25,19 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
         }
         "len", "size_hint" -> {
             if (argument != null || !isExactSizeIterator(expr.receiver, selfTypeName, isHint = expr.method.cleanIdent() == "size_hint")) return null
-            val size = "${receiverText(expr, indent, selfTypeName)}.size"
+            val size = "${receiverText(expr, indent, selfTypeName)}.size.toUsize()"
             if (expr.method.cleanIdent() == "len") size else "$size.let { n -> Pair(n, n) }"
+        }
+        "count" -> {
+            if (argument != null || !isKotlinIterated(expr.receiver, selfTypeName)) return null
+            "${receiverText(expr, indent, selfTypeName)}.count().toUsize()"
+        }
+        "skip", "nth", "step_by", "windows" -> renderCountedAdapter(expr, argument ?: return null, indent, selfTypeName)
+        "take", "repeat" -> {
+            if (argument == null || headerContext.rawAbiMode || !isPointerSized(argument, selfTypeName)) return null
+            val isText = inferExprRenderedType(expr.receiver, selfTypeName) in setOf("String", "CharSequence")
+            if (if (expr.method.cleanIdent() == "repeat") !isText else !isKotlinIterated(expr.receiver, selfTypeName)) return null
+            "${receiverText(expr, indent, selfTypeName)}.${expr.method.cleanIdent()}(${if (isText) renderKotlinIndex(argument, indent, selfTypeName) else renderKotlinCount(argument, indent, selfTypeName)})"
         }
         "flat_map" -> {
             if (argument == null || !expected.startsWith("Iterator<")) return null
@@ -46,7 +57,7 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
         }
         "rchunks" -> {
             if (argument == null || !isArrayOrListType(inferExprRenderedType(expr.receiver, selfTypeName))) return null
-            val size = renderExpr(argument, indent, selfTypeName)
+            val size = renderKotlinCount(argument, indent, selfTypeName)
             "${receiverText(expr, indent, selfTypeName)}.let { whole -> (whole.size downTo 1 step $size).map { end -> whole.subList(maxOf(0, end - $size), end) } }"
         }
         "chain" -> {
@@ -58,6 +69,43 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
         else -> null
     }
 }
+
+/** An adapter that takes a count, as the function of a Kotlin collection that does the same. */
+private fun KotlinJ2KEmitter.renderCountedAdapter(
+    expr: Expr.MethodCall,
+    count: Expr,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val method = expr.method.cleanIdent()
+    val isHeld = unwrapParenOrGroupExpr(expr.receiver) !is Expr.MethodCall
+    if (!isKotlinIterated(expr.receiver, selfTypeName) || (isHeld && method != "windows")) return null
+    val receiver = receiverText(expr, indent, selfTypeName)
+    val number = renderKotlinCount(count, indent, selfTypeName)
+    return when (method) {
+        "skip" -> "$receiver.drop($number)"
+        "nth" -> "$receiver.elementAtOrNull($number)"
+        "windows" -> "$receiver.windowed($number)"
+        else -> "$receiver.filterIndexed { at, _ -> at % $number == 0 }"
+    }
+}
+
+/** Whether [expr] is the `count()` of a Kotlin collection. */
+internal fun KotlinJ2KEmitter.isCountOfCollection(expr: Expr.MethodCall, selfTypeName: String?): Boolean =
+    !hasCrateDeclaredTrait("Iterator") && isKotlinIterated(expr.receiver, selfTypeName)
+
+/** Whether the functions of Kotlin's own collections go through [receiver]. */
+private fun KotlinJ2KEmitter.isKotlinIterated(receiver: Expr, selfTypeName: String?): Boolean {
+    if (headerContext.rawAbiMode) return false
+    val head = inferExprRenderedType(receiver, selfTypeName)?.removeSuffix("?")?.headKotlinTypePath()?.simpleKotlinTypeName()
+    if (head != null) return head in KOTLIN_ITERATED || head in PRIMITIVE_ARRAY_TYPES
+    val call = unwrapParenOrGroupExpr(receiver) as? Expr.MethodCall ?: return false
+    return call.method.cleanIdent() in ADAPTERS && expressionTypes?.itemOf(call.receiver) == null
+}
+
+private val KOTLIN_ITERATED = setOf("List", "MutableList", "ArrayList", "ArrayDeque", "Array", "Iterable", "Collection", "Sequence", "Set", "MutableSet")
+
+private val ADAPTERS = setOf("iter", "iter_mut", "into_iter", "copied", "cloned", "filter", "map", "filter_map", "flat_map", "zip", "take_while", "skip_while", "chars", "bytes")
 
 /** The elements of one iterator and then those of another, of which Kotlin makes one list. */
 private fun KotlinJ2KEmitter.renderChain(expr: Expr.MethodCall, next: Expr, indent: String, selfTypeName: String?): String? {
@@ -115,7 +163,7 @@ internal fun KotlinJ2KEmitter.exactSizeSupertype(attachedImpls: List<Item.Impl>,
     val exact = attachedImpls.filterNot { isDocOnlyCfgAttribute(it.attrs) }.firstOrNull { it.traitPath?.path?.lastCleanIdent() == "ExactSizeIterator" } ?: return null
     if (attachedImpls.flatMap { it.fns() }.any { it.sig.cleanFnName() in COLLECTION_METHODS }) return null
     val size = if (exact.fns().any { it.sig.cleanFnName() == "len" }) "this.len()" else "this.sizeHint().first"
-    return "AbstractCollection<$item>()" to "${indent}override val size: Int\n$indent    get() = $size"
+    return "AbstractCollection<$item>()" to "${indent}override val size: Int\n$indent    get() = $size.toIndex()"
 }
 
 private val COLLECTION_METHODS = setOf("is_empty", "contains", "clear", "remove", "add", "size", "stream", "to_array")

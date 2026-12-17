@@ -2525,6 +2525,8 @@ private fun KotlinJ2KEmitter.inferUninitializedLocalTypeFromRemainingStmts(
                                         NumericKind.U32 -> "UInt"
                                         NumericKind.U64 -> "ULong"
                                         NumericKind.U128 -> "UInt128"
+                                        NumericKind.ISIZE -> "Isize"
+                                        NumericKind.USIZE -> "Usize"
                                         NumericKind.F16, NumericKind.F32 -> "Float"
                                         NumericKind.F64, NumericKind.F128 -> "Double"
                                     }
@@ -4420,7 +4422,6 @@ private class AddressableLocalUsageScanner(
     var rawAddressTaken: Boolean = false
     var mutRefTaken: Boolean = false
     var asPtrMethodCalled: Boolean = false
-    var usizePtrTaken: Boolean = false
     var scalarPtrCodecHint: String? = null
     var totalPathMentions: Int = 0
     var storageOnlyMentions: Int = 0
@@ -4538,9 +4539,7 @@ private class AddressableLocalUsageScanner(
                     rawAddressTaken = true
                     if (paramSyn is SynType.Ptr) {
                         val pointeeIdent = unwrapSynType(paramSyn.elem).unqualifiedPath()?.lastCleanIdent()
-                        if (pointeeIdent == "usize") {
-                            usizePtrTaken = true
-                        } else if (pointeeIdent != null) {
+                        if (pointeeIdent != null) {
                             val ptKind = emitter.resolveNumericKind(emitter.renderType(paramSyn.elem, selfTypeName))
                             scalarNumericCodecName(ptKind)?.let { scalarPtrCodecHint = it }
                         }
@@ -4570,9 +4569,6 @@ private class AddressableLocalUsageScanner(
         super.visitExprRawAddr(e)
     }
 }
-
-private fun KotlinJ2KEmitter.isUsize(expr: Expr): Boolean =
-    (expressionTypes?.typeOf(expr) as? SynType.Path)?.path?.singleSegment()?.cleanIdent() == "usize"
 
 private fun KotlinJ2KEmitter.addressableLocalSourceType(local: Stmt.Local): SynType? {
     (local.pat as? Pat.TypeAscription)?.let { return it.ty }
@@ -4632,6 +4628,8 @@ private object AddressableLocalLowering : LocalBindingLowering() {
                         "u16" -> "U16"
                         "i64" -> "I64"
                         "u64" -> "U64"
+                        "isize" -> "ISIZE"
+                        "usize" -> "USIZE"
                         else -> null
                     }
                 else -> null
@@ -4684,10 +4682,6 @@ private object AddressableLocalLowering : LocalBindingLowering() {
             val inferredNumericCodec =
                 if (rawAddressTaken) {
                     when {
-                        (usage.usizePtrTaken || usage.scalarPtrCodecHint == "U64" || emitter.isUsize(init)) && fallbackRendered == "Int" ->
-                            "PrimitiveLayouts.USIZE${emitter.activeCfgProfile.pointerWidth}"
-                        usage.scalarPtrCodecHint == "I64" && fallbackRendered == "Int" ->
-                            "PrimitiveLayouts.ISIZE${emitter.activeCfgProfile.pointerWidth}"
                         usage.scalarPtrCodecHint != null ->
                             "PrimitiveLayouts.${usage.scalarPtrCodecHint}"
                         else ->

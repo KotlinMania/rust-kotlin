@@ -69,11 +69,11 @@ class FeatureItemsTest {
     @Test
     fun aMemberBehindAFeatureIsAnExtensionInTheFeature() {
         val bits = file("features/alloc/allocMain:bits/BitsAlloc.kt")
-        assertContains(bits, "public fun BitLength<Int>.halfRoundedUp(): BitLength<Int> =")
-        assertContains(bits, "public fun BitLength<Int>.trySub1(): Result<BitLength<Int>, Unit> {")
+        assertContains(bits, "public fun BitLength<Usize>.halfRoundedUp(): BitLength<Usize> =")
+        assertContains(bits, "public fun BitLength<Usize>.trySub1(): Result<BitLength<Usize>, Unit> {")
         assertFalse("halfRoundedUp" in file("common/commonMain:bits/Bits.kt"))
         assertContains(file("features/alloc/allocMain:error/ErrorStructsAlloc.kt"), "public fun KeyRejected.Companion.tooSmall(): KeyRejected =")
-        assertContains(file("features/alloc/allocMain:n0/N0Alloc.kt"), "public val N0.Companion.LIMBS_USED: Int get() = 64 / LIMB_BITS")
+        assertContains(file("features/alloc/allocMain:n0/N0Alloc.kt"), "public val N0.Companion.LIMBS_USED: Usize get() = 64u.toUsize() / LIMB_BITS")
     }
 
     @Test

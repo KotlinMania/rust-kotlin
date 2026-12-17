@@ -159,7 +159,7 @@ class ForeignGenericLayoutMarshallingTest {
         assertContains(
             rendered.text,
             "public fun typeLayout(): TypeLayout<HTable> = " +
-                "TransparentTypeLayout(AlignedTypeLayout(fixedListTypeLayout(U128.typeLayout(), HTABLE_LEN), 16L), " +
+                "TransparentTypeLayout(AlignedTypeLayout(fixedListTypeLayout(U128.typeLayout(), HTABLE_LEN.toIndex()), 16L), " +
                 "{ ptr, layout -> HTable(ptr, layout) }, { it.htable })",
         )
         assertContains(rendered.text, "expect fun gcmGmult(xi: UByteArray, htable: HTable)")

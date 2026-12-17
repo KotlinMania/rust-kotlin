@@ -122,7 +122,7 @@ class RustKernelCodegenWave1Test {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource).text
-        assertContains(kt, "Vec.withCapacity<UByte>(32, PrimitiveLayouts.U8)")
+        assertContains(kt, "Vec.withCapacity<UByte>(32u.toUsize(), PrimitiveLayouts.U8)")
         assertContains(kt, "Vec.from(listOf(U128(0x0uL, 0x1uL), U128(0x0uL, 0x2uL)), PrimitiveLayouts.U128)")
         assertContains(kt, "Vec.new<Glyph>(Glyph.TYPE_LAYOUT)")
         assertContains(kt, "NativeHandleTypeLayout<DynErr>()")

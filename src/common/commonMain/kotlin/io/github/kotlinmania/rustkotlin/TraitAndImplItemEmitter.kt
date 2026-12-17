@@ -4745,7 +4745,7 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
                     calleeSelfTypeName = cleanSelfType,
                 ).isEmpty()
             ) {
-                adapterBody += "$indent    public override fun sizeHint(): Pair<Int, Int?> = this.value.sizeHint()"
+                adapterBody += "$indent    public override fun sizeHint(): Pair<Usize, Usize?> = this.value.sizeHint()"
             }
             if (isDoubleEnded) {
                 adapterBody += "$indent    public override fun nextBack(): $itemRendered? = this.value.nextBack()"
@@ -5332,14 +5332,17 @@ private fun KotlinJ2KEmitter.tryRenderSliceIndexOverloads(
     if (!accessRegex.containsMatchIn(rawBody)) return null
 
     val intBody = accessRegex.replace(rawBody, "[$idxKt]")
-    val rangeBody = accessRegex.replace(rawBody, ".subList($idxKt.first, $idxKt.last + 1)")
+    val (index, range) = if (headerContext.rawAbiMode) "Int" to "IntRange" else "Usize" to "UsizeRange"
+    val ofUsize = "val from = $idxKt.first.toIndex(); it.subList(from, if ($idxKt.isEmpty()) from else $idxKt.last.toIndex() + 1)"
+    val rangeBody = accessRegex.replace(rawBody, if (index == "Int") ".subList($idxKt.first, $idxKt.last + 1)" else Regex.escapeReplacement(".let { $ofUsize }"))
+    if (index == "Usize") importSliceFunction("get")
     val triviaAndDoc = renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)
     val decls = mutableListOf<String>()
-    if (reserveUniqueSignature(scopeSignatures, "$recvKey$fnName(Int)")) {
-        decls += "$triviaAndDoc$indent$vis${openMod}fun $tpPrefix$recvPrefix$fnName($idxKt: Int): $elemRendered $intBody"
+    if (reserveUniqueSignature(scopeSignatures, "$recvKey$fnName($index)")) {
+        decls += "$triviaAndDoc$indent$vis${openMod}fun $tpPrefix$recvPrefix$fnName($idxKt: $index): $elemRendered $intBody"
     }
-    if (reserveUniqueSignature(scopeSignatures, "$recvKey$fnName(IntRange)")) {
-        decls += "$indent$vis${openMod}fun $tpPrefix$recvPrefix$fnName($idxKt: IntRange): $sliceRendered $rangeBody"
+    if (reserveUniqueSignature(scopeSignatures, "$recvKey$fnName($range)")) {
+        decls += "$indent$vis${openMod}fun $tpPrefix$recvPrefix$fnName($idxKt: $range): $sliceRendered $rangeBody"
     }
     return decls.joinToString("\n\n")
 }

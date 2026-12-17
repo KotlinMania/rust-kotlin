@@ -193,7 +193,7 @@ class Batch2bbObjc2BatchJTest {
 
         val testKt = outputs.entries.firstOrNull { it.key.endsWith("TestCases.kt") }?.value
         assertNotNull(testKt)
-        assertContains(testKt, "if (b.asRaw()) 1 else 0")
+        assertContains(testKt, "if (b.asRaw()) 1u else 0u")
         assertContains(testKt, "NSObjectProtocol.protocol()!!")
         assertFalse(".unwrap()" in testKt, testKt)
         assertContains(testKt, "run<ProtocolObject<Foo>> { ProtocolObject.fromRef<Foo, _>(barSrc) }")

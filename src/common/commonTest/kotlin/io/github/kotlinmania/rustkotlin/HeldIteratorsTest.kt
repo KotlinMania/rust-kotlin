@@ -86,7 +86,7 @@ class HeldIteratorsTest {
     fun anExactSizeIteratorIsACollection() {
         val limb = file("common/commonMain:limb/Limb.kt")
         assertContains(limb, "public fun unstrippedBeBytes(limbs: List<ULong>): Collection<UByte>")
-        assertContains(limb, ".asList() }, 8)!!")
+        assertContains(limb, ".asList() }, 8u.toUsize())!!")
         assertContains(limb, "public fun beBytes(limbs: List<ULong>): LeadingZerosStripped<UByte>")
     }
 

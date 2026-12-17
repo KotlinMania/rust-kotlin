@@ -59,12 +59,12 @@ class ConstArgumentsTest {
     @Test
     fun aTypeHoldsItsLengthAndItsFunctionsAreGivenIt() {
         val chunks = demo("declarations")("common/commonMain:chunks/Chunks.kt")
-        assertContains(chunks, "public var value: List<T>,\n    public val n: Int,\n)")
+        assertContains(chunks, "public var value: List<T>,\n    public val n: Usize,\n)")
         assertContains(chunks, "public open fun clone(): Chunks<T> = Chunks(value, n)")
-        assertContains(chunks, "public fun <T> asChunks(slice: List<T>, n: Int): Pair<Chunks<T>, List<T>> {")
+        assertContains(chunks, "public fun <T> asChunks(slice: List<T>, n: Usize): Pair<Chunks<T>, List<T>> {")
         assertContains(chunks, "return Pair(Chunks(chunks, n), rest)")
         assertContains(chunks, "return Part(data = data, len = len)")
-        assertContains(chunks, "public fun zeroed(n: Int): Table = Table(ULongArray(n) { 0uL }, n)")
+        assertContains(chunks, "public fun zeroed(n: Usize): Table = Table(ULongArray(n.toIndex()) { 0uL }, n)")
     }
 
     @Test
@@ -79,8 +79,8 @@ class ConstArgumentsTest {
     @Test
     fun theLengthOfWhatAFunctionReturnsIsPassedAndAnExtensionReadsItsReceivers() {
         val bytes = demo("functions")("common/commonMain:bytes/Bytes.kt")
-        assertContains(bytes, "value.toUByte()) }, 8)")
-        assertContains(bytes, ".each(): Int where I : Iterator<Item> = len")
+        assertContains(bytes, "value.toUByte()) }, 8u.toUsize())")
+        assertContains(bytes, ".each(): Usize where I : Iterator<Item> = len")
     }
 
     private companion object {

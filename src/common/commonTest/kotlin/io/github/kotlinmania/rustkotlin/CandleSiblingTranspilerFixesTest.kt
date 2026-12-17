@@ -233,7 +233,7 @@ class CandleSiblingTranspilerFixesTest {
         val kt = translateRustSourceToKotlin(recognizeRust(rust))
         assertContains(kt, "readU16TFn: (List<UByte>) -> UShort")
         assertContains(kt, "zeroTFn: () -> T")
-        assertContains(kt, "vecDotTFn: (ConstPtr, ConstPtr, T, Int) -> Unit")
+        assertContains(kt, "vecDotTFn: (ConstPtr, ConstPtr, T, Usize) -> Unit")
         assertFalse(kt.contains("(Any?) -> Any?"), "Must not fall back to unary (Any?) -> Any?:\n$kt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "crossFileTypeParamWitness")
     }
@@ -273,7 +273,7 @@ class CandleSiblingTranspilerFixesTest {
         assertContains(kt, "utmp.slice(1 until 3).toMutableList()")
         assertContains(kt, "utmp[(1) + subIdx0] = subSlice0[subIdx0]")
         assertContains(kt, "v.asSlice().subList(1, 3).toMutableList()")
-        assertContains(kt, "v.set((1) + subIdx0, subSlice0[subIdx0])")
+        assertContains(kt, "v.set(((1) + subIdx0).toUsize(), subSlice0[subIdx0])")
         assertContains(kt, "arr.sliceArray(0 until 2)")
         assertContains(kt, ".copyInto(arr, destinationOffset = 0)")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "mutableSubsliceBorrow")

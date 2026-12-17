@@ -144,14 +144,14 @@ class TestModulesTest {
     fun aVectorThatGrowsIsLentAsWhatTheFunctionAsks() {
         val tests = keys("common/commonTest:keys/KeysInlineTests.kt")
         assertContains(tests, "key.sealInPlaceAppendTag(Aad.from(aad.asSlice()), run { val grownVec = inOut; object : AsMut<MutableList<UByte>>, Extend<UByte> {")
-        assertContains(tests, "openWithin({ inOut: MutableList<UByte>, from: RangeFrom<Int> -> key.openWithin(inOut, from) }).unwrap()")
+        assertContains(tests, "openWithin({ inOut: MutableList<UByte>, from: RangeFrom<Usize> -> key.openWithin(inOut, from) }).unwrap()")
     }
 
     @Test
     fun partsOfALargeTupleHaveTheirTypes() {
         val agreement = random("common/commonTest:agreement/AgreementInlineTests.kt")
         assertContains(agreement, "val alg = part0[1] as Algorithm")
-        assertContains(agreement, "val n = part0[3] as Int")
+        assertContains(agreement, "val n = part0[3] as Usize")
     }
 
     @Test
@@ -164,7 +164,7 @@ class TestModulesTest {
     fun aCellOfAStructOfAnotherFileGivesItsAddress() {
         assertContains(
             random("common/commonTest:agreement/AgreementInlineTests.kt"),
-            "current = AddressableLocal<Int>(0, PrimitiveLayouts.USIZE32)",
+            "current = AddressableLocal<Usize>(0u.toUsize(), PrimitiveLayouts.USIZE)",
         )
     }
 

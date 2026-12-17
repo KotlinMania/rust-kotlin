@@ -428,8 +428,8 @@ class StdFilesystemImportRoutingTest {
         assertFalse("import $core.error\n" in result)
         assertFalse("import $core.fmt\n" in result)
         assertFalse("import $core.fmt.fmt\n" in result)
-        assertContains(result, "Result.Err<Int, $core.io.error.Error>(tryResult.errValue())")
-        assertContains(result, "Result.Ok<Int, $core.io.error.Error>(")
+        assertContains(result, "Result.Err<Usize, $core.io.error.Error>(tryResult.errValue())")
+        assertContains(result, "Result.Ok<Usize, $core.io.error.Error>(")
         assertContains(result, "Result.Ok<UByte, $core.io.error.Error>(4u.toUByte())")
     }
 
@@ -483,8 +483,8 @@ class StdFilesystemImportRoutingTest {
             renderSingleKotlinFile(
                 "pub type c_size_t = usize; pub type c_ssize_t = isize; pub type c_ptrdiff_t = isize;",
             ).text
-        assertContains(aliases, "typealias CSizeT = ULong")
-        assertContains(aliases, "typealias CSsizeT = Long")
-        assertContains(aliases, "typealias CPtrdiffT = Long")
+        assertContains(aliases, "typealias CSizeT = Usize")
+        assertContains(aliases, "typealias CSsizeT = Isize")
+        assertContains(aliases, "typealias CPtrdiffT = Isize")
     }
 }

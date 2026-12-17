@@ -469,7 +469,7 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcSel")
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcClass")
         assertContains(rendered, "objcMsgSend<Boolean>(this, \"isEqual:\", other)")
-        assertContains(rendered, "objcMsgSend<Int>(this, \"hash\")")
+        assertContains(rendered, "objcMsgSend<Usize>(this, \"hash\")")
         assertContains(rendered, "objcSel(\"setFoo:bar:\")")
         assertContains(rendered, "objcClass(\"NSObject\")")
         assertContains(rendered, "objcMsgSendSuper<UInt>(thisRef, cls, \"foo\")")
@@ -575,11 +575,11 @@ class ObjcExternMacrosTest {
 
         assertContains(runtimeKt, "public open class OpaqueHandle(\n    public val fieldStorage: MutPtr,")
         assertContains(runtimeKt, "public fun typeLayout(): TypeLayout<OpaqueHandle>")
-        assertContains(runtimeKt, "cOffset(this.fieldStorage.asConstPtr()).toInt()")
+        assertContains(runtimeKt, "cOffset(this.fieldStorage.asConstPtr())")
         assertContains(runtimeKt, "cLookup(this.fieldStorage.asConstPtr()).asRef<OpaqueHandle>(typeLayoutT = OpaqueHandle.typeLayout())")
         assertContains(runtimeKt, "DerivedTarget<OpaqueHandle>")
         assertFalse(runtimeKt.contains("DerivedTarget<Any>"), "DerivedTarget must inherit Super=OpaqueHandle, not Any:\n$runtimeKt")
-        assertContains(runtimeNativeActuals, "public actual fun cOffset(handle: ConstPtr): Long")
+        assertContains(runtimeNativeActuals, "public actual fun cOffset(handle: ConstPtr): Isize")
     }
 
     @Test

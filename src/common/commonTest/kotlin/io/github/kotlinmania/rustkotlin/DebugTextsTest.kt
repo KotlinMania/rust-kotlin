@@ -112,8 +112,8 @@ class DebugTextsTest {
 
     @Test
     fun theWidestNumberOfAnotherTypeIsTheWidestUsize() {
-        assertContains(ids, "public val MOST: Int = Int.MAX_VALUE")
-        assertContains(ids, "bytes.size <= Int.MAX_VALUE && bytes.size < MOST && widened(7u) == 7")
+        assertContains(ids, "public val MOST: Usize = widened(UInt.MAX_VALUE)")
+        assertContains(ids, "bytes.size.toUsize() <= UInt.MAX_VALUE.toUsize() && bytes.size.toUsize() < MOST && widened(7u) == 7u.toUsize()")
     }
 
     private companion object {

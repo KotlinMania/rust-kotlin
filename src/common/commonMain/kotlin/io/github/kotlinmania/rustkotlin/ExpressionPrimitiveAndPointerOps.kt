@@ -99,7 +99,7 @@ internal object PrimitiveNumericOpCatalog {
         kind == NumericKind.F16 || kind == NumericKind.F32 || kind == NumericKind.F64 || kind == NumericKind.F128
 
     fun isUnsignedKind(kind: NumericKind): Boolean =
-        kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.U32 || kind == NumericKind.U64 || kind == NumericKind.U128
+        kind in setOf(NumericKind.U8, NumericKind.U16, NumericKind.U32, NumericKind.U64, NumericKind.U128, NumericKind.USIZE)
 
     fun floatSubpackage(kind: NumericKind): String =
         when (kind) {
@@ -611,9 +611,9 @@ internal fun KotlinJ2KEmitter.renderLiveArrayView(renderedArray: String, arrayTy
     val array = renderedArray.trim()
     if (LIVE_VIEW_CALL in array) return array
     return if (array.all { it.isLetterOrDigit() || it == '_' || it == '.' }) {
-        "$array.chunksExactMut($array.size + 1)$LIVE_VIEW_CALL"
+        "$array.chunksExactMut(($array.size + 1).toUsize())$LIVE_VIEW_CALL"
     } else {
-        "($array).let { array -> array.chunksExactMut(array.size + 1)$LIVE_VIEW_CALL }"
+        "($array).let { array -> array.chunksExactMut((array.size + 1).toUsize())$LIVE_VIEW_CALL }"
     }
 }
 
@@ -674,14 +674,14 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     val needsMutableList = isStdVec || expectMutableList()
     val base = renderExpr(place.expr, indent, selfTypeName)
     val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
-    val start = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
-    val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+    val start = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
+    val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
     val startOffset = start ?: "0"
     val subVar = "subSlice$argIndex"
     if (isStdVec) {
         val toIdx =
             when {
-                end == null -> "$baseAtom.len()"
+                end == null -> "$baseAtom.len().toIndex()"
                 rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
                 else -> end
             }
@@ -690,7 +690,7 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
         return Triple(
             "val $subVar = $baseAtom.asSlice().subList($startOffset, $toIdx).toMutableList()",
             subVar,
-            "for ($idxVar in $subVar.indices) $baseAtom.set($destIdx, $subVar[$idxVar])",
+            "for ($idxVar in $subVar.indices) $baseAtom.set(${if (startOffset == "0") destIdx else "($destIdx)"}.toUsize(), $subVar[$idxVar])",
         )
     }
     val op = if (rangeExpr.limits is RangeLimits.Closed) ".." else " until "
@@ -1002,6 +1002,11 @@ internal fun KotlinJ2KEmitter.renderPrimitiveBytesFunction(ownerRaw: String, met
     if (kind == NumericKind.U128 || kind == NumericKind.I128) return null
     val type = numericKindToPureTypeName(kind)
     val isBigEndian = method.endsWith("_be_bytes") || (method.endsWith("_ne_bytes") && activeCfgProfile.targetEndian == "big")
+    if (kind.isLibraryType) {
+        val name = rustFunctionIdentToKotlin(method)
+        CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.num.$name")
+        return if (method.startsWith("from_")) "{ bytes: UByteArray -> $type.$name(bytes) }" else "{ value: $type -> value.$name() }"
+    }
     if (method.startsWith("from_")) {
         val value = primitiveFromBytesText(kind.name.lowercase(), isBigEndian, "bytes") ?: return null
         return "{ bytes: UByteArray -> $value }"

@@ -12,13 +12,13 @@ primitiveAndBuiltinTypes:
   i32: Int
   i64: Long
   i128: I128
-  isize: Int          # Managed KMP targets index arrays/lists with 32-bit Int
+  isize: Isize
   u8: UByte
   u16: UShort
   u32: UInt
   u64: ULong
   u128: U128
-  usize: Int          # Managed KMP targets index arrays/lists with 32-bit Int
+  usize: Usize
   f32: Float
   f64: Double
   bool: Boolean
@@ -104,6 +104,10 @@ defaultTypeInitializers:
     keys: "UInt UShort UByte CUint CUshort CUchar Uint8T Uint16T Uint32T UidT GidT SocklenT SaFamilyT"
   - value: "0uL"
     keys: "ULong CUlong CUlonglong Uint64T SizeT UintptrT"
+  - value: "Usize.ZERO"
+    keys: "Usize"
+  - value: "Isize.ZERO"
+    keys: "Isize"
   - value: "0.0f"
     keys: "Float CFloat"
   - value: "0.0"
@@ -184,7 +188,7 @@ commentForbiddenStubWords: "todo fixme xxx hack stub placeholder unimplemented"
 # Vocabulary translated in both KDoc prose and inline code spans.
 commentCommonVocab:
   dyn: dynamic
-  usize: Int
+  usize: Usize
   Box: Holder
   transmute: reinterpret
   unsafe: unchecked
@@ -202,7 +206,7 @@ commentCodeOnlyIdents:
   match: when
   use: import
   bool: Boolean
-  isize: Long
+  isize: Isize
   u8: UByte
   u16: UShort
   u32: UInt

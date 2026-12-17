@@ -78,7 +78,7 @@ class ArrayWritesTest {
                 """,
             )
         assertContains(kt, "override fun set(index: Int, element: ULong): ULong = array[index].also { array[index] = element }")
-        assertContains(kt, "}.subList(2, n)\n    parse(bytes, part)\n    part[1] = 7uL\n    return n\n")
+        assertContains(kt, "}.subList(2, n.toIndex())\n    parse(bytes, part)\n    part[1] = 7uL\n    return n\n")
         assertContains(kt, "}.subList(0, 3)\n    parse(bytes, part)\n    return part[0]\n")
     }
 
@@ -94,8 +94,8 @@ class ArrayWritesTest {
                 pub fn leak(a: &Elem, n: usize) -> &[Limb] { &a.limbs[..n] }
                 """,
             )
-        assertContains(kt, "val subSlice0 = a.limbs.slice(0 until n).toMutableList(); try { add(subSlice0, ((b.limbs).sliceArray(0 until n)).asList()) }")
-        assertContains(kt, "fun leak(a: Elem, n: Int): List<Limb> = ((a.limbs).sliceArray(0 until n)).asList()")
+        assertContains(kt, "val subSlice0 = a.limbs.slice(0 until n.toIndex()).toMutableList(); try { add(subSlice0, ((b.limbs).sliceArray(0 until n.toIndex())).asList()) }")
+        assertContains(kt, "fun leak(a: Elem, n: Usize): List<Limb> = ((a.limbs).sliceArray(0 until n.toIndex())).asList()")
     }
 
     @Test
@@ -179,7 +179,7 @@ class ArrayWritesTest {
                 """,
             )
         assertContains(kt, "= ULongArray(2).also { elems0 -> elems0[0] = f(1u.toUByte()); elems0[1] = f(2u.toUByte()) }")
-        assertContains(kt, ".also { elems1 -> elems1[0] = words[0].get(0); elems1[1] = words[0].get(1) }")
+        assertContains(kt, ".also { elems1 -> elems1[0] = words[0].get(0u.toUsize()); elems1[1] = words[0].get(1u.toUsize()) }")
         assertContains(kt, "= ULongArray(2).also { elems2 -> elems2[0] = a!!; elems2[1] = 0uL }")
         assertContains(kt, "= ulongArrayOf(a[1], a[0], word(1u.toUByte()))")
     }

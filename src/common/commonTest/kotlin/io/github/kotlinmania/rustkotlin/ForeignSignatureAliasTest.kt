@@ -116,7 +116,7 @@ class ForeignSignatureAliasTest {
         )
         assertContains(
             file("ArithmeticNativeActuals.kt"),
-            "sampleArithmeticLimbsMulAddLimb(r.rawAddress.toCPointer<ByteVar>(), a.rawAddress.toCPointer<ByteVar>(), b, numLimbs)",
+            "sampleArithmeticLimbsMulAddLimb(r.rawAddress.toCPointer<ByteVar>(), a.rawAddress.toCPointer<ByteVar>(), b, numLimbs.toULong())",
         )
     }
 

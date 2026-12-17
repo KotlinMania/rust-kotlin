@@ -71,8 +71,8 @@ class Batch2bdObjc2BatchLTest {
         val functionsKt = out.entries.firstOrNull { it.key.endsWith("TestFile.kt") }?.value
         assertNotNull(functionsKt, out.keys.toString())
         assertContains(functionsKt, "override fun write(bytes: List<UByte>)")
-        assertContains(functionsKt, "Ok<Int, Throwable>")
-        assertContains(functionsKt, "Err<Int, Throwable>(e)")
+        assertContains(functionsKt, "Ok<Usize, Throwable>")
+        assertContains(functionsKt, "Err<Usize, Throwable>(e)")
         assertContains(functionsKt, "(expected2).deref().autorelease")
         assertContains(functionsKt, "expected2.deref().assertCurrent()")
     }
@@ -185,8 +185,8 @@ class Batch2bdObjc2BatchLTest {
             )
         val testsKt = out.entries.firstOrNull { it.key.endsWith("SampleInlineTests.kt") }?.value
         assertNotNull(testsKt, out.keys.toString())
-        assertContains(testsKt, "fun objHash(thisRef: NSObject): Int")
-        assertContains(testsKt, "objcMsgSend<Int>(thisRef, \"hash\")")
+        assertContains(testsKt, "fun objHash(thisRef: NSObject): Usize")
+        assertContains(testsKt, "objcMsgSend<Usize>(thisRef, \"hash\")")
         assertContains(testsKt, "interface Foo")
         assertFalse("externMethods(" in testsKt, testsKt)
         assertFalse("externProtocol(" in testsKt, testsKt)
@@ -363,7 +363,7 @@ class Batch2bdObjc2BatchLTest {
         val traitsFunctionsKt = out.entries.firstOrNull { it.key.endsWith("Traits.kt") }?.value
         assertNotNull(traitsFunctionsKt, out.keys.toString())
         assertContains(traitsFunctionsKt, "r.downcast<AnyObject, FakeSubclass>({ FakeSubclass.cls() }).unwrap()")
-        assertContains(traitsFunctionsKt, "emptyList<Int>()")
+        assertContains(traitsFunctionsKt, "emptyList<Usize>()")
         assertContains(traitsFunctionsKt, "= \"bitfield\"")
 
         val convertFunctionsKt = out.entries.firstOrNull { it.key.endsWith("Convert.kt") }?.value

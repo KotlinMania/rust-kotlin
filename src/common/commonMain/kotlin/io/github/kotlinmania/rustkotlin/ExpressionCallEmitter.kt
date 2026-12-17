@@ -1779,7 +1779,7 @@ internal class CallLoweringContext(
             calleeLookupKeys.firstNotNullOfOrNull { k ->
                 byFn["$k#${rawArgs.size}"]
                     ?: byFn[k]?.takeIf { it.size == rawArgs.size }
-                    ?: byFn[k]?.takeIf { it.size > rawArgs.size && it.drop(rawArgs.size).all { p -> p == "Int" } }?.take(rawArgs.size)
+                    ?: byFn[k]?.takeIf { it.size > rawArgs.size && it.drop(rawArgs.size).all { p -> p == "Usize" } }?.take(rawArgs.size)
             }
         return if (isExternalCalleePkg) {
             lookupIn(emitter.headerContext.externalCrateFnParamSimpleTypes)
@@ -3064,8 +3064,7 @@ internal class CallLoweringContext(
         if ((
                 ownerSimple in setOf("PartialOrd", "Ord") ||
                     (
-                        ownerSimple in setOf("Byte", "Short", "Int", "Long", "UByte", "UShort", "UInt", "ULong", "Float", "Double", "Char", "Boolean") &&
-                            methodBase in setOf("cmp", "partialCmp", "lt", "le", "gt", "ge")
+                        ownerSimple in COMPARED_BY_KOTLIN && methodBase in setOf("cmp", "partialCmp", "lt", "le", "gt", "ge")
                     ) ||
                     (
                         ownerSimple in emitter.activeTypeParamNames &&
@@ -3497,7 +3496,7 @@ internal class CallLoweringContext(
         return listOfNotNull(unwrappedDirect, fromLayout).firstOrNull { cand ->
             val head = cand.headKotlinTypePath().simpleKotlinTypeName()
             cand.isNotEmpty() &&
-                head !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit", "Int", "Long", "Boolean") &&
+                head !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit", "Int", "Long", "Usize", "Isize", "Boolean") &&
                 !emitter.hasOutOfScopeTypeNames(cand)
         } ?: listOfNotNull(unwrappedDirect, fromLayout).firstOrNull { cand ->
             val head = cand.headKotlinTypePath().simpleKotlinTypeName()
@@ -3713,7 +3712,7 @@ internal class CallLoweringContext(
     fun renderExplicitConstValueArgs(genericArgs: List<GenericArgument>): List<String> =
         genericArgs.mapNotNull { arg ->
             when (arg) {
-                is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, indent, selfTypeName)
+                is GenericArgument.ConstArg -> emitter.renderConstArgument(arg.expr, indent, selfTypeName)
                 is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
                 else -> null
             }
@@ -5597,7 +5596,7 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
             owner == "Vec" && method in setOf("withCapacity", "tryWithCapacity") && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.$method")
-                val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
+                val capArg = emitter.renderUsizeArgument(ctx.nonUnitArgs[0], ctx.renderArg(0), "Usize", ctx.indent, ctx.selfTypeName)
                 "Vec.$method<$elemTy>($capArg$optTrailingLayout)"
             }
             owner == "Vec" && method == "from" && ctx.nonUnitArgs.size == 1 -> {
@@ -5610,7 +5609,7 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
             }
             owner == "RawVec" && method == "withCapacity" && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.rawvec.RawVec")
-                val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
+                val capArg = emitter.renderUsizeArgument(ctx.nonUnitArgs[0], ctx.renderArg(0), "Usize", ctx.indent, ctx.selfTypeName)
                 "RawVec.withCapacity<$elemTy>($capArg$optTrailingLayout)"
             }
             owner == "VecDeque" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
@@ -5619,7 +5618,7 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
             }
             owner == "VecDeque" && method == "withCapacity" && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.collections.vecdeque.VecDeque")
-                val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
+                val capArg = emitter.renderUsizeArgument(ctx.nonUnitArgs[0], ctx.renderArg(0), "Usize", ctx.indent, ctx.selfTypeName)
                 "VecDeque.withCapacity<$elemTy>($capArg$optTrailingLayout)"
             }
             else -> null
@@ -5744,6 +5743,8 @@ private fun tryRenderDeclarativeCalleeRules(
                     }
                     "arg0I32" -> emitter.coerceNumericArgIfNeeded(ctx.nonUnitArgs[0], arg(0), NumericKind.I32, ctx.selfTypeName)
                     "arg1I32" -> emitter.coerceNumericArgIfNeeded(ctx.nonUnitArgs[1], arg(1), NumericKind.I32, ctx.selfTypeName)
+                    "arg0Usize" -> emitter.renderUsizeArgument(ctx.nonUnitArgs[0], arg(0), "Usize", ctx.indent, ctx.selfTypeName)
+                    "arg1Usize" -> emitter.renderUsizeArgument(ctx.nonUnitArgs[1], arg(1), "Usize", ctx.indent, ctx.selfTypeName)
                     "arg0PointeeLayout" -> emitter.resolveRawPointerPointeeLayout(ctx.nonUnitArgs[0], ctx.selfTypeName)
                     "maybeUninitCallLayout" ->
                         emitter.uninitArrayLayout(ctx.expr, ctx.selfTypeName)
@@ -5959,6 +5960,8 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
                 "UShort.from" -> "UShort"
                 "UInt.from" -> "UInt"
                 "ULong.from" -> "ULong"
+                "Isize.from" -> "Isize"
+                "Usize.from" -> "Usize"
                 "Float.from" -> "Float"
                 "Double.from" -> "Double"
                 else -> aliasedIntegerOwner(emitter, cb)
@@ -6488,7 +6491,8 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
             return "$fn($argRendered)"
         }
     }
-    if (primRaw in setOf("u128", "U128", "i128", "I128", "f16", "F16", "f128", "F128")) {
+    val isLibraryPointerSized = primRaw in setOf("usize", "isize") && !headerContext.rawAbiMode && !inExternAbiSignature
+    if (isLibraryPointerSized || primRaw in setOf("u128", "U128", "i128", "I128", "f16", "F16", "f128", "F128")) {
         val argRendered = renderUByteArrayArg(argExpr)
         val fn = if (isBigEndian) "fromBeBytes" else "fromLeBytes"
         val owner =
@@ -6496,24 +6500,24 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
                 "u128", "U128" -> "U128"
                 "i128", "I128" -> "I128"
                 "f128", "F128" -> "F128"
+                "usize" -> "Usize"
+                "isize" -> "Isize"
                 else -> "F16"
             }
-        CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.$owner")
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.$owner")
+        if (isLibraryPointerSized) CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.$fn")
         return "$owner.$fn($argRendered)"
     }
     val effectiveArg = unwrapTryIntoUnwrapExpr(argExpr) ?: argExpr
     val bytesRendered = renderUByteArrayArg(effectiveArg)
     val effectivePrim =
         if (primRaw == "usize" || primRaw == "isize") {
-            if (headerContext.rawAbiMode || inExternAbiSignature) {
-                val prefix = if (primRaw == "usize") "u" else "i"
-                when (activeCfgProfile.pointerWidth) {
-                    16 -> "${prefix}16"
-                    32 -> "${prefix}32"
-                    else -> "${prefix}64"
-                }
-            } else {
-                "ptr32size"
+            val prefix = if (primRaw == "usize") "u" else "i"
+            when (activeCfgProfile.pointerWidth) {
+                16 -> "${prefix}16"
+                32 -> "${prefix}32"
+                else -> "${prefix}64"
             }
         } else {
             primRaw
@@ -6533,20 +6537,6 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
             }
             append(indent).append('}')
         }
-    if (effectivePrim == "ptr32size") {
-        if (isBigEndian) {
-            val off = "offTmp$suffix"
-            return runBytesBlock(
-                "val $tmp = $bytesRendered",
-                "val $off = $tmp.size - 4",
-                "(($tmp[$off].toInt() shl 24) or ($tmp[$off + 1].toInt() shl 16) or ($tmp[$off + 2].toInt() shl 8) or $tmp[$off + 3].toInt())",
-            )
-        }
-        return runBytesBlock(
-            "val $tmp = $bytesRendered",
-            "(($tmp[3].toInt() shl 24) or ($tmp[2].toInt() shl 16) or ($tmp[1].toInt() shl 8) or $tmp[0].toInt())",
-        )
-    }
     val value = primitiveFromBytesText(effectivePrim, isBigEndian, tmp) ?: return null
     return runBytesBlock("val $tmp = $bytesRendered", value)
 }
@@ -6866,6 +6856,8 @@ internal fun simdZeroLiteralExpr(elemTy: String, elemKind: NumericKind?, emitter
         NumericKind.U64 -> "0uL"
         NumericKind.I128 -> "I128.ZERO"
         NumericKind.U128 -> "U128.ZERO"
+        NumericKind.ISIZE -> "Isize.ZERO"
+        NumericKind.USIZE -> "Usize.ZERO"
         NumericKind.F16 -> {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
             CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.F16")
@@ -7029,6 +7021,9 @@ private fun KotlinJ2KEmitter.unwrapReferenceAndParenArgExpr(expr: Expr): Expr {
     }
     return cur
 }
+
+private val COMPARED_BY_KOTLIN =
+    setOf("Byte", "Short", "Int", "Long", "UByte", "UShort", "UInt", "ULong", "Usize", "Isize", "Float", "Double", "Char", "Boolean")
 
 private fun KotlinJ2KEmitter.lookupDeclaredConstSynType(expr: Expr): SynType? {
     val core = unwrapParenOrGroupExpr(expr) as? Expr.Path ?: return null

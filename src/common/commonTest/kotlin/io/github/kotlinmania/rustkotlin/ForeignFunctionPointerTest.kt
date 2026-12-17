@@ -62,7 +62,7 @@ class ForeignFunctionPointerTest {
         val text = renderSingleKotlinFile(source, header).text
         assertContains(text, "import io.github.kotlinmania.rustlang.core.ffi.CFnPtr", message = text)
         assertContains(text, "expect fun probeRegister(cb: CFnPtr): Int", message = text)
-        assertContains(text, "expect fun probeSort(base: MutPtr, n: ULong, cmp: CFnPtr?)", message = text)
+        assertContains(text, "expect fun probeSort(base: MutPtr, n: Usize, cmp: CFnPtr?)", message = text)
         assertContains(text, "expect fun probeAtFinish(cb: CFnPtr)", message = text)
         assertContains(text, "expect fun probeCurrent(): CFnPtr?", message = text)
         assertContains(text, "expect fun probeDefault(): CFnPtr", message = text)
@@ -76,8 +76,8 @@ class ForeignFunctionPointerTest {
     @Test
     fun aBoundCFunctionIsHandedToCAsItsOwnAddress() {
         val text = renderSingleKotlinFile(source, header).text
-        assertContains(text, "probeSort(base, n.toULong(), CFnPtr { probeCompareAddress })", message = text)
-        assertContains(text, "probeSort(base, n.toULong(), null)", message = text)
+        assertContains(text, "probeSort(base, n, CFnPtr { probeCompareAddress })", message = text)
+        assertContains(text, "probeSort(base, n, null)", message = text)
         assertContains(text, "probeRegister(CFnPtr { probeTwiceAddress }) + probeRegister(CFnPtr { probeTwiceAddress })", message = text)
         // One address property a function, however often it is passed.
         assertEquals(1, Regex("internal expect val probeTwiceAddress: Long").findAll(text).count(), text)

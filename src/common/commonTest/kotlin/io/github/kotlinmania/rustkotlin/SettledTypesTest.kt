@@ -102,9 +102,9 @@ class SettledTypesTest {
         assertContains(bigint, "Elem<M, RR>(")
         assertContains(bigint, "amm(fromStorageM(this))")
         val modulus = modules("common/commonMain:bigint/modulus/Modulus.kt")
-        assertContains(modulus, "BoxedLimbs.zero<L>(l.limbs().size)")
+        assertContains(modulus, "BoxedLimbs.zero<L>(l.limbs().size.toUsize())")
         assertContains(modulus, "Elem<L, Unencoded>(limbs = limbs, encoding = PhantomData())")
-        assertContains(modulus, "public open fun allocZero(): BoxedLimbs<M> = BoxedLimbs.zero<M>(this.limbs.size)")
+        assertContains(modulus, "public open fun allocZero(): BoxedLimbs<M> = BoxedLimbs.zero<M>(this.limbs.size.toUsize())")
     }
 
     @Test
@@ -124,10 +124,10 @@ class SettledTypesTest {
 
     @Test
     fun anAliasOfASliceOrABoxIsWrittenInPlace() {
-        assertContains(types("common/commonMain:bigint/Bigint.kt"), "out[out.size - 1] = out[out.size - 1] and")
+        assertContains(types("common/commonMain:bigint/Bigint.kt"), "out[out.size.toUsize() - 1u] = out[out.size.toUsize() - 1u] and")
         val modules = modules("common/commonMain:bigint/boxed/Boxed.kt")
         assertContains(modules, "public var limbs: MutableList<Limb>,")
-        assertContains(modules, "BoxedLimbs<M>(limbs = MutableList(len) { 0uL }, m = PhantomData())")
+        assertContains(modules, "BoxedLimbs<M>(limbs = MutableList(len.toIndex()) { 0uL }, m = PhantomData())")
         assertContains(modules("common/commonMain:bigint/priv/Private.kt"), "PrivateExponent(limbs = dP.intoLimbs())")
     }
 
@@ -165,7 +165,7 @@ class SettledTypesTest {
         val writer = modules("common/commonMain:io/derwriter/DerWriter.kt")
         assertContains(writer, "import io.github.kotlinmania.demo.io.der.from\n")
         assertContains(writer, "import io.github.kotlinmania.demo.io.writer.from\n")
-        assertContains(writer, "Int.from(length)")
+        assertContains(writer, "Usize.from(length)")
     }
 
     @Test
@@ -178,13 +178,13 @@ class SettledTypesTest {
     @Test
     fun anArrayGivenAsASliceIsAListInATuple() {
         val bigint = modules("common/commonMain:bigint/Bigint.kt")
-        assertContains(bigint, "val one = ULongArray(MAX_LIMBS) { 0uL }")
+        assertContains(bigint, "val one = ULongArray(MAX_LIMBS.toIndex()) { 0uL }")
         assertContains(bigint, "AliasingSlices3OfTuple2(Pair(AliasingSlices2OfMutSlice(inOut.derefMut()), one1.asList()))")
     }
 
     @Test
     fun aWrappedSizeOfCIsTheWidthThatCHas() {
-        assertContains(modules("common/commonMain:limb/Limb.kt"), "BitIndex(Wrapping((LIMB_BITS - leadingBits).toULong()))")
+        assertContains(modules("common/commonMain:limb/Limb.kt"), "BitIndex(Wrapping(LIMB_BITS - leadingBits))")
     }
 
     private companion object {

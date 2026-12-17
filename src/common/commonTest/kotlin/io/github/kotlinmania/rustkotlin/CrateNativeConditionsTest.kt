@@ -484,7 +484,7 @@ class CrateNativeConditionsTest {
                     "internal fun sumCalledByC(r: Int, a: Int, c: Int, d: Int, n: Int): Int {\n" +
                     "    val dValue = Carry.typeLayout().readNative(d.toUInt().toLong())\n" +
                     "    val kmResult = sum(MutPtr(r.toUInt().toLong()), ConstPtr(a.toUInt().toLong()), " +
-                    "Carry.typeLayout().readNative(c.toUInt().toLong()), dValue, n.toUInt().toLong().toULong().toInt())\n" +
+                    "Carry.typeLayout().readNative(c.toUInt().toLong()), dValue, n.toUInt().toLong().toULong().toUsize())\n" +
                     "    Carry.typeLayout().writeNative(d.toUInt().toLong(), dValue)\n" +
                     "    return (kmResult.toLong()).toInt()\n" +
                     "}" in wasi,

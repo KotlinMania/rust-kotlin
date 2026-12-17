@@ -244,16 +244,16 @@ atomicSpecs:
     numericKind: I128
   - owner: AtomicUsize
     rawPrim: usize
-    ktValueType: Int
-    numericKind: I32
+    ktValueType: Usize
+    numericKind: USIZE
     alignType: Align8
-    storageType: Int
+    storageType: Usize
   - owner: AtomicIsize
     rawPrim: isize
-    ktValueType: Int
-    numericKind: I32
+    ktValueType: Isize
+    numericKind: ISIZE
     alignType: Align8
-    storageType: Int
+    storageType: Isize
   - owner: AtomicPtr
     ktValueType: MutPtr
     alignType: Align8
@@ -274,6 +274,9 @@ scannerScalarDescriptors:
   - { kind: U64, kotlinType: ULong, defaultExpr: "0uL", arrayType: ULongArray, size: 8, align: 8 }
   - { kind: I128, kotlinType: I128, defaultExpr: "I128()", size: 16, align: 16 }
   - { kind: U128, kotlinType: U128, defaultExpr: "U128()", size: 16, align: 16 }
+  # As wide as a pointer of the target: `scalarKindSizeAndAlign`.
+  - { kind: ISIZE, kotlinType: Isize, defaultExpr: "0.toIsize()" }
+  - { kind: USIZE, kotlinType: Usize, defaultExpr: "0u.toUsize()" }
   - { kind: F32, kotlinType: Float, defaultExpr: "0.0f", arrayType: FloatArray, size: 4, align: 4 }
   - { kind: F64, kotlinType: Double, defaultExpr: "0.0", arrayType: DoubleArray, size: 8, align: 8 }
   - { kind: BOOL, kotlinType: Boolean, defaultExpr: "false", arrayType: BooleanArray, arrayFactory: booleanArrayOf, size: 1, align: 1 }

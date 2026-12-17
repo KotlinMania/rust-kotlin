@@ -27,9 +27,9 @@ class MutableArrayBorrowTest {
                 """,
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.chunksExactMut")
-        assertContains(kt, "val k = UByteArray(32) { 0u.toUByte() }\n    fill(k.chunksExactMut(k.size + 1).intoRemainder())\n    return k")
-        assertContains(kt, "val k = UByteArray(4) { 0u.toUByte() }\n    fill(k.chunksExactMut(k.size + 1).intoRemainder())\n    return k")
-        assertContains(kt, "fun lent(k: UByteArray) {\n    fill(k.chunksExactMut(k.size + 1).intoRemainder())")
+        assertContains(kt, "val k = UByteArray(32) { 0u.toUByte() }\n    fill(k.chunksExactMut((k.size + 1).toUsize()).intoRemainder())\n    return k")
+        assertContains(kt, "val k = UByteArray(4) { 0u.toUByte() }\n    fill(k.chunksExactMut((k.size + 1).toUsize()).intoRemainder())\n    return k")
+        assertContains(kt, "fun lent(k: UByteArray) {\n    fill(k.chunksExactMut((k.size + 1).toUsize()).intoRemainder())")
         assertFalse("toMutableList()" in kt, kt)
     }
 
@@ -45,8 +45,8 @@ class MutableArrayBorrowTest {
                 pub fn head(b: &mut [u8; 64], n: usize) -> &mut [u8] { let c = &mut b[..n]; c }
                 """,
             )
-        assertContains(kt, "fun asMutBytes(): MutableList<UByte> = this.bytes.chunksExactMut(this.bytes.size + 1).intoRemainder()")
-        assertContains(kt, "val c = b.chunksExactMut(b.size + 1).intoRemainder().subList(0, n)")
+        assertContains(kt, "fun asMutBytes(): MutableList<UByte> = this.bytes.chunksExactMut((this.bytes.size + 1).toUsize()).intoRemainder()")
+        assertContains(kt, "val c = b.chunksExactMut((b.size + 1).toUsize()).intoRemainder().subList(0, n.toIndex())")
     }
 
     @Test

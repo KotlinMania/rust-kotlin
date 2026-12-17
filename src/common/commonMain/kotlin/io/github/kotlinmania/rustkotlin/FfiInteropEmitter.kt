@@ -220,8 +220,7 @@ private const val WRAPPING_WRAP_KIND = "WRAPPING"
 private val SCALAR_NEWTYPE_WRAP_KINDS = setOf("DIRECT_CTOR", NON_ZERO_WRAP_KIND, WRAPPING_WRAP_KIND)
 
 /**
- * core's NonZero integers, each with the kind of the Kotlin value its `get()` yields. In C each is the integer
- * it holds, which for `usize` and `isize` is as wide as a pointer; the Kotlin classes hold those two as `Int`.
+ * core's NonZero integers, each with the kind of the Kotlin value its `get()` yields. In C each is the integer it holds.
  */
 internal val CORE_NON_ZERO_INTEGER_VALUE_KINDS: Map<String, NumericKind> =
     mapOf(
@@ -229,12 +228,12 @@ internal val CORE_NON_ZERO_INTEGER_VALUE_KINDS: Map<String, NumericKind> =
         "NonZeroU16" to NumericKind.U16,
         "NonZeroU32" to NumericKind.U32,
         "NonZeroU64" to NumericKind.U64,
-        "NonZeroUsize" to NumericKind.I32,
+        "NonZeroUsize" to NumericKind.USIZE,
         "NonZeroI8" to NumericKind.I8,
         "NonZeroI16" to NumericKind.I16,
         "NonZeroI32" to NumericKind.I32,
         "NonZeroI64" to NumericKind.I64,
-        "NonZeroIsize" to NumericKind.I32,
+        "NonZeroIsize" to NumericKind.ISIZE,
     )
 
 internal enum class CAbiBridgeKind {
@@ -514,6 +513,17 @@ internal val C_ABI_BRIDGE_DESCRIPTORS: Map<CAbiBridgeKind, CAbiBridgeDescriptor>
 
 private val NUMERIC_KIND_TO_BRIDGE_KIND: Map<NumericKind, CAbiBridgeKind>
     get() = C_ABI_BRIDGE_TABLES_MEMO.get().numericToBridge
+
+/** How a wrapper carries a number of [kind], of which `usize` and `isize` are as wide as the target's pointers. */
+private fun bridgeKindOf(
+    kind: NumericKind,
+    cfgProfile: CfgTargetProfile,
+): CAbiBridgeKind? =
+    when (kind) {
+        NumericKind.USIZE -> TargetCWidthProfile.from(cfgProfile).ptrUnsigned
+        NumericKind.ISIZE -> TargetCWidthProfile.from(cfgProfile).ptrSigned
+        else -> NUMERIC_KIND_TO_BRIDGE_KIND[kind]
+    }
 
 internal fun bridgeDescriptorFor(kind: CAbiBridgeKind): CAbiBridgeDescriptor =
     C_ABI_BRIDGE_DESCRIPTORS.getValue(kind)
@@ -1117,19 +1127,13 @@ internal class FfiInteropCollector(
                 }
             } ?: return null
         val numKind = NumericKind.entries.firstOrNull { it.name == matchedRepr } ?: NumericKind.U32
-        val bridgeKind = NUMERIC_KIND_TO_BRIDGE_KIND[numKind] ?: CAbiBridgeKind.I32
+        val bridgeKind = bridgeKindOf(numKind, activeCfgProfile) ?: CAbiBridgeKind.I32
         return CAbiEnumParamSpec(bridgeKind = bridgeKind, usesValueProperty = true, valueNumericKind = numKind)
     }
 
     private fun coreNonZeroAbiSpec(coreName: String): TransparentNewtypeAbiSpec? {
         val valueKind = CORE_NON_ZERO_INTEGER_VALUE_KINDS[coreName] ?: return null
-        val widths = TargetCWidthProfile.from(activeCfgProfile)
-        val bridgeKind =
-            when (coreName) {
-                "NonZeroUsize" -> widths.ptrUnsigned
-                "NonZeroIsize" -> widths.ptrSigned
-                else -> NUMERIC_KIND_TO_BRIDGE_KIND.getValue(valueKind)
-            }
+        val bridgeKind = bridgeKindOf(valueKind, activeCfgProfile) ?: return null
         return TransparentNewtypeAbiSpec(fieldName = "get()", bridgeKind = bridgeKind, wrapKind = NON_ZERO_WRAP_KIND, valueKind = valueKind)
     }
 
@@ -1167,15 +1171,14 @@ internal class FfiInteropCollector(
                 paramOnly = true,
             )
         }
-        // `Int` is what `i32`, `isize` and `usize` all become, and C takes them at different widths.
-        val kind = resolveNumericKind(arg)?.takeIf { it != NumericKind.I32 } ?: return null
-        val bridgeKind = NUMERIC_KIND_TO_BRIDGE_KIND[kind] ?: return null
+        val kind = resolveNumericKind(arg) ?: return null
+        val bridgeKind = bridgeKindOf(kind, activeCfgProfile) ?: return null
         return TransparentNewtypeAbiSpec(fieldName = fieldName, bridgeKind = bridgeKind, wrapKind = "DIRECT_CTOR", valueKind = kind, paramOnly = true)
     }
 
     /**
      * How C takes the transparent newtype [decl] over a `usize`, an `isize` or a `Wrapping` integer, or null for any other
-     * type. The Kotlin class holds the first two as `Int`, and C has them as wide as a pointer.
+     * type. C has the first two as wide as a pointer.
      */
     internal fun integerNewtypeSpec(decl: Item.Struct): TransparentNewtypeAbiSpec? {
         if (!StructLayoutComputer.parseStructRepr(decl.attrs).isTransparent) return null
@@ -1192,20 +1195,14 @@ internal class FfiInteropCollector(
                 null
             }
         val integer = (unwrapTypeAliases(wrapped ?: held, resolveTypeAliasTarget) as? SynType.Path)?.path?.lastCleanIdent() ?: return null
-        val widths = TargetCWidthProfile.from(activeCfgProfile)
-        // Kotlin has a `usize` as an `Int`, and C's own name for one, `size_t`, as what C has.
-        val named = ((wrapped ?: field.ty) as? SynType.Path)?.path?.lastCleanIdent().orEmpty()
-        val sizeKind = if (isCPointerWidthUnsignedTypeName(named) || isCPointerWidthSignedTypeName(named)) null else NumericKind.I32
-        val (bridgeKind, valueKind) =
+        val valueKind =
             when {
-                integer == "usize" || isCPointerWidthUnsignedTypeName(integer) -> widths.ptrUnsigned to sizeKind
-                integer == "isize" || isCPointerWidthSignedTypeName(integer) -> widths.ptrSigned to sizeKind
+                integer == "usize" || isCPointerWidthUnsignedTypeName(integer) -> NumericKind.USIZE
+                integer == "isize" || isCPointerWidthSignedTypeName(integer) -> NumericKind.ISIZE
                 wrapped == null -> return null
-                else -> {
-                    val kind = NumericKind.entries.firstOrNull { it.name == integer.uppercase() } ?: return null
-                    (NUMERIC_KIND_TO_BRIDGE_KIND[kind] ?: return null) to kind
-                }
+                else -> NumericKind.entries.firstOrNull { it.name == integer.uppercase() } ?: return null
             }
+        val bridgeKind = bridgeKindOf(valueKind, activeCfgProfile) ?: return null
         return TransparentNewtypeAbiSpec(
             fieldName = if (wrapped == null) fieldName else "$fieldName.value",
             bridgeKind = bridgeKind,
@@ -2396,7 +2393,7 @@ internal class FfiInteropCollector(
             }
             if (!renderedKotlinType.endsWith("?")) {
                 val numericKind = resolveNumericKind(renderedKotlinType) ?: unwrappedPathIdent?.let(resolveNumericKind)
-                val mappedBridge = numericKind?.let(NUMERIC_KIND_TO_BRIDGE_KIND::get)
+                val mappedBridge = numericKind?.let { bridgeKindOf(it, cfgProfile) }
                 if (mappedBridge != null) return mappedBridge
             }
             val widths = TargetCWidthProfile.from(cfgProfile)

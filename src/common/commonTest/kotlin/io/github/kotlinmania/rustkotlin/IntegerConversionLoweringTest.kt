@@ -35,8 +35,8 @@ class IntegerConversionLoweringTest {
         assertContains(kt, "Wrapping((x.value xor y.value) xor z.value)")
         assertContains(kt, "h[0] = Wrapping(h[0].value + a.value)")
         assertContains(kt, "h[1] = Wrapping((h[0].value and a.value) + a.value.inv())")
-        assertContains(kt, "Wrapping((((x.value.toUInt() + x.value.toUInt()).toUByte()).toUInt() shl (n and 7)).toUByte())")
-        assertContains(kt, "= x.value.toUInt() < n.toUInt()")
+        assertContains(kt, "Wrapping((((x.value.toUInt() + x.value.toUInt()).toUByte()).toUInt() shl (n.toInt() and 7)).toUByte())")
+        assertContains(kt, "= x.value < n")
     }
 
     @Test

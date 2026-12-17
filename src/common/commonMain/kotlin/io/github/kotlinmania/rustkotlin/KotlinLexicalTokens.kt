@@ -1479,9 +1479,14 @@ internal data class SingleLineLocalDecl(
  * filtering answer whole-identifier, `.member(...)` call, `.inv()`, `Atomic*`, and tuple
  * destructuring queries in O(1) without Regexes or repeated full-file re-tokenization.
  */
+
+/** A write to an element, for which Kotlin calls `set`: `a[i] = x`, `a[i] += x`. */
+private val INDEXED_WRITE = Regex("][ \\t]*[-+*/%]?=(?!=)")
+
 internal class KotlinCodeTokenIndex(
     source: String,
 ) : KotlinTokenWalker(source) {
+    val hasIndexedWrite: Boolean = INDEXED_WRITE.containsMatchIn(source)
     val identifiers: Set<String>
     val unqualifiedIdentifiers: Set<String>
     val unqualifiedCallNames: Set<String>

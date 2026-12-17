@@ -267,7 +267,7 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(kt, "closure@{ x ->")
         assertContains(kt, "return@closure true")
         assertEquals(2, Regex("ArrayDeque\\(items\\)\\.removeFirstOrNull\\(\\)").findAll(kt).count())
-        assertContains(kt, "(if (step > 0 && !anyZero) 1u else 0u).toUByte()")
+        assertContains(kt, "(if (step > 0u && !anyZero) 1u else 0u).toUByte()")
     }
 
     @Test fun synMacroOnlyApproximatesWithConstantsAndConditionalsWhileDestructorSuppressionFailsExplicitly() {
@@ -767,8 +767,8 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(punctRichKt, "public open class Iter<T>(public var inner: ArrayDeque<T>)")
         assertContains(punctRichKt, "public open class IterMut<T>(public var inner: IterMutTrait<T>)")
         assertContains(punctRichKt, "public open class IntoIter<T>(public var inner: ArrayDeque<T>)")
-        assertContains(punctRichKt, "public open fun index(index: Int): T")
-        assertContains(punctRichKt, "public open fun indexMut(index: Int): T")
+        assertContains(punctRichKt, "public open fun index(index: Usize): T")
+        assertContains(punctRichKt, "public open fun indexMut(index: Usize): T")
         assertContains(punctRichKt, "public open fun nextBack(): T?")
         assertContains(punctRichKt, "return this.inner.removeFirstOrNull()")
         assertContains(punctRichKt, "return this.inner.removeLastOrNull()")
@@ -873,7 +873,7 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(pqKt, "parseQuoteParsePat(input)")
         assertContains(pqKt, "override fun hashCode(): Int")
         assertFalse(pqKt.contains("core.hash"))
-        assertContains(pqKt, "checkedNext(a: Int, b: Int): Int?")
+        assertContains(pqKt, "checkedNext(a: Usize, b: Usize): Usize?")
 
         val privateReexportMacroSource =
             """
@@ -1109,7 +1109,7 @@ class SingleFileTranslationSynAndMacrosTest {
         val kt = renderSingleKotlinFile(rustSource, header).text
 
         assertContains(kt, "import io.github.kotlinmania.procmacro.Span as CompilerSpan")
-        assertContains(kt, "public fun interface HttpMallocFunctionFn {\n    public operator fun invoke(arg0: ULong): MutPtr\n}")
+        assertContains(kt, "public fun interface HttpMallocFunctionFn {\n    public operator fun invoke(arg0: Usize): MutPtr\n}")
         assertFalse(kt.contains("typealias Unit ="))
         assertContains(kt, "public open class RawColor(public var rgba: UInt? = null)")
         assertFalse(kt.contains("RawColor).finishNonExhaustive"))
@@ -1376,9 +1376,9 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(kt, "public open class BoxVal<T>(public var inner: T)")
         assertContains(kt, "public fun <T : BytewiseEq> BoxVal<T>.score(): Int")
         assertContains(kt, "public fun <T : ScoreBound> readScore(item: T): Int")
-        assertContains(kt, "total += 0 + 3")
-        assertContains(kt, "total += 1 + 3")
-        assertContains(kt, "total += 2 + 3")
+        assertContains(kt, "total += 0u.toUsize() + 3u.toUsize()")
+        assertContains(kt, "total += 1u.toUsize() + 3u.toUsize()")
+        assertContains(kt, "total += 2u.toUsize() + 3u.toUsize()")
         assertContains(kt, "total + 3")
         assertContains(kt, "opt != null && opt > 0")
     }
@@ -1445,7 +1445,7 @@ class SingleFileTranslationSynAndMacrosTest {
         val kt = renderSingleKotlinFile(rustSource).text
         assertContains(kt, "Computes an offset while logging diagnostics.")
         assertContains(kt, "Keep this inline comment intact.")
-        assertContains(kt, "public fun computeOffset(valIn: Int): Int")
+        assertContains(kt, "public fun computeOffset(valIn: Usize): Usize")
         assertContains(kt, "return valIn + 1")
     }
 

@@ -491,16 +491,17 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
                         ctx.renderStreamAsExpr(elemStream)
                     }
                 }
+            val countKind = if (emitter.headerContext.rawAbiMode) NumericKind.I32 else NumericKind.USIZE
             val countInt =
-                emitter.withExpectedTargetAndKind(null, NumericKind.I32) {
+                emitter.withExpectedTargetAndKind(null, countKind) {
                     val parsedCount = parse2(ExprParse::parse, countStream.clone()).getOrNull()
                     val rawCount =
                         if (parsedCount != null) {
-                            emitter.renderTypedNumericInitializer(parsedCount, NumericKind.I32, ctx.indent, ctx.selfTypeName)
+                            emitter.renderTypedNumericInitializer(parsedCount, countKind, ctx.indent, ctx.selfTypeName)
                         } else {
                             ctx.renderStreamAsExpr(countStream)
                         }
-                    emitter.normalizeArrayLengthToIntExpr(rawCount, parsedCount, ctx.selfTypeName)
+                    if (countKind == NumericKind.USIZE) rawCount else emitter.normalizeArrayLengthToIntExpr(rawCount, parsedCount, ctx.selfTypeName)
                 }
             val repeatElemTy =
                 elemTarget?.takeIf { it !in setOf("Any", "Any?", "Nothing", "*") }
@@ -1693,27 +1694,21 @@ internal open class RustLiteralKotlinEmitter(
                         else -> clean
                     }
                 NumericKind.I64 -> if (low64 != null && low64 >= 0x8000000000000000uL) "${clean}uL.toLong()" else "${clean}L"
+                NumericKind.USIZE -> usizeLiteral(clean, low64)
+                NumericKind.ISIZE -> isizeLiteral(clean, low64)
                 else -> if (low64 != null && low64 >= 0x8000000000000000uL) "${clean}uL" else clean
             }
         }
-        val pointerWidth = emitter.activeCfgProfile.pointerWidth
-        val useRawPointerInt = emitter.headerContext.rawAbiMode || emitter.inExternAbiSignature
         return when (suffix) {
             "u8" -> "${clean}u.toUByte()"
             "u16" -> "${clean}u.toUShort()"
             "u32" -> "${clean}u"
             "usize" ->
                 when {
-                    useRawPointerInt ->
-                        when (pointerWidth) {
-                            16 -> "${clean}u.toUShort()"
-                            32 -> "${clean}u"
-                            else -> "${clean}uL"
-                        }
                     expected == NumericKind.U64 -> "${clean}uL"
                     expected == NumericKind.U32 -> if (low64 != null && low64 > 0xFFFFFFFFuL) "${clean}uL.toUInt()" else "${clean}u"
                     expected == NumericKind.I64 -> if (low64 != null && low64 >= 0x8000000000000000uL) "${clean}uL.toLong()" else "${clean}L"
-                    else -> clean
+                    else -> usizeLiteral(clean, low64)
                 }
             "u64" -> "${clean}uL"
             "i8" -> if (low64 != null && low64 in 0x80uL..0xFFuL) "$clean.toByte()" else clean
@@ -1721,16 +1716,10 @@ internal open class RustLiteralKotlinEmitter(
             "i32" -> if (low64 != null && low64 in 0x80000000uL..0xFFFFFFFFuL) "$clean.toInt()" else clean
             "isize" ->
                 when {
-                    useRawPointerInt ->
-                        when (pointerWidth) {
-                            16 -> "($clean).toShort()"
-                            32 -> clean
-                            else -> "${clean}L"
-                        }
                     expected == NumericKind.I64 -> if (low64 != null && low64 >= 0x8000000000000000uL) "${clean}uL.toLong()" else "${clean}L"
                     expected == NumericKind.U64 -> "${clean}uL"
                     expected == NumericKind.U32 -> if (low64 != null && low64 > 0xFFFFFFFFuL) "${clean}uL.toUInt()" else "${clean}u"
-                    else -> clean
+                    else -> isizeLiteral(clean, low64)
                 }
             "i64" -> if (low64 != null && low64 >= 0x8000000000000000uL) "${clean}uL.toLong()" else "${clean}L"
             "f16" -> renderIntAsFloatKind(clean, nonDecAtom, NumericKind.F16)!!
@@ -1740,6 +1729,16 @@ internal open class RustLiteralKotlinEmitter(
             else -> clean
         }
     }
+
+    private fun usizeLiteral(digits: String, value: ULong?): String =
+        if (value != null && value > UInt.MAX_VALUE) "${digits}uL.toUsize()" else "${digits}u.toUsize()"
+
+    private fun isizeLiteral(digits: String, value: ULong?): String =
+        when {
+            value != null && value > Long.MAX_VALUE.toULong() -> "${digits}uL.toIsize()"
+            value != null && value > Int.MAX_VALUE.toUInt() -> "${digits}L.toIsize()"
+            else -> "$digits.toIsize()"
+        }
 
     open fun emitFloatLiteral(digits: String, suffix: String): String {
         val clean = digits.replace("_", "")
@@ -2729,7 +2728,7 @@ private class ExprPathResolutionEmitter(
                     val constArgs =
                         explicitArgs.mapNotNull { arg ->
                             when (arg) {
-                                is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, "", selfTypeName)
+                                is GenericArgument.ConstArg -> emitter.renderConstArgument(arg.expr, "", selfTypeName)
                                 is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
                                 else -> null
                             }
@@ -2970,7 +2969,7 @@ private class ExprPathResolutionEmitter(
                         .orEmpty()
                         .mapNotNull { arg ->
                             when (arg) {
-                                is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, "", selfTypeName)
+                                is GenericArgument.ConstArg -> emitter.renderConstArgument(arg.expr, "", selfTypeName)
                                 is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
                                 else -> null
                             }
@@ -3274,7 +3273,7 @@ private class ExprPathResolutionEmitter(
                         val constArgs =
                             explicitArgs.mapNotNull { arg ->
                                 when (arg) {
-                                    is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, "", selfTypeName)
+                                    is GenericArgument.ConstArg -> emitter.renderConstArgument(arg.expr, "", selfTypeName)
                                     is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
                                     else -> null
                                 }
@@ -3332,12 +3331,9 @@ private class ExprPathResolutionEmitter(
                         "U128" -> if (constName == "MIN") "U128.ONE" else "U128.MAX_VALUE"
                         "Byte" -> if (constName == "MIN") "Byte.MIN_VALUE" else "Byte.MAX_VALUE"
                         "Short" -> if (constName == "MIN") "Short.MIN_VALUE" else "Short.MAX_VALUE"
-                        "Int" ->
-                            when {
-                                inner == "NonZeroUsizeInner" && constName == "MIN" -> "1"
-                                constName == "MIN" -> "Int.MIN_VALUE"
-                                else -> "Int.MAX_VALUE"
-                            }
+                        "Usize" -> if (constName == "MIN") "Usize.ONE" else "Usize.MAX_VALUE"
+                        "Isize" -> if (constName == "MIN") "Isize.MIN_VALUE" else "Isize.MAX_VALUE"
+                        "Int" -> if (constName == "MIN") "Int.MIN_VALUE" else "Int.MAX_VALUE"
                         "Long" -> if (constName == "MIN") "Long.MIN_VALUE" else "Long.MAX_VALUE"
                         "I128" -> if (constName == "MIN") "I128.MIN_VALUE" else "I128.MAX_VALUE"
                         else -> null
@@ -3408,24 +3404,12 @@ private class ExprPathResolutionEmitter(
             }
             val fixedBits = INT_BITS_BY_PRIM[prim]
             if (fixedBits != null || prim == "usize" || prim == "isize") {
-                if (c == "BITS") return fixedBits ?: if (headerContext.rawAbiMode) "64u" else "32u"
+                val pointerSized =
+                    if (fixedBits == null) resolvedPrimOwnerAndBits(emitter.resolvePointerSizedNumericKind(signed = prim == "isize")) else null
+                if (c == "BITS") return fixedBits ?: pointerSized?.second
                 if (c == "MIN" || c == "MAX") {
+                    if (pointerSized != null) return "${pointerSized.first}.${c}_VALUE"
                     return when (prim) {
-                        "usize" ->
-                            when (emitter.resolvePointerSizedNumericKind(signed = false)) {
-                                NumericKind.U64 -> "ULong.${c}_VALUE"
-                                NumericKind.U32 -> "UInt.${c}_VALUE"
-                                NumericKind.U16 -> "UShort.${c}_VALUE"
-                                NumericKind.I64 -> if (c == "MIN") "0L" else "Long.MAX_VALUE"
-                                NumericKind.I16 -> if (c == "MIN") "0.toShort()" else "Short.MAX_VALUE"
-                                else -> if (c == "MIN") "0" else "Int.MAX_VALUE"
-                            }
-                        "isize" ->
-                            when (emitter.resolvePointerSizedNumericKind(signed = true)) {
-                                NumericKind.I64 -> "Long.${c}_VALUE"
-                                NumericKind.I16 -> "Short.${c}_VALUE"
-                                else -> "Int.${c}_VALUE"
-                            }
                         "u128" -> "U128.${c}_VALUE"
                         "i128" -> "I128.${c}_VALUE"
                         else -> "${rustTypeIdentToKotlin(prim)}.${c}_VALUE"

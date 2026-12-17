@@ -67,15 +67,15 @@ class InferredTypesTest {
     @Test
     fun aConversionGoesToTheTypeItsResultIsUsedAs() {
         val tag = translate("into", "lib.rs" to "pub mod split;\npub mod tag;", "split.rs" to SPLIT, "tag.rs" to TAG)("common/commonMain:tag/Tag.kt")
-        assertContains(tag, "public fun sealed(raw: UByteArray): Int = finish(Tag.from(raw))")
+        assertContains(tag, "public fun sealed(raw: UByteArray): Usize = finish(Tag.from(raw))")
         assertContains(tag, "val tag = when (val tryResult = Tag.tryFrom(data))")
         val over = translate("over", "lib.rs" to "pub mod over;\npub mod uses;", "over.rs" to OVER, "uses.rs" to USES)
         val declared = over("common/commonMain:over/Over.kt")
-        assertContains(declared, "public fun within(data: MutableList<UByte>): Int = encrypt(Overlapping.from(data))")
-        assertContains(declared, "public fun one(a: UByteArray): Int = update(AsChunks.from((a).asList()))")
+        assertContains(declared, "public fun within(data: MutableList<UByte>): Usize = encrypt(Overlapping.from(data))")
+        assertContains(declared, "public fun one(a: UByteArray): Usize = update(AsChunks.from((a).asList()))")
         val uses = over("common/commonMain:uses/Uses.kt")
         assertContains(uses, "import io.github.kotlinmania.demo.over.from\n")
-        assertContains(uses, "public fun near(len: BlockLen): Int = Int.from(len)")
+        assertContains(uses, "public fun near(len: BlockLen): Usize = Usize.from(len)")
     }
 
     @Test

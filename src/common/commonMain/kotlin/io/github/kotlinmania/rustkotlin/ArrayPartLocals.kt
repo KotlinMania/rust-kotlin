@@ -35,9 +35,20 @@ internal class ArrayRange(
     val type: String,
     val start: String,
     val end: String,
+    /** Where the part begins and all its indices, by the type that [array] is indexed by: a `Vec` takes a `usize`. */
+    val first: String,
+    val indices: String,
 ) {
     fun ownView(indent: String): String = "${renderOwnArrayView(array, type, indent)}.subList($start, $end)"
 }
+
+/** The indices of [list], the Kotlin text of [expr], by the type that it is indexed by: a `Vec` takes a `usize`. */
+internal fun KotlinJ2KEmitter.indicesOf(expr: Expr, list: String, selfTypeName: String?): String =
+    if (isLibraryVec(inferExprRenderedType(expr, selfTypeName))) "0u.toUsize() until $list.len()" else "$list.indices"
+
+/** Whether [type] is the library's `Vec` where its functions take a `usize` as they do in Rust. */
+internal fun KotlinJ2KEmitter.isLibraryVec(type: String?): Boolean =
+    !headerContext.rawAbiMode && type?.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
 
 internal fun KotlinJ2KEmitter.arrayRange(
     expr: Expr,
@@ -53,17 +64,28 @@ internal fun KotlinJ2KEmitter.arrayRange(
     val isVec = type.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
     if (type !in PRIMITIVE_ARRAY_TYPES && !isVec) return null
     val array = renderExpr(source, indent, selfTypeName)
-    val end = range.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+    val end = range.end?.let { renderKotlinBound(it, indent, selfTypeName) }
+    val isClosed = range.limits is RangeLimits.Closed
+    val start = range.start?.let { renderKotlinBound(it, indent, selfTypeName) } ?: "0"
+    val lastIndex =
+        when {
+            end == null -> if (isVec) "$array.len().toIndex()" else "$array.size"
+            isClosed -> "($end) + 1"
+            else -> end
+        }
+    val first = if (isVec) range.start?.let { renderUsize(it, indent, selfTypeName) } ?: "0u.toUsize()" else start
     return ArrayRange(
         base = source,
         array = array,
         type = type,
-        start = range.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) } ?: "0",
-        end =
-            when {
-                end == null -> if (isVec) "$array.len()" else "$array.size"
-                range.limits is RangeLimits.Closed -> "($end) + 1"
-                else -> end
+        start = start,
+        end = lastIndex,
+        first = first,
+        indices =
+            if (isVec) {
+                "$first ${if (isClosed) ".." else "until"} ${range.end?.let { renderUsize(it, indent, selfTypeName) } ?: "$array.len()"}"
+            } else {
+                "$start until $lastIndex"
             },
     )
 }

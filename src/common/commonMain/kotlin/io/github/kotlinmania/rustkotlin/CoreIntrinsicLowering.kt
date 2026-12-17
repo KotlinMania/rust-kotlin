@@ -59,9 +59,9 @@ internal open class CoreIntrinsicPackageScope(
     val ptrPkg: String = "$coreNs.ptr"
     val rawAbi: Boolean get() = emitter.headerContext.rawAbiMode
 
-    fun usizeLiteral(lit: Int): String = if (rawAbi) "${lit}uL" else "$lit"
+    fun usizeLiteral(lit: Int): String = if (rawAbi) "${lit}uL" else "${lit}u.toUsize()"
 
-    fun asUsizeExpr(expr: String): String = if (rawAbi) "$expr.toULong()" else "$expr.toInt()"
+    fun asUsizeExpr(expr: String): String = if (rawAbi) "$expr.toULong()" else "$expr.toUsize()"
 
     fun importIntr(sym: String): String {
         CoreIntrinsicLowering.registerCoreImport(emitter, "$intrPkg.$sym")
@@ -249,9 +249,9 @@ private object LayoutAndReflectionIntrinsicFamilyRule : CoreIntrinsicFamilyRule(
                             (argRenderedTy.startsWith("ConstPtr") || argRenderedTy.startsWith("MutPtr") || ".ptr." in argRenderedTy)
                     if (isPtrArg) {
                         val atomPtr = if (ctx.emitter.isAtomicPostfixReceiver(firstArg, ptrExpr)) ptrExpr else "($ptrExpr)"
-                        "(if ($atomPtr.rawMeta > 0L) ($atomPtr.rawMeta * ($layout).sizeBytes).toInt() else ($layout).sizeBytes.toInt())"
+                        "(if ($atomPtr.rawMeta > 0L) ($atomPtr.rawMeta * ($layout).sizeBytes).toUsize() else ($layout).sizeBytes.toUsize())"
                     } else {
-                        "($layout).sizeBytes.toInt()"
+                        "($layout).sizeBytes.toUsize()"
                     }
                 }
             }
@@ -319,9 +319,9 @@ private object PointerAndMemoryIntrinsicFamilyRule : CoreIntrinsicFamilyRule() {
                 val sizeExpr = if (pointeeSynType != null) "maxOf(1L, (${ctx.layoutOf(pointeeSynType)}).sizeBytes)" else "1L"
                 val diffDiv = "((${ctx.rawAddrOf(0)} - ${ctx.rawAddrOf(1)}) / $sizeExpr)"
                 when {
-                    ctx.canonicalName == "ptr_offset_from_unsigned" && ctx.rawAbi -> "$diffDiv.toULong()"
+                    ctx.canonicalName == "ptr_offset_from_unsigned" -> ctx.asUsizeExpr(diffDiv)
                     ctx.rawAbi -> diffDiv
-                    else -> "$diffDiv.toInt()"
+                    else -> "$diffDiv.toIsize()"
                 }
             }
             "ptr_mask" -> "${ctx.importPtr("ConstPtr")}(${ctx.rawAddrOf(0)} and (${ctx.renderedArgs[1]}).toLong())"
@@ -1374,7 +1374,7 @@ public object CoreIntrinsicLowering {
         if (canonical in USIZE_RETURN_INTRINSICS) {
             return when {
                 emitter.headerContext.rawAbiMode -> "ULong"
-                else -> "Int"
+                else -> "Usize"
             }
         }
         if (canonical in setOf("add_with_overflow", "sub_with_overflow", "mul_with_overflow")) {
@@ -1662,8 +1662,8 @@ public object CoreIntrinsicLowering {
     internal fun rustScalarToNumericKind(prim: String, emitter: KotlinJ2KEmitter): NumericKind? =
         activeRules().numericKindValMap("rustFixedScalarKinds")[prim]
             ?: when (prim) {
-                "isize" -> if (emitter.headerContext.rawAbiMode) NumericKind.I64 else NumericKind.I32
-                "usize" -> if (emitter.headerContext.rawAbiMode) NumericKind.U64 else NumericKind.U32
+                "isize" -> if (emitter.headerContext.rawAbiMode) NumericKind.I64 else NumericKind.ISIZE
+                "usize" -> if (emitter.headerContext.rawAbiMode) NumericKind.U64 else NumericKind.USIZE
                 else -> null
             }
 

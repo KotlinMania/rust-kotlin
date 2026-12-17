@@ -466,7 +466,7 @@ public object StructLayoutComputer {
                         activeBitCursor = 0
                     }
                     val numKind = emitter.resolveNumericKind(ktFieldType)
-                    val isSignedBitfield = numKind in setOf(NumericKind.I8, NumericKind.I16, NumericKind.I32, NumericKind.I64)
+                    val isSignedBitfield = numKind in setOf(NumericKind.I8, NumericKind.I16, NumericKind.I32, NumericKind.I64, NumericKind.ISIZE)
                     computedBitfields +=
                         ComputedBitfieldLayout(
                             name = ktFieldName,
@@ -539,7 +539,7 @@ public object StructLayoutComputer {
                     .filterIsInstance<GenericParam.ConstParam>()
                     .map { cp ->
                         val raw = cp.ident.toString().removePrefix("r#")
-                        raw to rustValueIdentToKotlin(cp.ident.toString())
+                        Triple(raw, rustValueIdentToKotlin(cp.ident.toString()), emitter.renderType(cp.ty, null))
                     }
             var adjustedSizeExpr = finalSizeExpr
             var adjustedAlignExpr = finalAlignExpr
@@ -561,7 +561,7 @@ public object StructLayoutComputer {
                         }
                     }
                 val replacements = linkedMapOf<String, String>()
-                for ((raw, ktParam) in constGenericSpecs) {
+                for ((raw, ktParam, ktType) in constGenericSpecs) {
                     val referenced =
                         layoutWalkers.any { w ->
                             w.containsNonMemberIdentifier(raw) || w.containsNonMemberIdentifier(ktParam)
@@ -572,7 +572,7 @@ public object StructLayoutComputer {
                             replacements[raw] = ktParam
                         }
                         if (existingParamNames.add(ktParam)) {
-                            constLayoutParams += TypeLayoutParamSpec(ktParam, "Int")
+                            constLayoutParams += TypeLayoutParamSpec(ktParam, ktType)
                         }
                     }
                 }
@@ -1162,17 +1162,6 @@ public object StructLayoutComputer {
             "F128" -> return fixed(16L, "F128_LAYOUT")
         }
         val numKind = emitter.resolveNumericKind(renderedFieldKt) ?: return null
-        if (numKind == NumericKind.I32 && (rustLeafIdent == "isize" || rustLeafIdent == "usize")) {
-            val prefix = if (rustLeafIdent == "isize") "ISIZE" else "USIZE"
-            val wordKind = emitter.resolvePointerSizedNumericKind(signed = rustLeafIdent == "isize")
-            val wordBytes =
-                if (!emitter.headerContext.rawAbiMode && (wordKind == NumericKind.I32 || wordKind == NumericKind.U32)) {
-                    4L
-                } else {
-                    ptrBytes
-                }
-            return fixed(wordBytes, "$prefix${if (wordBytes == 8L) "64" else "32"}")
-        }
         return when (numKind) {
             NumericKind.I8 -> fixed(1L, "I8")
             NumericKind.U8 -> fixed(1L, "U8")
@@ -1188,6 +1177,8 @@ public object StructLayoutComputer {
             NumericKind.F128 -> fixed(16L, "F128_LAYOUT")
             NumericKind.I128 -> fixed(16L, "I128")
             NumericKind.U128 -> fixed(16L, "U128")
+            NumericKind.ISIZE -> fixed(ptrBytes, "ISIZE")
+            NumericKind.USIZE -> fixed(ptrBytes, "USIZE")
         }
     }
 

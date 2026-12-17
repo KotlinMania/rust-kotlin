@@ -153,6 +153,8 @@ internal fun scalarNumericCodecName(kind: NumericKind?): String? =
         NumericKind.U64 -> "U64"
         NumericKind.F32 -> "F32"
         NumericKind.F64 -> "F64"
+        NumericKind.ISIZE -> "ISIZE"
+        NumericKind.USIZE -> "USIZE"
         else -> null
     }
 
@@ -231,6 +233,8 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
                 "UInt",
                 "Long",
                 "ULong",
+                "Isize",
+                "Usize",
                 "Float",
                 "Double",
                 "Char",
@@ -647,10 +651,12 @@ internal fun KotlinJ2KEmitter.tryRenderManagedSlicePointerDistance(
             subBase == "String" || subBase == "CharSequence" -> "(($baseRendered).length - ($subRendered).length)"
             else -> "(($baseRendered).size - ($subRendered).size)"
         }
+    val (asUsize, asIsize) = if (headerContext.rawAbiMode) "" to "" else ".toUsize()" to ".toIsize()"
     return when (mode) {
-        "sub", "wrapping_sub", "unchecked_sub", "offset_from", "offset_from_unsigned", "sub_ptr", "byte_offset_from" -> diffExpr
-        "saturating_sub" -> "($diffExpr).coerceAtLeast(0)"
-        "checked_sub" -> "run { val kmSliceDiff = $diffExpr; if (kmSliceDiff >= 0) kmSliceDiff else null }"
+        "offset_from", "byte_offset_from" -> "$diffExpr$asIsize"
+        "sub", "wrapping_sub", "unchecked_sub", "offset_from_unsigned", "sub_ptr" -> "$diffExpr$asUsize"
+        "saturating_sub" -> "$diffExpr.coerceAtLeast(0)$asUsize"
+        "checked_sub" -> "run { val kmSliceDiff = $diffExpr; if (kmSliceDiff >= 0) kmSliceDiff$asUsize else null }"
         else -> null
     }
 }
@@ -1532,18 +1538,8 @@ private class SourcePointerLayoutResolver(
                     val prefix = if (primitive == "isize") "I" else "U"
                     return primitiveLayouts("$prefix$width")
                 }
-                val sourceKind = emitter.resolveNumericKind(emitter.renderType(sourceType, selfType))
-                if (sourceKind != null && (sourceKind != NumericKind.I32 || sourceType != resolved)) {
-                    scalarNumericCodecName(sourceKind)?.let { return primitiveLayouts(it) }
-                }
-                val renderedKind = emitter.resolveNumericKind(rendered)
-                if (renderedKind != null && renderedKind != NumericKind.I32) {
-                    scalarNumericCodecName(renderedKind)?.let { return primitiveLayouts(it) }
-                }
-                val wordKind = emitter.resolvePointerSizedNumericKind(signed = primitive == "isize")
-                val width = if (wordKind == NumericKind.I64 || wordKind == NumericKind.U64) 64 else 32
-                val prefix = if (primitive == "isize") "ISIZE" else "USIZE"
-                return primitiveLayouts("$prefix$width")
+                val sourceKind = emitter.resolveNumericKind(emitter.renderType(sourceType, selfType)) ?: emitter.resolveNumericKind(rendered)
+                return primitiveLayouts(scalarNumericCodecName(sourceKind) ?: primitive.uppercase())
             }
             "i128" -> return primitiveLayouts("I128")
             "u128" -> return primitiveLayouts("U128")
@@ -2221,19 +2217,6 @@ internal fun KotlinJ2KEmitter.primitiveArrayLayoutFactory(
 ): String? {
     val clean = elemRenderedType.trim()
     if (clean == "Boolean") return "booleanArray"
-    val elemPath = unwrapSynType(elemSynType).unqualifiedPath()
-    val rawIdent =
-        if (elemPath != null && elemPath.segments.size == 1 && elemPath.segments.last()?.arguments is PathArguments.None) {
-            elemPath.lastIdentText()
-        } else {
-            null
-        }
-    if (!headerContext.rawAbiMode && pointerWidthBits == 64L && (rawIdent == "usize" || rawIdent == "isize")) {
-        val wordKind = resolvePointerSizedNumericKind(signed = rawIdent == "isize")
-        if (wordKind == NumericKind.I64 || wordKind == NumericKind.U64) {
-            return if (rawIdent == "usize") "usize64Array" else "isize64Array"
-        }
-    }
     return PrimitiveArrayTypeCatalog.layoutFactoryForKind(resolveNumericKind(clean))
 }
 

@@ -2657,9 +2657,11 @@ internal fun KotlinJ2KEmitter.inferForLoopElementRenderedType(iter: Expr, selfTy
     }
     val endpoints = listOfNotNull(range.start, range.end)
     return endpoints.firstNotNullOfOrNull { inferExprNumericKind(it, selfTypeName)?.let(::numericKindToPureTypeName) }
-        ?: endpoints.firstNotNullOfOrNull { inferExprRenderedType(it, selfTypeName) }
+        ?: endpoints.firstNotNullOfOrNull { inferExprRenderedType(it, selfTypeName) ?: inferredRenderedType(it, selfTypeName) }
         ?: "Int".takeIf { endpoints.any { ep -> (unwrapParenOrGroupExpr(ep) as? Expr.Lit)?.lit is Lit.Int } }
 }
+
+private fun atomicBound(bound: String): String = if (bound.all { it.isLetterOrDigit() || it == '.' || it == '_' }) bound else "($bound)"
 
 /** Whether [body] assigns to `*rawName`, the place a loop variable refers to. */
 internal fun KotlinJ2KEmitter.writesThroughReference(rawName: String, body: Block): Boolean = DerefedIdentMutationVisitor(this, rawName).check(body)
@@ -2734,18 +2736,25 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                             rustValueIdentToKotlin(rawEnumIdxIdent),
                             mutEnumIdxPat.ident.span(),
                         ).kotlinName
-                val at = if (part == null) idxVar else scopeBuilder.bindLocal("_at", "at", mutEnumValPat.ident.span()).kotlinName
+                val at = scopeBuilder.bindLocal("_at", "at", mutEnumValPat.ident.span()).kotlinName
                 val slotAccess = "${part?.array ?: bodyIter}[$at]"
                 activeGuardBindingSubstitutions = prevSubs + (rawEnumValIdent to slotAccess)
-                currentTypedLocals = currentTypedLocals + (idxVar to "Int")
+                currentTypedLocals = currentTypedLocals + (idxVar to "Usize")
                 currentNullableLocals = currentNullableLocals - idxVar
                 if (elemRenderedTy != null) {
                     val ktPatLocal = rustValueIdentToKotlin(rawEnumValIdent)
                     currentTypedLocals = currentTypedLocals + (ktPatLocal to elemRenderedTy) + (slotAccess to elemRenderedTy)
                 }
                 val bodyText = renderBlock(expr.body, indent, selfTypeName)
-                val head = if (part == null) "$idxVar in $safeIter.indices" else "($idxVar, $at) in (${part.start} until ${part.end}).withIndex()"
-                "for ($head) $bodyText"
+                val indices = part?.indices ?: indicesOf(mutEnumTargetExpr, safeIter, selfTypeName)
+                if (Regex("\\b${Regex.escape(idxVar)}\\b") !in bodyText) {
+                    "for ($at in $indices) $bodyText"
+                } else {
+                    val isCounted = !isLibraryVec(inferExprRenderedType(part?.base ?: mutEnumTargetExpr, selfTypeName))
+                    val count = if (part == null || part.start == "0") at else "$at - ${atomicBound(part.first)}"
+                    val number = if (isCounted) "${if (count == at) at else "($count)"}.toUsize()" else count
+                    "for ($at in $indices) ${bodyText.replaceFirst("{", "{\n$indent    val $idxVar = $number")}"
+                }
             } finally {
                 activeGuardBindingSubstitutions = prevSubs
             }
@@ -2761,7 +2770,7 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
         val safeIter = if (isAtomicPostfixReceiver(mutIterTargetExpr, iterText)) iterText else "($iterText)"
         val bodyIter = safeIter.replace("!!.", ".")
         val part = arrayRange(mutIterTargetExpr, indent, selfTypeName)
-        val indices = if (part == null) "$safeIter.indices" else "${part.start} until ${part.end}"
+        val indices = part?.indices ?: indicesOf(mutIterTargetExpr, safeIter, selfTypeName)
         val prevSubs = activeGuardBindingSubstitutions
         return withComprehensionTypedScope {
             try {
@@ -2799,7 +2808,7 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
         } else {
             loopIterExpr
         }
-    val rawIterText = renderExpr(effectiveIterExpr, indent, selfTypeName)
+    val rawIterText = renderReversedRange(effectiveIterExpr, indent, selfTypeName) ?: renderExpr(effectiveIterExpr, indent, selfTypeName)
     var iterText =
         if (effectiveIterExpr !== loopIterExpr && inferExprRenderedType(effectiveIterExpr, selfTypeName)?.endsWith("?") == true && !rawIterText.endsWith("!!")) {
             "$rawIterText!!"
@@ -2829,9 +2838,15 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
             "LongRange",
             "UIntRange",
             "ULongRange",
+            "UsizeRange",
+            "IsizeRange",
             "CharRange",
             "IntProgression",
             "LongProgression",
+            "UIntProgression",
+            "ULongProgression",
+            "UsizeProgression",
+            "IsizeProgression",
             "String",
             "Array",
             "ByteArray",
@@ -2970,7 +2985,7 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
         if (enumElemTy != null && bindings.size == 2) {
             val idxVar = bindings[0]
             val elemVar = bindings[1]
-            currentTypedLocals = currentTypedLocals + (idxVar to "Int") + (elemVar to enumElemTy)
+            currentTypedLocals = currentTypedLocals + (idxVar to "Usize") + (elemVar to enumElemTy)
             currentNullableLocals = currentNullableLocals - idxVar
             currentNullableLocals =
                 if (enumElemTy.endsWith("?")) {
@@ -3546,14 +3561,7 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
     val recvAtom = if (isAtomicPostfixReceiver(uScrut.receiver, recvStr)) recvStr else "($recvStr)"
     val isVecRecv = recvHead == "Vec" || isMutableVecExpr(uScrut.receiver, recvStr, selfTypeName)
 
-    val renderedRawIdx = renderExpr(idxExpr, indent, selfTypeName)
-    val idxKind = inferExprNumericKind(idxExpr, selfTypeName)
-    val normalizedIdx =
-        if (idxKind != null && idxKind != NumericKind.I32) {
-            normalizeArrayLengthToIntExpr(renderedRawIdx, idxExpr, selfTypeName)
-        } else {
-            renderedRawIdx
-        }
+    val normalizedIdx = if (isVecRecv) renderVecIndex(idxExpr, indent, selfTypeName) else renderIndexOf(idxExpr, recvTy, indent, selfTypeName)
     val isSimpleLocalIdx =
         unwrappedIdxExpr is Expr.Path &&
             unwrappedIdxExpr.qself == null &&
@@ -3688,7 +3696,13 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
             " else $elseBlock"
         }
 
-    val boundsCheck = if (isVecRecv) "$idxSlot in 0 until $recvAtom.len()" else "$idxSlot in $recvAtom.indices"
+    val isCounted = headerContext.rawAbiMode || countedByKotlin(normalizedIdx) != null || !isPointerSized(idxExpr, selfTypeName)
+    val boundsCheck =
+        when {
+            isVecRecv -> if (headerContext.rawAbiMode) "$idxSlot in 0 until $recvAtom.len()" else "$idxSlot < $recvAtom.len()"
+            isCounted -> "$idxSlot in $recvAtom.indices"
+            else -> "$idxSlot < $recvAtom.size.toUsize()"
+        }
     val ifText = "if ($boundsCheck) $thenBlockText$elseSuffix"
     return when {
         !hoistIdx -> ifText

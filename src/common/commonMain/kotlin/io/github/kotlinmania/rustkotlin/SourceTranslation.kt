@@ -1316,6 +1316,11 @@ private class KotlinFileImportSynthesizer(
                 combinedExtraTypeImports += "import $declaringPackage.$name"
             }
         }
+        val indexing = "import $activeCoreNs.slice.get"
+        if (indexing in emitter.operatorImports && bodyTokens.hasIndexedWrite) {
+            emitter.operatorImports += "import $activeCoreNs.slice.set"
+            combinedExtraTypeImports += "import $activeCoreNs.slice.set"
+        }
         for (macroImp in standaloneMacrosExtraImports) {
             combinedExtraTypeImports += if (macroImp.startsWith("import ")) macroImp else "import $macroImp"
         }

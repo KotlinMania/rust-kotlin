@@ -4254,6 +4254,8 @@ internal fun KotlinJ2KEmitter.registerEncodeConstImport(
             "UShort",
             "UInt",
             "ULong",
+            "Usize",
+            "Isize",
             "Float",
             "Double",
             "Char",
@@ -7675,5 +7677,7 @@ internal fun convertKotlinIntExprToScalarType(intExpr: String, targetKotlinType:
         "UShort" -> "$intExpr.toUShort()"
         "Byte" -> "$intExpr.toByte()"
         "UByte" -> "$intExpr.toUByte()"
+        "Usize" -> if (intExpr.all { it.isDigit() }) "${intExpr}u.toUsize()" else "$intExpr.toUsize()"
+        "Isize" -> "$intExpr.toIsize()"
         else -> null
     }

@@ -72,7 +72,7 @@ class CargoTestOfLibraryTest {
     @Test
     fun whatTheLibraryDeclaresIsKnown() {
         assertContains(test, "import io.github.kotlinmania.demo.seal.Key\n")
-        assertEquals(3, Regex.fromLiteral("val tag = UByteArray(TAG_LEN) { 0u.toUByte() }").findAll(test).count(), test)
+        assertEquals(3, Regex.fromLiteral("val tag = UByteArray(TAG_LEN.toIndex()) { 0u.toUByte() }").findAll(test).count(), test)
         assertFalse("crate." in test, test)
     }
 

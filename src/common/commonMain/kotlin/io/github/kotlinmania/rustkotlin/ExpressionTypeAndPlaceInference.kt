@@ -322,6 +322,7 @@ internal fun KotlinJ2KEmitter.inferArrayElementNumericKind(expr: Expr, selfTypeN
 internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: String, selfTypeName: String?): String? =
     walkLocalAliasChain(containerTy, selfTypeName) { parsed ->
         PrimitiveArrayTypeCatalog.elemType(parsed.nonNullText, kotlinF32TypeName())
+            ?: rangeElement(parsed.nonNullText)
             ?: parsed
                 .takeIf { it.simpleName == "Vec" && it.typeArgs.isNotEmpty() }
                 ?.typeArgs
@@ -991,8 +992,13 @@ private class ExprTypeInferenceEngine(
             }
             is Expr.Range ->
                 if (expr.start != null && expr.end != null) {
-                    val boundKind = inferNumericKind(expr.start!!) ?: inferNumericKind(expr.end!!)
+                    val bounds = listOfNotNull(expr.start, expr.end)
+                    val boundKind =
+                        bounds.firstNotNullOfOrNull { inferNumericKind(it) }
+                            ?: bounds.firstNotNullOfOrNull { emitter.inferredRenderedType(it, selfTypeName)?.let(emitter::resolveNumericKind) }
                     when (boundKind) {
+                        NumericKind.USIZE -> "UsizeRange"
+                        NumericKind.ISIZE -> "IsizeRange"
                         NumericKind.I64 -> "LongRange"
                         NumericKind.U32 -> "UIntRange"
                         NumericKind.U64 -> "ULongRange"
@@ -1908,22 +1914,18 @@ private class ExprTypeInferenceEngine(
         }
         if (lastCallIdent in LAYOUT_QUERY_FN_IDENTS) {
             return when {
+                !headerContext.rawAbiMode -> "Usize"
                 emitter.currentExpectedNumericKind != null -> null
-                headerContext.rawAbiMode -> "ULong"
-                else -> "Int"
+                else -> "ULong"
             }
         }
-        if (lastCallIdent == "strlen" &&
-            (emitter.currentExpectedNumericKind == NumericKind.I32 || emitter.currentEnclosingReturnRenderedType == "Int")
-        ) {
-            return "Int"
-        }
+        if (lastCallIdent == "strlen" && emitter.currentEnclosingReturnRenderedType == "Usize") return "Usize"
         if (lastCallIdent == "type_name") return "String"
         if ((lastCallIdent == "memchr" || lastCallIdent == "memrchr") &&
             lastCallIdent !in inspector.declaredTopLevelFnRawNames &&
             "memchr" !in inspector.declaredTypeNames
         ) {
-            return "Int?"
+            return "Usize?"
         }
 
         val callArgsList = expr.args.toList()
@@ -2453,7 +2455,7 @@ private class ExprTypeInferenceEngine(
                 (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<") || recvTy.headKotlinTypePath() in PRIMITIVE_ARRAY_TYPES)
             ) {
                 val arg0TyHead = emitter.inferExprRenderedType(arg0, selfTypeName)?.headKotlinTypePath()?.simpleKotlinTypeName()
-                if (arg0TyHead == "IndexRange" || arg0TyHead == "Range" || arg0TyHead == "IntRange") {
+                if (arg0TyHead == "IndexRange" || arg0TyHead == "Range" || arg0TyHead == "IntRange" || arg0TyHead == "UsizeRange") {
                     return recvTy
                 }
                 emitter.extractIndexedElementRenderedType(recvTy, selfTypeName)?.let { return it }
@@ -3014,13 +3016,13 @@ private class ExprTypeInferenceEngine(
                 rawMethod == "chars" && expr.args.isEmpty() && (recvRendered == "String" || recvRendered == "CharSequence") ->
                     return if (headerContext.scalarChar) "ArrayDeque<RustChar>" else "Sequence<Char>"
                 rawMethod == "char_indices" && expr.args.isEmpty() && (recvRendered == "String" || recvRendered == "CharSequence") ->
-                    return if (headerContext.scalarChar) "ArrayDeque<Pair<Int, RustChar>>" else "ArrayDeque<Pair<Int, Char>>"
+                    return if (headerContext.scalarChar) "ArrayDeque<Pair<Usize, RustChar>>" else "ArrayDeque<Pair<Usize, Char>>"
                 (recvRendered == "Chars" || recvRendered?.endsWith(".Chars") == true) && expr.args.isEmpty() ->
                     when (rawMethod) {
                         "next" -> return "Char?"
                         "as_str" -> return "String"
                         "clone" -> return "$coreNs.str.iter.Chars"
-                        "enumerate" -> return "Iterator<Pair<Int, Char>>"
+                        "enumerate" -> return "Iterator<Pair<Usize, Char>>"
                     }
                 rawMethod == "to_digit" &&
                     expr.args.size == 1 &&
@@ -3268,7 +3270,8 @@ private class ExprTypeInferenceEngine(
                 (
                     emitter.unwrapParenOrGroupExpr(expr.receiver) is Expr.Range ||
                         lazyRecvType?.removeSuffix("?")?.trim()?.headKotlinTypePath() in
-                        setOf("IntRange", "LongRange", "UIntRange", "ULongRange", "IntProgression", "LongProgression", "UIntProgression", "ULongProgression")
+                        setOf("IntRange", "LongRange", "UIntRange", "ULongRange", "IntProgression", "LongProgression", "UIntProgression", "ULongProgression") ||
+                        isPointerSizedRange(lazyRecvType)
                 ) -> {
                 val rangeHead = lazyRecvType?.removeSuffix("?")?.trim()?.headKotlinTypePath()
                 val elemTy =
@@ -3276,10 +3279,11 @@ private class ExprTypeInferenceEngine(
                         "LongRange", "LongProgression" -> "Long"
                         "UIntRange", "UIntProgression" -> "UInt"
                         "ULongRange", "ULongProgression" -> "ULong"
-                        else -> "Int"
+                        else -> rangeElement(rangeHead) ?: "Int"
                     }
                 "ArrayDeque<$elemTy>"
             }
+            rawMethod == "step_by" && expr.args.size == 1 && isPointerSizedRange(lazyRecvType) -> "${rangeElement(lazyRecvType)}Progression"
             !emitter.hasCrateDeclaredTrait("Iterator") &&
                 rawMethod in setOf("filter", "take_while", "skip_while", "rev", "by_ref", "inspect", "take", "skip", "step_by", "enumerate", "find") &&
                 lazyRecvType?.removeSuffix("?")?.trim()?.let { cleanR ->
@@ -3291,7 +3295,7 @@ private class ExprTypeInferenceEngine(
                 when {
                     elemTy.isNullOrEmpty() -> null
                     rawMethod == "enumerate" && expr.args.isEmpty() ->
-                        if (cleanR.headKotlinTypePath() == "Iterator") "Sequence<Pair<Int, $elemTy>>" else "List<Pair<Int, $elemTy>>"
+                        if (cleanR.headKotlinTypePath() == "Iterator") "Sequence<Pair<Usize, $elemTy>>" else "List<Pair<Usize, $elemTy>>"
                     rawMethod == "find" && expr.args.size == 1 ->
                         if (elemTy.endsWith("?")) elemTy else "$elemTy?"
                     rawMethod == "rev" && expr.args.isEmpty() ->
@@ -3315,7 +3319,8 @@ private class ExprTypeInferenceEngine(
                         inspector.instanceMethodsByType.values.none { rustFunctionIdentToKotlin(rawMethod) in it }
                 ) -> "List<UByte>"
             rawMethod == "len" && expr.args.isEmpty() ->
-                lazyRecvType?.let { inferDeclaredOrCrateMethodReturn(expr, rawMethod, it) } ?: "Int"
+                lazyRecvType?.let { inferDeclaredOrCrateMethodReturn(expr, rawMethod, it) } ?: if (headerContext.rawAbiMode) "Int" else "Usize"
+            rawMethod == "count" && expr.args.isEmpty() && emitter.isCountOfCollection(expr, selfTypeName) -> "Usize"
             rawMethod == "to_bits" && expr.args.isEmpty() && recvNumericKind != null ->
                 when (recvNumericKind) {
                     NumericKind.F16 -> "UShort"
@@ -3488,6 +3493,10 @@ private class ExprTypeInferenceEngine(
                 "UShort",
                 "UInt",
                 "ULong",
+                "Isize",
+                "Usize",
+                "I128",
+                "U128",
                 "Float",
                 "Double",
                 "Nothing",
@@ -3963,22 +3972,7 @@ internal fun NumericKind.isIntegerNumericKind(): Boolean =
 internal fun NumericKind.isFloatNumericKind(): Boolean = !isIntegerNumericKind()
 
 internal fun KotlinJ2KEmitter.resolvePointerSizedNumericKind(signed: Boolean): NumericKind =
-    if (headerContext.rawAbiMode || inExternAbiSignature) {
-        when (activeCfgProfile.pointerWidth) {
-            16 -> if (signed) NumericKind.I16 else NumericKind.U16
-            32 -> if (signed) NumericKind.I32 else NumericKind.U32
-            else -> if (signed) NumericKind.I64 else NumericKind.U64
-        }
-    } else {
-        when (activeRules().map("builtinScalarTypes")[if (signed) "isize" else "usize"]) {
-            "Long" -> NumericKind.I64
-            "ULong" -> NumericKind.U64
-            "UInt" -> NumericKind.U32
-            "Short" -> NumericKind.I16
-            "UShort" -> NumericKind.U16
-            else -> NumericKind.I32
-        }
-    }
+    if (signed) NumericKind.ISIZE else NumericKind.USIZE
 
 internal fun unwrapExprParens(expr: Expr): Expr =
     when (expr) {
@@ -4002,7 +3996,7 @@ internal fun KotlinJ2KEmitter.rangeValueBoundsKind(arg: Expr, selfTypeName: Stri
             "RangeTo" -> RangeValueBounds.END
             else -> return null
         }
-    return kind.takeIf { parsed.singleTypeArg?.trim() == "Int" }
+    return kind.takeIf { parsed.singleTypeArg?.trim() == "Usize" }
 }
 
 /** True when [arg] selects a sub-slice: a range expression, or a `usize` range held in a value. */
@@ -4050,10 +4044,11 @@ internal fun KotlinJ2KEmitter.coerceRenderedNarrowLiteral(sourceExpr: Expr, rend
 }
 
 internal fun KotlinJ2KEmitter.isUnsignedKind(kind: NumericKind): Boolean =
-    kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.U32 || kind == NumericKind.U64 || kind == NumericKind.U128
+    kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.U32 || kind == NumericKind.U64 || kind == NumericKind.U128 || kind == NumericKind.USIZE
 
 internal fun KotlinJ2KEmitter.coerceRenderedNumericExpr(sourceExpr: Expr, rendered: String, kind: NumericKind): String {
     if (isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
+    if (kind == NumericKind.I32 && isPointerSized(sourceExpr, selfTypeName = null)) return asKotlinIndex(sourceExpr, rendered)
     val recv = if (isAtomicPostfixReceiver(sourceExpr, rendered)) rendered else "($rendered)"
     if (kind == NumericKind.F16 || kind == NumericKind.F128) {
         return convertNumericReceiver(recv, numericKindToPureTypeName(kind), inferExprNumericKind(sourceExpr, selfTypeName = null))
@@ -4074,6 +4069,8 @@ internal fun KotlinJ2KEmitter.numericKindToPureTypeName(kind: NumericKind): Stri
         NumericKind.U64 -> "ULong"
         NumericKind.I128 -> "I128"
         NumericKind.U128 -> "U128"
+        NumericKind.ISIZE -> "Isize"
+        NumericKind.USIZE -> "Usize"
         NumericKind.F16 -> "F16"
         NumericKind.F32 -> kotlinF32TypeName()
         NumericKind.F64 -> "Double"
@@ -4483,6 +4480,10 @@ internal fun KotlinJ2KEmitter.hasOutOfScopeTypeNames(renderedType: String): Bool
             "UShort",
             "UInt",
             "ULong",
+            "Isize",
+            "Usize",
+            "I128",
+            "U128",
             "Float",
             "Double",
             "Char",
@@ -5762,6 +5763,7 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     ) {
         val unwrappedSrc = unwrapParenOrGroupExpr(sourceExpr)
         val curSimple = initialCurTy?.asKotlinRenderedType()?.simpleName
+        if (isPointerSizedRange(initialCurTy)) return "${asIterableRange(sourceExpr, initialCurTy, trimmedExpr)}.iterator()"
         val isKotlinIterableOrRange =
             curSimple in
                 setOf("List", "MutableList", "IntRange", "LongRange", "UIntRange", "ULongRange", "CharRange", "Iterable", "MutableIterable", "Collection", "Set", "ArrayDeque") ||

@@ -165,7 +165,7 @@ class CoreIntrinsicLoweringTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(rustSource).text
-        assertContains(kt, "fun cloneFixed(): Int")
+        assertContains(kt, "fun cloneFixed(): Usize")
         assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.size)")
         assertContains(kt, "s.encodeToByteArray().asPtr()")
         assertContains(kt, "ConstPtr(ptrSrc.rawAddress, ptrSrc.rawMeta)")
@@ -731,8 +731,8 @@ class CoreIntrinsicLoweringTest {
                     rawAbiMode = false,
                 ),
             ).text
-        assertContains(kt, "public val n: Int = data.size,")
-        assertContains(kt, "fun typeLayout(n: Int): StructTypeLayout<Buf>")
+        assertContains(kt, "public val n: Usize = data.size.toUsize(),")
+        assertContains(kt, "fun typeLayout(n: Usize): StructTypeLayout<Buf>")
         assertContains(kt, ".subList(")
     }
 

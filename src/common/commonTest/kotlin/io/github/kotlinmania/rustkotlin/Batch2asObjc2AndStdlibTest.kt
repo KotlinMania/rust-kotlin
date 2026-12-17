@@ -220,7 +220,7 @@ class Batch2asObjc2AndStdlibTest {
         assertFalse("<Arguments" in defineKt || "<Return" in defineKt || ", T," in defineKt, "Dead pruned type params must be removed from addMethod:\n$defineKt")
         assertContains(defineKt, "encodingsArgumentsVal: List<Encoding> = emptyList()")
         assertContains(defineKt, "encodingReturnReturnVal: Encoding")
-        assertContains(defineKt, "impFFn: (F) -> Int")
+        assertContains(defineKt, "impFFn: (F) -> Usize")
 
         assertContains(ivarsKt, "Unit.ENCODINGS")
         assertContains(ivarsKt, "Unit.ENCODING_RETURN")
@@ -330,10 +330,10 @@ class Batch2asObjc2AndStdlibTest {
             )
         val defsKt = out.entries.first { it.key.endsWith("Defs.kt") }.value
 
-        assertContains(defsKt, "fun <T> blanketMsgSendFnMsgSend(): Int")
+        assertContains(defsKt, "fun <T> blanketMsgSendFnMsgSend(): Usize")
         assertContains(defsKt, "blanketMsgSendFnMsgSend<R>()")
-        assertContains(defsKt, "fun <Super, E : ClassType<Super>> callError(): Int = encounteredError<Super, E>()")
-        assertContains(defsKt, "msgSendErrorSendErrMethodFamily(): Int = encounteredError<Super, E>()")
+        assertContains(defsKt, "fun <Super, E : ClassType<Super>> callError(): Usize = encounteredError<Super, E>()")
+        assertContains(defsKt, "msgSendErrorSendErrMethodFamily(): Usize = encounteredError<Super, E>()")
     }
 
     @Test
@@ -511,7 +511,7 @@ class Batch2asObjc2AndStdlibTest {
             )
         val rsKt = out.entries.first { it.key.endsWith("RetainSemantics.kt") }.value
 
-        assertContains(rsKt, "dropFlagOffsetTVal: Int = 0")
+        assertContains(rsKt, "dropFlagOffsetTVal: Isize = Isize.ZERO")
         assertContains(rsKt, "setFinalized<Ivars, T>(ret.asNonnullPtr(), dropFlagOffsetTVal)")
     }
 
@@ -573,7 +573,7 @@ class Batch2asObjc2AndStdlibTest {
             )
         val rsKt = out.entries.first { it.key.endsWith("RetainSemantics.kt") }.value
 
-        assertContains(rsKt, "dropFlagOffsetMyObjVal: Int = 0")
+        assertContains(rsKt, "dropFlagOffsetMyObjVal: Isize = Isize.ZERO")
         assertContains(rsKt, "setFinalized<Ivars, MyObj>(ret2.asNonnullPtr(), dropFlagOffsetMyObjVal)")
     }
 }

@@ -124,7 +124,7 @@ stdlibCoreUnitStructs:
 # ==============================================================================
 
 externalReexportSearchCrates: [core, alloc, libm]
-coreRootPrimitiveWrapperSymbols: "U128 I128 F16 F128"
+coreRootPrimitiveWrapperSymbols: "U128 I128 Usize Isize F16 F128"
 coreMemSubpkgSymbols: "sizeOf sizeOfVal alignOf alignOfVal transmute transmuteUnchecked needsDrop forget drop take replace swap"
 
 defaultKotlinmaniaCrateAliases:
@@ -205,7 +205,7 @@ coreAutoImportRoutes:
   # Always-available core pointer, layout, extended-scalar, and debug-builder types
   - { condition: always, subpkg: "ptr", symbols: "ConstPtr MutPtr" }
   - { condition: always, subpkg: "mem", symbols: "TypeLayout PrimitiveLayouts PrimitiveArrayLayouts fixedListTypeLayout" }
-  - { condition: always, subpkg: "", symbols: "U128 I128 F16 F128 RustAny RustTypeId" }
+  - { condition: always, subpkg: "", symbols: "U128 I128 Usize Isize F16 F128 RustAny RustTypeId" }
   - { condition: always, subpkg: "fmt", symbols: "DebugStruct DebugTuple DebugList DebugSet DebugMap" }
 
   # External `core` crate types and memory/pointer helper functions
@@ -248,12 +248,13 @@ coreEnumVariantImports:
   - { ownerSubpkg: "cmp.Ordering", variants: "Less Equal Greater" }
 
 coreExtensionImportRoutes:
+  - { condition: always, subpkg: "", symbols: "toUsize toIsize" }
   - { condition: always, subpkg: "clone", symbols: "clone cloneToUninit" }
   - { condition: always, subpkg: "cmp", symbols: "cmp" }
   - { condition: asciiCharIdent, subpkg: "ascii.asciichar", symbols: "asStr" }
   - condition: always
     subpkg: "slice"
-    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut splitFirstChunk splitFirstChunkMut splitLastChunk splitLastChunkMut getMut getUnchecked getUncheckedMut copyFromSlice cloneFromSlice asAscii asPtr asMutPtr asArray asMutArray binarySearch binarySearchBy binarySearchByKey partitionPoint"
+    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut splitFirstChunk splitFirstChunkMut splitLastChunk splitLastChunkMut getMut getUnchecked getUncheckedMut copyFromSlice cloneFromSlice asAscii asPtr asMutPtr asArray asMutArray binarySearch binarySearchBy binarySearchByKey partitionPoint swap"
   - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
   - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitDrop assumeInitRef assumeInitMut writeCopyOfSlice writeDefault" }
   - { condition: formatterIdent, subpkg: "fmt", symbols: "width precision" }
@@ -279,6 +280,10 @@ coreExtensionImportRoutes:
       - "wideningMul absDiff divCeil nextMultipleOf checkedNextMultipleOf isMultipleOf midpoint"
       - "castSigned castUnsigned isPowerOfTwo nextPowerOfTwo checkedNextPowerOfTwo wrappingNextPowerOfTwo"
       - "ilog ilog2 ilog10 checkedIlog checkedIlog2 checkedIlog10 isqrt checkedIsqrt"
+      - "pow checkedPow saturatingPow wrappingPow overflowingPow saturatingDiv saturatingAddSigned saturatingSubSigned"
+      - "abs signum unsignedAbs isNegative isPositive checkedAbs wrappingAbs saturatingAbs overflowingAbs"
+      - "checkedNeg wrappingNeg saturatingNeg overflowingNeg divEuclid remEuclid checkedDivEuclid checkedRemEuclid"
+      - "wrappingDivEuclid wrappingRemEuclid overflowingDivEuclid overflowingRemEuclid overflowingDiv overflowingRem"
   - condition: mutPtrIdent
     subpkg: "ptr.mutptr"
     symbols:
@@ -316,6 +321,8 @@ primOwnerAndBitsByKind:
   - { kind: U64, owner: ULong, bits: "64u" }
   - { kind: I128, owner: I128, bits: "128u" }
   - { kind: U128, owner: U128, bits: "128u" }
+  - { kind: ISIZE, owner: Isize, bits: "Isize.BITS" }
+  - { kind: USIZE, owner: Usize, bits: "Usize.BITS" }
   - { kind: F32, owner: Float, bits: "32u" }
   - { kind: F64, owner: Double, bits: "64u" }
 
@@ -349,6 +356,8 @@ numericConversionMethodByKind:
   F128: toDouble
   I128: toLong
   U128: toLong
+  ISIZE: toIsize
+  USIZE: toUsize
 
 numericDefaultFallbackByKind:
   I8: "(-1).toByte()"
@@ -365,10 +374,12 @@ numericDefaultFallbackByKind:
   F128: "F128.ZERO"
   I128: "I128.ZERO"
   U128: "U128.ZERO"
+  ISIZE: "(-1).toIsize()"
+  USIZE: "0u.toUsize()"
 
 builtinKotlinIdents:
   - "null true false Unit Nothing Boolean Byte UByte Short UShort Int UInt Long ULong Float Double"
-  - "String ZERO toByte toUByte toShort toUShort toInt toUInt toLong toULong toFloat toDouble"
+  - "Usize Isize toUsize toIsize String ZERO toByte toUByte toShort toUShort toInt toUInt toLong toULong toFloat toDouble"
   - "error emptyArray intArrayOf longArrayOf byteArrayOf shortArrayOf floatArrayOf doubleArrayOf"
   - "ubyteArrayOf ushortArrayOf uintArrayOf ulongArrayOf booleanArrayOf"
 
@@ -449,6 +460,8 @@ booleanToNumericCastTemplates:
   UInt: "(if ({cond}) 1u else 0u)"
   ULong: "(if ({cond}) 1uL else 0uL)"
   U128: "(if ({cond}) U128.ONE else U128.ZERO)"
+  Isize: "(if ({cond}) 1 else 0).toIsize()"
+  Usize: "(if ({cond}) 1u else 0u).toUsize()"
   Float: "(if ({cond}) 1.0f else 0.0f)"
   "kotlin.Float": "(if ({cond}) 1.0f else 0.0f)"
   Double: "(if ({cond}) 1.0 else 0.0)"
@@ -465,3 +478,5 @@ enumOffsetLiteralTemplates:
   I16: "{offset}.toShort()"
   I32: "{offset}"
   I64: "{offset}L"
+  ISIZE: "{offset}.toIsize()"
+  USIZE: "{offset}u.toUsize()"

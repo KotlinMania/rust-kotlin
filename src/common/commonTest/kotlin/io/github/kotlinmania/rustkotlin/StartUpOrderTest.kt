@@ -66,34 +66,34 @@ class StartUpOrderTest {
     @Test
     fun filesThatNeedEachOtherComputeTheirConstantsWhenTheyAreRead() {
         val table = constants("common/commonMain:table/Table.kt")
-        assertContains(table, "public val WORDS: Int by lazy {")
+        assertContains(table, "public val WORDS: Usize by lazy {")
         assertContains(table, "public val FIRST: ULongArray by lazy {")
-        assertContains(table, "public val LEN: Int by lazy { BYTES * 2 }")
+        assertContains(table, "public val LEN: Usize by lazy { BYTES * 2u.toUsize() }")
         val width = constants("common/commonMain:width/Width.kt")
-        assertContains(width, "public val BYTES: Int by lazy {")
-        assertContains(width, "public val TOTAL: Int by lazy {")
+        assertContains(width, "public val BYTES: Usize by lazy {")
+        assertContains(width, "public val TOTAL: Usize by lazy {")
     }
 
     @Test
     fun aPlainNumberIsThereFromTheStart() {
-        assertContains(constants("common/commonMain:table/Table.kt"), "public val LITERAL: Int = 5")
-        assertContains(constants("common/commonMain:width/Width.kt"), "public val BITS: Int = 256")
+        assertContains(constants("common/commonMain:table/Table.kt"), "public val LITERAL: Usize = 5u.toUsize()")
+        assertContains(constants("common/commonMain:width/Width.kt"), "public val BITS: Usize = 256u.toUsize()")
     }
 
     @Test
     fun aFileThatNobodyInTheRingNeedsStaysAsItIs() {
-        assertContains(constants("common/commonMain:alone/Alone.kt"), "public val TWICE: Int = BYTES * 2")
+        assertContains(constants("common/commonMain:alone/Alone.kt"), "public val TWICE: Usize = BYTES * 2u")
     }
 
     @Test
     fun aConstantThatNamesAnotherOneReadsIt() {
-        assertContains(constants("common/commonMain:alone/Alone.kt"), "public val LITERAL: Int\n    get() = LITERAL")
+        assertContains(constants("common/commonMain:alone/Alone.kt"), "public val LITERAL: Usize\n    get() = LITERAL")
     }
 
     @Test
     fun aCheckComesAfterTheConstantsItReads() {
         val width = constants("common/commonMain:width/Width.kt")
-        assertTrue(width.indexOf("check(TOTAL > 4)") > width.indexOf("public val TOTAL: Int"))
+        assertTrue(width.indexOf("check(TOTAL > 4u)") > width.indexOf("public val TOTAL: Usize"))
     }
 
     private companion object {

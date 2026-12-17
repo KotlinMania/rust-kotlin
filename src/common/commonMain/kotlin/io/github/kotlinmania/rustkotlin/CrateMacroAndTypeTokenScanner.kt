@@ -484,13 +484,12 @@ private class ScannerAttrGroupInspector(
         rawAbiMode: Boolean,
         defaultKind: String = "U32",
     ): String {
-        val ptrWidth = TranslationSession.cfgTargetProfile.pointerWidth
         for (inner in reprBodies()) {
             for (idx in 0 until inner.size) {
                 val ident = inner.identAt(idx) ?: continue
                 when (ident) {
-                    "isize" -> return if (rawAbiMode && ptrWidth == 64) "I64" else "I32"
-                    "usize" -> return if (rawAbiMode) (if (ptrWidth == 64) "U64" else "U32") else "I32"
+                    "isize" -> return "ISIZE"
+                    "usize" -> return "USIZE"
                     else -> {
                         val kind = SCANNER_RUST_TO_SCALAR_KIND[ident]
                         if (kind != null && kind !in NON_INT_ENUM_REPR_KINDS) {
@@ -1428,7 +1427,8 @@ internal open class RustTypeSliceInspector(
             val pointeeKt =
                 when (pointeeLeaf) {
                     "c_void" -> "CVoid"
-                    "usize", "isize" -> "Int"
+                    "usize" -> "Usize"
+                    "isize" -> "Isize"
                     "Self" -> selfOwnerKt ?: "CVoid"
                     else -> {
                         val kind = SCANNER_RUST_TO_SCALAR_KIND[pointeeLeaf] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[pointeeLeaf]
@@ -1476,8 +1476,8 @@ internal open class RustTypeSliceInspector(
             }
             return when (elemLeaf) {
                 "c_char" -> if (rawAbiMode) "ByteArray" else "UByteArray"
-                "usize" -> if (rawAbiMode) "ULongArray" else "IntArray"
-                "isize" -> if (rawAbiMode) "LongArray" else "IntArray"
+                "usize" -> if (rawAbiMode) "ULongArray" else null
+                "isize" -> if (rawAbiMode) "LongArray" else null
                 else -> {
                     val kind = elemLeaf?.let { SCANNER_RUST_TO_SCALAR_KIND[it] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[it] }
                     kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.arrayType }
@@ -1525,8 +1525,8 @@ internal open class RustTypeSliceInspector(
         if (leaf == "Self") return selfOwnerKt
         val baseKt =
             when (leaf) {
-                "usize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "ULong" else "UInt") else "Int"
-                "isize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "Long" else "Int") else "Int"
+                "usize" -> "Usize"
+                "isize" -> "Isize"
                 else -> {
                     val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf]
                     kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.kotlinType }

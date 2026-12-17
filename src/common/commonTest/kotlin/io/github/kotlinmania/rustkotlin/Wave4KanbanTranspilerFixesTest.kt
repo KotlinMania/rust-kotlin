@@ -47,7 +47,7 @@ class Wave4KanbanTranspilerFixesTest {
         assertContains(errorKt, "import io.github.kotlinmania.rustlang.core.error.Error")
         assertContains(errorKt, ": Error")
         assertContains(errorKt, "override fun description(): String")
-        assertContains(errorKt, "Result<Int, io.github.kotlinmania.rustlang.core.io.error.Error>")
+        assertContains(errorKt, "Result<Usize, io.github.kotlinmania.rustlang.core.io.error.Error>")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(errorKt, "ConsoleFailure.kt")
 
         val initialGradleProps =
@@ -150,10 +150,10 @@ class Wave4KanbanTranspilerFixesTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(swarSource).text
-        assertContains(kt, "end.sub(USIZE_BYTES, PrimitiveLayouts.U8).cast().read(PrimitiveLayouts.USIZE32)")
-        assertContains(kt, "ptr.add(1, PrimitiveLayouts.ISIZE32).readUnaligned(PrimitiveLayouts.ISIZE32)")
-        assertContains(kt, "(PrimitiveLayouts.USIZE32).readNative(addr)")
-        assertContains(kt, "(PrimitiveLayouts.ISIZE32).readNative(addr + 4L)")
+        assertContains(kt, "end.sub(USIZE_BYTES, PrimitiveLayouts.U8).cast().read(PrimitiveLayouts.USIZE)")
+        assertContains(kt, "ptr.add(1u.toUsize(), PrimitiveLayouts.ISIZE).readUnaligned(PrimitiveLayouts.ISIZE)")
+        assertContains(kt, "(PrimitiveLayouts.USIZE).readNative(addr)")
+        assertContains(kt, "(PrimitiveLayouts.ISIZE).readNative(addr + 8L)")
         assertFalse(kt.contains("USIZE64"), "Expected 32-bit Int usize lowering to use USIZE32, not USIZE64:\n$kt")
         assertFalse(kt.contains("ISIZE64"), "Expected 32-bit Int isize lowering to use ISIZE32, not ISIZE64:\n$kt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "SwarWord.kt")
@@ -163,7 +163,7 @@ class Wave4KanbanTranspilerFixesTest {
                 "#[repr(C)] pub struct RawWindow { pub pos: usize, pub delta: isize }",
                 FileHeaderContext(rawAbiMode = true, portLintDirective = "none"),
             ).text
-        assertContains(rawAbiKt, "public data class RawWindow(public var pos: ULong = 0uL, public var delta: Long = 0L)")
+        assertContains(rawAbiKt, "public data class RawWindow(public var pos: Usize = 0u.toUsize(), public var delta: Isize = 0.toIsize())")
     }
 
     @Test

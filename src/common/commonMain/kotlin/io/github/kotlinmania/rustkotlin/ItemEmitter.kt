@@ -703,44 +703,9 @@ internal fun KotlinJ2KEmitter.renderTypeAliasRhs(
         headerContext.rawAbiMode ||
             ktName in inspector.ffiReferencedTypeNames ||
             rawIdent in inspector.ffiReferencedTypeNames
-    val cPointerWidthRhs =
-        if (!hasTypeParams) {
-            when (extractSinglePrimitiveTargetIdent(ty)) {
-                "usize" ->
-                    if (isFfiAlias ||
-                        isCPointerWidthUnsignedTypeName(rawIdent) ||
-                        scopedAbiKeysForRenderedType(ktName).any { headerContext.crateNumericTypeKinds[it] in setOf("U64", "U32", "U16") }
-                    ) {
-                        when (activeCfgProfile.pointerWidth) {
-                            64 -> "ULong"
-                            16 -> "UShort"
-                            else -> "UInt"
-                        }
-                    } else {
-                        null
-                    }
-                "isize" ->
-                    if (isFfiAlias ||
-                        isCPointerWidthSignedTypeName(rawIdent) ||
-                        scopedAbiKeysForRenderedType(ktName).any { headerContext.crateNumericTypeKinds[it] in setOf("I64", "I32", "I16") }
-                    ) {
-                        when (activeCfgProfile.pointerWidth) {
-                            64 -> "Long"
-                            16 -> "Short"
-                            else -> "Int"
-                        }
-                    } else {
-                        null
-                    }
-                else -> null
-            }
-        } else {
-            null
-        }
-    return cPointerWidthRhs
-        ?: withSamHintScope(hint = "${ktName}Callback", externAbi = inExternAbiSignature || isFfiAlias) {
-            renderType(ty, selfTypeName = ktName)
-        }
+    return withSamHintScope(hint = "${ktName}Callback", externAbi = inExternAbiSignature || isFfiAlias) {
+        renderType(ty, selfTypeName = ktName)
+    }
 }
 
 internal fun KotlinJ2KEmitter.renderItemFn(
@@ -1082,6 +1047,8 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
         NumericKind.U8, NumericKind.U16, NumericKind.U32 -> return "0u"
         NumericKind.U64 -> return "0uL"
         NumericKind.U128 -> return "U128()"
+        NumericKind.ISIZE -> return "0.toIsize()"
+        NumericKind.USIZE -> return "0u.toUsize()"
         NumericKind.F16 -> return "F16()"
         NumericKind.F32 -> return "0.0f"
         NumericKind.F64 -> return "0.0"
@@ -1216,6 +1183,7 @@ internal fun KotlinJ2KEmitter.normalizeArrayLengthToIntExpr(
     selfTypeName: String? = null,
 ): String {
     val trimmed = rawLen.trim()
+    if (lenExpr != null && isPointerSized(lenExpr, selfTypeName)) return asKotlinIndex(lenExpr, trimmed)
     val unsignedStripped =
         when {
             trimmed.endsWith("uL") || trimmed.endsWith("UL") -> trimmed.dropLast(2)
@@ -2560,7 +2528,7 @@ internal fun KotlinJ2KEmitter.formatEnumSteppedDiscriminant(
     if (offset == 0) return baseExpr
     val stepLit =
         when (reprNumKind) {
-            NumericKind.U8, NumericKind.U16, NumericKind.U32 -> "${offset}u"
+            NumericKind.U8, NumericKind.U16, NumericKind.U32, NumericKind.USIZE -> "${offset}u"
             NumericKind.U64 -> "${offset}uL"
             NumericKind.I64 -> "${offset}L"
             else -> "$offset"
@@ -3030,7 +2998,7 @@ private fun KotlinJ2KEmitter.renderFixedWidthEnumLayoutMember(
 private fun formatSealedVariantStep(prevValueExpr: String, reprNumKind: NumericKind?): String {
     val stepOne =
         when (reprNumKind) {
-            NumericKind.U8, NumericKind.U16, NumericKind.U32 -> "1u"
+            NumericKind.U8, NumericKind.U16, NumericKind.U32, NumericKind.USIZE -> "1u"
             NumericKind.U64 -> "1uL"
             NumericKind.I64 -> "1L"
             else -> "1"

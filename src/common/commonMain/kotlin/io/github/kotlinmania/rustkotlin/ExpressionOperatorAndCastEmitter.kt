@@ -5,7 +5,6 @@ import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Member
-import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
@@ -278,114 +277,6 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
     }
 }
 
-private fun KotlinJ2KEmitter.isUsizeMaxExpr(expr: Expr): Boolean {
-    val leftPath = unwrapParenOrGroupExpr(expr) as? Expr.Path ?: return false
-    val lastSeg =
-        leftPath.path.segments
-            .toList()
-            .lastOrNull() ?: return false
-    if (lastSeg.arguments !is PathArguments.None || lastSeg.cleanIdent() != "MAX") return false
-    var cur =
-        PrimitiveNumericOpCatalog.extractPrimitiveOwnerRawName(
-            path = leftPath.path,
-            qself = leftPath.qself,
-            requirePlainQSelfArgs = true,
-        ) ?: return false
-    val visited = hashSetOf<String>()
-    repeat(5) {
-        if (cur == "usize") return true
-        val ktIdent = rustTypeIdentToKotlin(cur)
-        if (ktIdent in activeTypeParamNames) return false
-        if (!visited.add(cur)) return false
-        val aliasSyn =
-            inspector.typeAliasTargets[cur]
-                ?: inspector.typeAliasTargets[ktIdent]
-                ?: return false
-        val pathTy = unwrapSynType(aliasSyn) as? SynType.Path ?: return false
-        if (pathTy.qself != null || pathTy.path.segments.len() != 1) return false
-        val nextSeg = pathTy.path.segments.first() ?: return false
-        if (nextSeg.arguments !is PathArguments.None) return false
-        cur = nextSeg.ident.toString().removePrefix("r#")
-    }
-    return false
-}
-
-/**
- * Whether `usize::MAX / divisor` is how many values of a size there can be, which is a number of them, and not a mask of
- * bits as `usize::MAX / 255` is.
- */
-private fun isCountDivisor(divisor: Expr): Boolean =
-    when (divisor) {
-        is Expr.Call -> (divisor.func as? Expr.Path)?.path?.lastCleanIdent() in setOf("size_of", "size_of_val")
-        is Expr.Lit ->
-            (divisor.lit as? Lit.Int)
-                ?.value
-                ?.base10Digits()
-                ?.toIntOrNull()
-                ?.let { it > 1 && it.countOneBits() == 1 } == true
-        else -> false
-    }
-
-private fun KotlinJ2KEmitter.tryRenderUsizeMaxSwarBinary(
-    expr: Expr.Binary,
-    indent: String,
-    selfTypeName: String?,
-): String? {
-    val isSwarOp = expr.op is BinOp.Div || expr.op is BinOp.Rem || expr.op is BinOp.Shr
-    if (!isSwarOp || !isUsizeMaxExpr(expr.left)) return null
-    val (unsignedKind, unsignedMax, backCast) =
-        when (resolvePointerSizedNumericKind(signed = false)) {
-            NumericKind.I32 -> Triple(NumericKind.U32, "UInt.MAX_VALUE", "toInt()")
-            NumericKind.I64 -> Triple(NumericKind.U64, "ULong.MAX_VALUE", "toLong()")
-            else -> return null
-        }
-    val rightCore = unwrapParenOrGroupExpr(expr.right)
-    if (rightCore is Expr.Unary && rightCore.op is UnOp.Neg) return null
-    if (expr.op is BinOp.Div && isCountDivisor(rightCore)) return null
-    val rightInferredKind = inferExprNumericKind(expr.right, selfTypeName)
-    if (rightInferredKind != null && !rightInferredKind.isIntegerNumericKind()) return null
-    val savedKind = currentExpectedNumericKind
-    return if (expr.op is BinOp.Shr) {
-        val rawRight =
-            try {
-                currentExpectedNumericKind = NumericKind.I32
-                renderExpr(expr.right, indent, selfTypeName)
-            } finally {
-                currentExpectedNumericKind = savedKind
-            }
-        val isPlainIntLitRight =
-            (rightCore as? Expr.Lit)?.let { (it.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true } == true
-        val shiftRight =
-            when {
-                !isPlainIntLitRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()") -> {
-                    val recv = if (isAtomicPostfixReceiver(expr.right, rawRight)) rawRight else "($rawRight)"
-                    "$recv.toInt()"
-                }
-                KotlinTokenWalker.hasTopLevelBinaryOperator(rawRight) && !hasOuterBalancedParens(rawRight.trim()) ->
-                    "($rawRight)"
-                else -> rawRight
-            }
-        "($unsignedMax shr $shiftRight).$backCast"
-    } else {
-        val rawRight =
-            try {
-                currentExpectedNumericKind = unsignedKind
-                renderExpr(expr.right, indent, selfTypeName)
-            } finally {
-                currentExpectedNumericKind = savedKind
-            }
-        val coercedRight = coerceRenderedNumericExpr(expr.right, rawRight, unsignedKind)
-        val safeRight =
-            if (KotlinTokenWalker.hasTopLevelBinaryOperator(coercedRight) && !hasOuterBalancedParens(coercedRight.trim())) {
-                "($coercedRight)"
-            } else {
-                coercedRight
-            }
-        val opToken = if (expr.op is BinOp.Div) "/" else "%"
-        "($unsignedMax $opToken $safeRight).$backCast"
-    }
-}
-
 /**
  * The right operand of [expr], in parentheses where only Rust computes it first: `a | b & c` is `a | (b & c)`, but Kotlin's
  * `or`, `xor`, `and`, `shl` and `shr` have one precedence, so `a or b and c` is `(a or b) and c`.
@@ -401,7 +292,6 @@ private fun isNamedOperator(op: BinOp): Boolean =
 
 internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String, selfTypeName: String?): String {
     importOrderOf(expr)
-    tryRenderUsizeMaxSwarBinary(expr, indent, selfTypeName)?.let { return it }
     tryRenderWrappingBinary(expr, indent, selfTypeName)?.let { return it }
     if (expr.op is BinOp.AddAssign && isRenderedRustOwnedString(inferExprRenderedType(expr.left, selfTypeName))) {
         val receiver = atomicRecvExpr(expr.left, renderExpr(expr.left, indent, selfTypeName))
@@ -676,13 +566,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             val baseAtom = if (isAtomicPostfixReceiver(rawLeftIndex.expr, vecBase)) vecBase else "($vecBase)"
             val elemTy = inferExprRenderedType(rawLeftIndex.expr, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
             val elemKind = elemTy?.let(::resolveNumericKind)
-            val rawIdx = renderExpr(rawLeftIndex.index, indent, selfTypeName)
-            val normIdx =
-                if (inferExprNumericKind(rawLeftIndex.index, selfTypeName).let { it != null && it != NumericKind.I32 }) {
-                    normalizeArrayLengthToIntExpr(rawIdx, rawLeftIndex.index, selfTypeName)
-                } else {
-                    rawIdx
-                }
+            val normIdx = renderVecIndex(rawLeftIndex.index, indent, selfTypeName)
             val renderedRhs =
                 if (elemKind != null) {
                     renderTypedNumericInitializer(expr.right, elemKind, indent, selfTypeName)
@@ -742,18 +626,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
     val leftInferredKind = directLeftKind ?: leftNullableScalarKind
     val rightInferredKind = directRightKind ?: rightNullableScalarKind
-    val leftShiftLiteralKind =
-        if (isShiftOp &&
-            savedKind != null &&
-            leftInferredKind == NumericKind.I32 &&
-            ((unwrapParenOrGroupExpr(leftOperand) as? Expr.Lit)?.lit as? Lit.Int)
-                ?.value
-                ?.suffix() in setOf("usize", "isize")
-        ) {
-            savedKind
-        } else {
-            leftInferredKind ?: savedKind
-        }
+    val leftShiftLiteralKind = leftInferredKind ?: savedKind
     val binarySharedKind =
         if (isShiftOp) {
             leftShiftLiteralKind
@@ -869,8 +742,10 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             coerceRenderedNarrowLiteral(rightOperand, rawRight, leftInferredKind)
         } else if (targetPairKind != null && rightInferredKind != targetPairKind) {
             coerceRenderedNumericExpr(rightOperand, rawRight, targetPairKind)
-        } else {
+        } else if (isEqOp || isShiftOp) {
             rawRight
+        } else {
+            asRightOperand(rightOperand, rawRight, leftInferredKind)
         }
     val compoundBitOp = compoundBitwiseKotlinOp(expr.op)
     val effLeftKind =
@@ -1380,10 +1255,7 @@ internal fun KotlinJ2KEmitter.renderVecElementWrite(
     val element = (unwrapParenOrGroupExpr(place) as? Expr.Index)?.takeIf { it.index !is Expr.Range } ?: return null
     val vec = renderExpr(element.expr, indent, selfTypeName)
     if (!isMutableVecExpr(element.expr, vec, selfTypeName)) return null
-    val index = renderExpr(element.index, indent, selfTypeName)
-    val kind = inferExprNumericKind(element.index, selfTypeName)
-    val at = if (kind == null || kind == NumericKind.I32) index else normalizeArrayLengthToIntExpr(index, element.index, selfTypeName)
-    return "${atomicRecvExpr(element.expr, vec)}.set($at, $value)"
+    return "${atomicRecvExpr(element.expr, vec)}.set(${renderVecIndex(element.index, indent, selfTypeName)}, $value)"
 }
 
 /**
@@ -1432,8 +1304,8 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                 val base = renderExpr(place.expr, indent, selfTypeName)
                 val baseTy = inferExprRenderedType(place.expr, selfTypeName)?.removeSuffix("?")?.trim()
                 if (isMutableVecExpr(place.expr, base, selfTypeName)) {
-                    val start = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
-                    val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+                    val start = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
+                    val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
                     val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
                     val elem =
                         baseTy
@@ -1448,7 +1320,7 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     val fromIdx = start ?: "0"
                     val toIdx =
                         when {
-                            end == null -> "$baseAtom.len()"
+                            end == null -> "$baseAtom.len().toIndex()"
                             rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
                             else -> end
                         }
@@ -1457,8 +1329,8 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                 val arrayView = renderLiveArrayView(base, baseTy)
                 if (arrayView != null) {
                     if (rangeExpr.start == null && rangeExpr.end == null) return arrayView
-                    val fromIdx = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) } ?: "0"
-                    val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+                    val fromIdx = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) } ?: "0"
+                    val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
                     val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
                     val toIdx =
                         when {
@@ -1472,8 +1344,8 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     baseTy?.startsWith("MutableList<") == true ||
                     baseTy?.startsWith("ArrayList<") == true
                 ) {
-                    val start = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
-                    val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+                    val start = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
+                    val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
                     if (start == null && end == null) {
                         return base
                     }
@@ -1943,13 +1815,7 @@ private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String,
                 } finally {
                     currentExpectedParseTargetType = prevParseTarget
                 }
-            val rawIdx = renderExpr(targetLeftIndex.index, indent, selfTypeName)
-            val normIdx =
-                if (inferExprNumericKind(targetLeftIndex.index, selfTypeName).let { it != null && it != NumericKind.I32 }) {
-                    normalizeArrayLengthToIntExpr(rawIdx, targetLeftIndex.index, selfTypeName)
-                } else {
-                    rawIdx
-                }
+            val normIdx = renderVecIndex(targetLeftIndex.index, indent, selfTypeName)
             return "$baseAtom.set($normIdx, $rightVal)"
         }
     }

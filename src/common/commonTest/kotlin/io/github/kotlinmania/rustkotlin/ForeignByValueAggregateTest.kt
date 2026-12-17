@@ -73,7 +73,7 @@ class ForeignByValueAggregateTest {
             val c = file(kind)
             assertContains(c, "typedef struct km_v_Block {\n    uint64_t m0;\n    uint64_t m1;\n} km_v_Block_t;", message = kind.toString())
             // A struct inside a struct is that struct, and an array keeps its length.
-            assertContains(c, "typedef struct km_v_Tagged {\n    km_v_Block_t m0;\n    uint8_t m1[16];\n    uint64_t m2;\n} km_v_Tagged_t;", message = kind.toString())
+            assertContains(c, "typedef struct km_v_Tagged {\n    km_v_Block_t m0;\n    uint8_t m1[16];\n    size_t m2;\n} km_v_Tagged_t;", message = kind.toString())
             assertTrue(c.indexOf("km_v_Block_t;") < c.indexOf("typedef struct km_v_Tagged"), "the inner struct is declared first in $kind")
         }
     }

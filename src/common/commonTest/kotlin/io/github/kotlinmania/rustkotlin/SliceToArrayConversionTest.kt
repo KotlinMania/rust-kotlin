@@ -33,7 +33,7 @@ class SliceToArrayConversionTest {
             "run { val slice = value; if (slice.size == 32) Result.Ok<UByteArray, TryFromSliceError>(slice.toUByteArray()) " +
                 "else Result.Err<UByteArray, TryFromSliceError>(TryFromSliceError(Unit)) }",
         )
-        assertContains(kt, "run { val slice = value; check(slice.size == BLOCK_LEN); slice.toUByteArray() }")
+        assertContains(kt, "run { val slice = value; check(slice.size == BLOCK_LEN.toIndex()); slice.toUByteArray() }")
     }
 
     @Test
@@ -94,7 +94,7 @@ class SliceToArrayConversionTest {
                 """,
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.splitAtMut")
-        assertContains(kt, "val (a, b) = block.chunksExactMut(block.size + 1).intoRemainder().splitAtMut(8)")
+        assertContains(kt, "val (a, b) = block.chunksExactMut((block.size + 1).toUsize()).intoRemainder().splitAtMut(8u.toUsize())")
     }
 
     private companion object {

@@ -25,8 +25,8 @@ class MutableObjectBorrowTest {
         assertContains(kotlin, "MutRef((raw).rawAddress, DescriptorSet.typeLayout())")
         assertContains(kotlin, "(set).read().count")
         assertContains(kotlin, "currentValue.count = __rustFieldValue; targetPlace.write(currentValue)")
-        assertContains(kotlin, "currentValue.descriptors[index] = __rustFieldValue; targetPlace.write(currentValue)")
-        assertContains(kotlin, "currentValue.count += (1); targetPlace.write(currentValue)")
+        assertContains(kotlin, "currentValue.descriptors[index.toIndex()] = __rustFieldValue; targetPlace.write(currentValue)")
+        assertContains(kotlin, "currentValue.count += (1u.toUsize()); targetPlace.write(currentValue)")
     }
 
     @Test

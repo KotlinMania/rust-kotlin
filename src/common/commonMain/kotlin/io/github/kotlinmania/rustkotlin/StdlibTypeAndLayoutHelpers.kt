@@ -91,7 +91,7 @@ private object StdlibSpecialTypeCatalog {
         val byOwner: Map<String, AtomicSpec>,
         val byRawPrim: Map<String, AtomicSpec>,
         val storageByKtType: Map<String, Pair<String, String>>,
-        val ownerByNonIntKtType: Map<String, String>,
+        val ownerByKtType: Map<String, String>,
     )
 
     val nonZeroByRawPrim: Map<String, String>
@@ -131,10 +131,10 @@ private object StdlibSpecialTypeCatalog {
                         }
                         put("ConstPtr", "Align8" to "ConstPtr")
                     },
-                ownerByNonIntKtType =
+                ownerByKtType =
                     buildMap {
                         for (spec in specs) {
-                            if (spec.ktValueType != "Int") put(spec.ktValueType, spec.ownerSimple)
+                            put(spec.ktValueType, spec.ownerSimple)
                         }
                         put("ConstPtr", "AtomicPtr")
                     },
@@ -150,8 +150,8 @@ private object StdlibSpecialTypeCatalog {
     val atomicStorageByKtType: Map<String, Pair<String, String>>
         get() = atomicTablesMemo.get().storageByKtType
 
-    val atomicOwnerByNonIntKtType: Map<String, String>
-        get() = atomicTablesMemo.get().ownerByNonIntKtType
+    val atomicOwnerByKtType: Map<String, String>
+        get() = atomicTablesMemo.get().ownerByKtType
 
     fun lookupNonZeroInner(rawPrim: String?, ktType: String?): String? =
         rawPrim?.let(nonZeroByRawPrim::get) ?: ktType?.let(nonZeroByKtType::get)
@@ -201,22 +201,22 @@ internal fun KotlinJ2KEmitter.renderSizedTypePropertyConst(
     val layoutExpr = CoreIntrinsicLowering.resolveTypeLayoutExpression(ownerSynType, selfTypeName, this)
     val rawAbi = headerContext.rawAbiMode
     return when (constName) {
-        "SIZE" -> if (rawAbi) "($layoutExpr).sizeBytes.toULong()" else "($layoutExpr).sizeBytes.toInt()"
-        "ALIGN" -> if (rawAbi) "($layoutExpr).alignBytes.toULong()" else "($layoutExpr).alignBytes.toInt()"
+        "SIZE" -> if (rawAbi) "($layoutExpr).sizeBytes.toULong()" else "($layoutExpr).sizeBytes.toUsize()"
+        "ALIGN" -> if (rawAbi) "($layoutExpr).alignBytes.toULong()" else "($layoutExpr).alignBytes.toUsize()"
         "ALIGNMENT" -> {
             val alignRef = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.alignment.Alignment")
-            "$alignRef.newUnchecked(($layoutExpr).alignBytes.toInt())"
+            "$alignRef.newUnchecked(($layoutExpr).alignBytes.toUsize())"
         }
         "IS_ZST" -> "(($layoutExpr).sizeBytes == 0L)"
         "LAYOUT" -> {
             val layoutRef = bindOrQualifyResolvedCrossSymbol("$coreNs.alloc.layout.Layout")
-            "$layoutRef.fromSizeAlignUnchecked(($layoutExpr).sizeBytes.toInt(), ($layoutExpr).alignBytes.toInt())"
+            "$layoutRef.fromSizeAlignUnchecked(($layoutExpr).sizeBytes.toUsize(), ($layoutExpr).alignBytes.toUsize())"
         }
         "MAX_SLICE_LEN" ->
             if (rawAbi) {
                 "(if (($layoutExpr).sizeBytes == 0L) ULong.MAX_VALUE else (Long.MAX_VALUE.toULong() / ($layoutExpr).sizeBytes.toULong()))"
             } else {
-                "(if (($layoutExpr).sizeBytes == 0L) Int.MAX_VALUE else (Int.MAX_VALUE / ($layoutExpr).sizeBytes.toInt()))"
+                "(if (($layoutExpr).sizeBytes == 0L) Usize.MAX else (Isize.MAX.toUsize() / ($layoutExpr).sizeBytes.toUsize()))"
             }
         else -> null
     }
@@ -569,8 +569,7 @@ internal fun resolveConcreteStdlibAtomicSimpleName(
     val rawPrimIdent = rawFirstArgSyn?.singleCleanPathIdent()
     StdlibSpecialTypeCatalog.atomicByRawPrim[rawPrimIdent]?.let { return it.ownerSimple }
     val cleanRendered = renderedFirstArg?.removeSuffix("?")?.trim() ?: return null
-    if (cleanRendered == "Int") return if (rawPrimIdent == null) "AtomicUsize" else null
-    return StdlibSpecialTypeCatalog.atomicOwnerByNonIntKtType[cleanRendered]
+    return StdlibSpecialTypeCatalog.atomicOwnerByKtType[cleanRendered]
 }
 
 internal fun atomicOwnerValueRenderedType(ownerSimple: String): String? =

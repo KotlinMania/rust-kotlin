@@ -197,7 +197,7 @@ class EnvieAndScalarLoweringTest {
         assertContains(callerKotlin, "import $runtimeNamespace.fmt.kmDebugFmt")
         assertContains(callerKotlin, "import $escapePackage.kmDisplayFmtEscapeIterInnerMaybeEscaped")
         assertContains(callerKotlin, "c.kmDebugFmt(f)")
-        assertContains(callerKotlin, "escaped.kmDisplayFmtEscapeIterInnerMaybeEscaped(f, 10)")
+        assertContains(callerKotlin, "escaped.kmDisplayFmtEscapeIterInnerMaybeEscaped(f, 10u.toUsize())")
         assertContains(callerKotlin, "c.value")
         assertFalse(callerKotlin.contains("f.append("))
     }

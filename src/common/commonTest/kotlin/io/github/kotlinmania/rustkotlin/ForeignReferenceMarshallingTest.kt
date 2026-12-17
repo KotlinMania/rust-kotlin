@@ -86,7 +86,7 @@ class ForeignReferenceMarshallingTest {
         val jvm = rendered.companionFiles.single { it.kind == CompanionInteropKind.JvmKotlinActuals }.content
         assertContains(function(jvm, "probeUpdate"), "PolyJniBridge.probePolyProbeUpdate(stateAddr, input.rawAddress, len.toLong())")
         val native = rendered.companionFiles.single { it.kind == CompanionInteropKind.NativeKotlinActuals }.content
-        assertContains(function(native, "probeUpdate"), "probePolyProbeUpdate(stateAddr.toCPointer<ByteVar>(), input.rawAddress.toCPointer<ByteVar>(), len)")
+        assertContains(function(native, "probeUpdate"), "probePolyProbeUpdate(stateAddr.toCPointer<ByteVar>(), input.rawAddress.toCPointer<ByteVar>(), len.toULong())")
         for (file in callingActuals) {
             assertFalse("state.rawAddress" in file.content, file.relativePath)
             assertFalse("mac.rawAddress" in file.content, file.relativePath)
@@ -280,7 +280,7 @@ class ForeignReferenceMarshallingTest {
                 dirRoot = sourceRoot,
                 metadataStripPrefix = "$sourceRoot/",
             )
-        assertContains(output.entries.single { it.key.endsWith("/mont/Mont.kt") }.value, "expect fun bnMulMont(r: MutPtr, a: ConstPtr, n0: N0, num: ULong)")
+        assertContains(output.entries.single { it.key.endsWith("/mont/Mont.kt") }.value, "expect fun bnMulMont(r: MutPtr, a: ConstPtr, n0: N0, num: Usize)")
         val body = function(output.entries.single { it.key.endsWith("MontJvmActuals.kt") }.value, "bnMulMont")
         assertContains(body, "val n0Value = n0.value")
         assertContains(body, "val n0Layout = PrimitiveArrayLayouts.uLongArray(n0Value.size)")
@@ -289,7 +289,7 @@ class ForeignReferenceMarshallingTest {
     }
 
     @Test
-    fun theLayoutAGenericStructIsCopiedByIsImportedWhereItIsUsed() {
+    fun aGenericStructIsTheIntegerItHoldsWhereTransparentAndIsCopiedByItsLayoutWhereNot() {
         val sourceRoot = "/crate/src"
         val output =
             runSplitCrateCommand(
@@ -301,14 +301,18 @@ class ForeignReferenceMarshallingTest {
                             """
                             #[repr(transparent)]
                             pub struct BitLength<T = usize>(T);
+
+                            #[repr(C)]
+                            pub struct Span<T = usize>(T, T);
                             """.trimIndent(),
                         "$sourceRoot/vp.rs" to
                             """
-                            use crate::bits::BitLength;
+                            use crate::bits::{BitLength, Span};
                             use core::ffi::c_int;
 
                             extern "C" {
                                 fn set_encrypt_key(user_key: *const u8, bits: BitLength<c_int>, key: *mut u8) -> c_int;
+                                fn set_span(span: Span<c_int>) -> c_int;
                             }
                             """.trimIndent(),
                     ),
@@ -319,7 +323,9 @@ class ForeignReferenceMarshallingTest {
 
         assertEquals(6, actuals.size, "one for each platform: ${actuals.keys}")
         for ((path, content) in actuals) {
-            assertContains(content, "BitLength.typeLayout<CInt>(PrimitiveLayouts.I32)", message = path)
+            assertContains(content, "bits.value", message = path)
+            assertFalse("BitLength.typeLayout" in content, path)
+            assertContains(content, "Span.typeLayout<CInt>(PrimitiveLayouts.I32)", message = path)
             assertContains(content, "import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts\n", message = path)
         }
     }

@@ -250,7 +250,7 @@ class BatchTransliterationDefectsTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(codexKt, "+ 1 >= totalEntries")
+        assertContains(codexKt, "+ 1u >= totalEntries")
         assertFalse(codexKt.contains("Cannot expose an address"))
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(codexKt, "HistoryState.kt")
 
@@ -303,7 +303,7 @@ class BatchTransliterationDefectsTest {
                     ),
                 rawAbiMode = false,
             )
-        assertEquals("I64", crateMeta.numericTypeKinds["PySsizeT"])
+        assertEquals("ISIZE", crateMeta.numericTypeKinds["PySsizeT"])
         val refcountKt =
             renderSingleKotlinFile(
                 refcountSource,
@@ -320,10 +320,10 @@ class BatchTransliterationDefectsTest {
                 ),
             ).text
         assertContains(refcountKt, ".obRefcnt.obRefcnt)!!).toInt()) < 0")
-        assertContains(refcountKt, ".obRefcnt.obRefcnt)!!) < 0L")
+        assertContains(refcountKt, ".obRefcnt.obRefcnt)!!) < 0)")
         assertContains(refcountKt, "targetLayout.writeNative(targetPtr.rawAddress, currentValue)")
-        assertContains(refcountKt, "currentValue.obRefcnt.obRefcnt = (currentValue.obRefcnt.obRefcnt!!) + (1L)")
-        assertContains(refcountKt, "currentValue.obRefcnt.obRefcnt = 1L")
+        assertContains(refcountKt, "currentValue.obRefcnt.obRefcnt = (currentValue.obRefcnt.obRefcnt!!) + (1.toIsize())")
+        assertContains(refcountKt, "currentValue.obRefcnt.obRefcnt = 1.toIsize()")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(refcountKt, "Refcount.kt")
 
         val nonNumericPtrErr =

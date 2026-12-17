@@ -414,7 +414,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertFalse(commonKt.contains("import io.github.kotlinmania.rustlang.core.ffi.CVoid"))
         assertContains(commonKt, "import io.github.kotlinmania.rustlang.core.ptr.ConstPtr")
         assertContains(commonKt, "import io.github.kotlinmania.rustlang.core.ptr.MutPtr")
-        assertContains(commonKt, "public expect fun realloc(p: MutPtr, size: ULong): MutPtr")
+        assertContains(commonKt, "public expect fun realloc(p: MutPtr, size: Usize): MutPtr")
         assertContains(commonKt, "public expect fun strchr(cs: ConstPtr, c: Int): MutPtr")
         assertContains(commonKt, "public expect fun fclose(stream: MutPtr): Int")
 
@@ -445,9 +445,9 @@ class SingleFileTranslationFfiAndAbiTest {
             )
         assertContains(nativeKt, "@file:OptIn(ExperimentalForeignApi::class")
         assertContains(nativeKt, "import kotlinx.cinterop.ExperimentalForeignApi")
-        assertContains(nativeKt, "public actual fun realloc(p: MutPtr, size: ULong): MutPtr")
+        assertContains(nativeKt, "public actual fun realloc(p: MutPtr, size: Usize): MutPtr")
         assertContains(nativeKt, "public actual fun strchr(cs: ConstPtr, c: Int): MutPtr")
-        assertContains(nativeKt, "MutPtr(libcStdlibRealloc(p.rawAddress.toCPointer<ByteVar>(), size)?.toLong() ?: 0L)")
+        assertContains(nativeKt, "MutPtr(libcStdlibRealloc(p.rawAddress.toCPointer<ByteVar>(), size.toULong())?.toLong() ?: 0L)")
         assertFalse(nativeKt.contains("toKString"))
         assertFalse(nativeKt.contains("COpaquePointer"))
     }
@@ -577,11 +577,11 @@ class SingleFileTranslationFfiAndAbiTest {
         val kt = renderSingleKotlinFile(rustSource, header).text
 
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.MutPtr")
-        assertContains(kt, "public typealias SizeT = ULong")
-        assertContains(kt, "public typealias UintptrT = ULong")
-        assertContains(kt, "public typealias SsizeT = Long")
-        assertContains(kt, "public typealias PtrdiffT = Long")
-        assertContains(kt, "public typealias IntptrT = Long")
+        assertContains(kt, "public typealias SizeT = Usize")
+        assertContains(kt, "public typealias UintptrT = Usize")
+        assertContains(kt, "public typealias SsizeT = Isize")
+        assertContains(kt, "public typealias PtrdiffT = Isize")
+        assertContains(kt, "public typealias IntptrT = Isize")
         assertContains(
             kt,
             "// Thread entry callback typedef\n" +
@@ -988,7 +988,7 @@ class SingleFileTranslationFfiAndAbiTest {
                         ),
                 ),
             ).text
-        assertContains(wasmOpenKt, "public typealias size_t = UInt")
+        assertContains(wasmOpenKt, "public typealias size_t = Usize")
         assertContains(wasmOpenKt, "public val IS_WASM32: Boolean = true")
         assertFalse(wasmOpenKt.contains("ONLY_64"))
         assertContains(wasmOpenKt, "public val HAS_EXP_NET: Int = 1")
@@ -1015,7 +1015,7 @@ class SingleFileTranslationFfiAndAbiTest {
                         ),
                 ),
             ).text
-        assertContains(closedWorld64Kt, "public typealias size_t = ULong")
+        assertContains(closedWorld64Kt, "public typealias size_t = Usize")
         assertFalse(closedWorld64Kt.contains("IS_WASM32"))
         assertContains(closedWorld64Kt, "public val ONLY_64: Int = 64")
         assertFalse(closedWorld64Kt.contains("HAS_EXP_NET"))
@@ -1360,12 +1360,12 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             unixRawNative,
             "public actual fun strndup(cs: Long, n: size_t): Long =\n" +
-                "    libcUnixStrndup(cs.toCPointer<ByteVar>(), n)?.toLong() ?: 0L",
+                "    libcUnixStrndup(cs.toCPointer<ByteVar>(), n.toULong())?.toLong() ?: 0L",
         )
         assertContains(
             unixRawNative,
             "public actual fun custom_ndup(cs: Long, n: count_alias_t): mut_cstr_t =\n" +
-                "    libcUnixCustomNdup(cs.toCPointer<ByteVar>(), n)?.toLong() ?: 0L",
+                "    libcUnixCustomNdup(cs.toCPointer<ByteVar>(), n.toULong())?.toLong() ?: 0L",
         )
         assertContains(
             unixRawNative,
@@ -1401,7 +1401,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             unixMappedNative,
             "public actual fun strndup(cs: ConstPtr, n: SizeT): MutPtr =\n" +
-                "    MutPtr(libcUnixStrndup(cs.rawAddress.toCPointer<ByteVar>(), n)?.toLong() ?: 0L)",
+                "    MutPtr(libcUnixStrndup(cs.rawAddress.toCPointer<ByteVar>(), n.toULong())?.toLong() ?: 0L)",
         )
         for ((path, content) in unixMapped) {
             if (path.endsWith(".kt")) {
@@ -1426,7 +1426,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             wasiRawNative,
             "public actual fun strndup(cs: Long, n: size_t): Long =\n" +
-                "    libcWasiStrndup(cs.toCPointer<ByteVar>(), n)?.toLong() ?: 0L",
+                "    libcWasiStrndup(cs.toCPointer<ByteVar>(), n.toUInt())?.toLong() ?: 0L",
         )
         assertFalse(wasiRawNative.contains("n.toInt()"))
         assertFalse(wasiRawNative.contains("n.toULong()"))
@@ -1443,7 +1443,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             wasiMappedNative,
             "public actual fun strndup(cs: ConstPtr, n: SizeT): MutPtr =\n" +
-                "    MutPtr(libcWasiStrndup(cs.rawAddress.toCPointer<ByteVar>(), n)?.toLong() ?: 0L)",
+                "    MutPtr(libcWasiStrndup(cs.rawAddress.toCPointer<ByteVar>(), n.toUInt())?.toLong() ?: 0L)",
         )
         assertFalse(wasiMappedNative.contains("n.toULong()"))
         for ((path, content) in wasiMapped) {
@@ -1463,7 +1463,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             winRawNative,
             "public actual fun strndup(cs: Long, n: size_t): Long =\n" +
-                "    libcWindowsStrndup(cs.toCPointer<ByteVar>(), n)?.toLong() ?: 0L",
+                "    libcWindowsStrndup(cs.toCPointer<ByteVar>(), n.toULong())?.toLong() ?: 0L",
         )
         assertFalse(winRawNative.contains("n.toInt()"))
     }
@@ -1785,7 +1785,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(literalsKt, "public fun w(s: String): ConstPtr = kmInternWideStr(s)")
 
         val kernelTypes = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/windowssys/kernel/KernelTypes.kt")
-        assertContains(kernelTypes, "public typealias Hpowernotify = Long")
+        assertContains(kernelTypes, "public typealias Hpowernotify = Isize")
         assertContains(kernelTypes, "public operator fun invoke(selfRef: MutPtr): Int")
 
         val kernelStructs = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/windowssys/kernel/KernelStructs.kt")
@@ -1795,7 +1795,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(kernelStructs, "clsNameCtorArg: Pwstr")
         assertContains(kernelStructs, "public var clsName: Pwstr = clsNameCtorArg")
         assertContains(kernelStructs, "public var ioVal: UInt")
-        assertContains(kernelStructs, "public var majorFunction: List<DriverDispatchFn>")
+        assertContains(kernelStructs, "public var majorFunction: List<DriverDispatch>")
         assertContains(kernelStructs, "selfRef: MutPtr = MutPtr(0L)")
         assertContains(kernelStructs, "clsName: Pwstr = MutPtr(0L)")
 

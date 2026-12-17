@@ -504,7 +504,7 @@ internal fun KotlinJ2KEmitter.renderCastExpression(
 ): String =
     CastExpressionLowering(this, inner, targetType, sourceExpr, selfTypeName, rawRustTargetName).render()
 
-private fun hasTopLevelOperatorOutsidePostfix(s: String): Boolean =
+internal fun hasTopLevelOperatorOutsidePostfix(s: String): Boolean =
     KotlinTokenWalker.hasTopLevelBinaryOperator(s)
 
 internal fun KotlinJ2KEmitter.isAlreadyRenderedAsNumericKind(rendered: String, kind: NumericKind?): Boolean {
@@ -672,7 +672,7 @@ internal fun KotlinJ2KEmitter.convertNumericReceiver(
         return recv
     }
     return when (canonicalNumericTarget) {
-        "Byte", "Short", "Int", "Long", "UByte", "UShort", "UInt", "ULong", "Double" ->
+        "Byte", "Short", "Int", "Long", "UByte", "UShort", "UInt", "ULong", "Isize", "Usize", "Double" ->
             "$recv${NUMERIC_SUFFIX_BY_KIND.getValue(requireNotNull(targetKind))}"
         "Float", "kotlin.Float" -> "$recv.toFloat()"
         "U128" ->
@@ -923,19 +923,13 @@ private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: St
         NumericKind.U64 -> "ULongArray"
         NumericKind.F32 -> "FloatArray"
         NumericKind.F64 -> "DoubleArray"
-        NumericKind.I128, NumericKind.U128, NumericKind.F16, NumericKind.F128, null -> {
-            val nonNullElem =
-                when {
-                    elemRendered.endsWith("?") -> elemRendered.removeSuffix("?")
-                    isOptionFnTypeAliasRenderedType(elemRendered) -> "${elemRendered}Fn"
-                    else -> elemRendered
-                }
-            if (nonNullElem.asKotlinRenderedType()?.simpleName in CELLS_WRITTEN_IN_PLACE ||
-                nonNullElem.startsWith("MutableList<MaybeUninit<")
+        NumericKind.I128, NumericKind.U128, NumericKind.ISIZE, NumericKind.USIZE, NumericKind.F16, NumericKind.F128, null -> {
+            if (elemRendered.asKotlinRenderedType()?.simpleName in CELLS_WRITTEN_IN_PLACE ||
+                elemRendered.startsWith("MutableList<MaybeUninit<")
             ) {
-                "MutableList<$nonNullElem>"
+                "MutableList<$elemRendered>"
             } else {
-                "List<$nonNullElem>"
+                "List<$elemRendered>"
             }
         }
     }
@@ -1965,22 +1959,6 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
         }
 
         if (!ctx.isPrimitivePrefix || ctx.lastSeg.arguments !is PathArguments.None) return null
-        if (emitter.inExternAbiSignature || emitter.headerContext.rawAbiMode) {
-            when (rawName) {
-                "usize" ->
-                    return when (emitter.activeCfgProfile.pointerWidth) {
-                        16 -> "UShort"
-                        32 -> "UInt"
-                        else -> "ULong"
-                    }
-                "isize" ->
-                    return when (emitter.activeCfgProfile.pointerWidth) {
-                        16 -> "Short"
-                        32 -> "Int"
-                        else -> "Long"
-                    }
-            }
-        }
         when {
             rawName == "f16" -> return "F16"
             rawName == "f32" -> return emitter.kotlinF32TypeName()
@@ -3350,6 +3328,8 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
         "UInt" -> return NumericKind.U32
         "ULong" -> return NumericKind.U64
         "U128" -> return NumericKind.U128
+        "Isize" -> return NumericKind.ISIZE
+        "Usize" -> return NumericKind.USIZE
         "kotlin.Float" -> return NumericKind.F32
         "Float" -> return if (isKotlinFloatShadowed()) null else NumericKind.F32
         "Double" -> return NumericKind.F64
@@ -3361,18 +3341,6 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
     val isWindows =
         activeCfgProfile.targetOs == "windows" ||
             activeCfgProfile.targetFamilies?.contains("windows") == true
-    val ptrSigned =
-        when (ptrWidth) {
-            64 -> NumericKind.I64
-            16 -> NumericKind.I16
-            else -> NumericKind.I32
-        }
-    val ptrUnsigned =
-        when (ptrWidth) {
-            64 -> NumericKind.U64
-            16 -> NumericKind.U16
-            else -> NumericKind.U32
-        }
     val cLongSigned = if (ptrWidth == 64 && !isWindows) NumericKind.I64 else NumericKind.I32
     val cLongUnsigned = if (ptrWidth == 64 && !isWindows) NumericKind.U64 else NumericKind.U32
 
@@ -3384,22 +3352,8 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
         if (aliasTarget != null) {
             if (!headerContext.rawAbiMode && unwrapSynType(aliasTarget) is SynType.Ptr) return null
             val primTarget = extractSinglePrimitiveTargetIdent(aliasTarget)
-            val isFfiAlias =
-                headerContext.rawAbiMode ||
-                    inExternAbiSignature ||
-                    base in inspector.ffiReferencedTypeNames ||
-                    simpleBase in inspector.ffiReferencedTypeNames
-            val keyVariants = distinctBaseAndSimpleKeys(base, simpleBase)
-            fun hasScannerPointerWidthKind(codes: Set<String>): Boolean =
-                keyVariants.any { candidate ->
-                    scopedAbiKeysForRenderedType(candidate).any { headerContext.crateNumericTypeKinds[it] in codes }
-                }
-            if (primTarget == "usize" && (isFfiAlias || isCPointerWidthUnsignedTypeName(simpleBase) || hasScannerPointerWidthKind(setOf("U64", "U32", "U16")))) {
-                return ptrUnsigned
-            }
-            if (primTarget == "isize" && (isFfiAlias || isCPointerWidthSignedTypeName(simpleBase) || hasScannerPointerWidthKind(setOf("I64", "I32", "I16")))) {
-                return ptrSigned
-            }
+            if (primTarget == "usize") return NumericKind.USIZE
+            if (primTarget == "isize") return NumericKind.ISIZE
             val prevParam = inExternParamType
             inExternParamType = false
             val renderedAlias =
@@ -3417,7 +3371,7 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
             (simpleBase in inspector.declaredTypeNames && simpleBase !in inspector.typeAliasTargets) ||
                 simpleBase in headerContext.moduleDeclaredNominalTypeNames
         ) &&
-        simpleBase !in setOf("U128", "I128", "F16", "F128")
+        simpleBase !in setOf("U128", "I128", "Usize", "Isize", "F16", "F128")
     ) {
         return null
     }
@@ -3434,8 +3388,8 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
             numericKindFromScannerCode(headerContext.crateNumericTypeKinds[key])?.let { return it }
         }
     }
-    if (isCPointerWidthSignedTypeName(simpleBase)) return ptrSigned
-    if (isCPointerWidthUnsignedTypeName(simpleBase)) return ptrUnsigned
+    if (isCPointerWidthSignedTypeName(simpleBase)) return NumericKind.ISIZE
+    if (isCPointerWidthUnsignedTypeName(simpleBase)) return NumericKind.USIZE
     return when (simpleBase) {
         "CSchar", "c_schar", "Int8T", "int8_t" -> NumericKind.I8
         "CChar", "c_char" -> if (headerContext.rawAbiMode) NumericKind.I8 else NumericKind.U8
@@ -3465,6 +3419,7 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
     indent: String,
     selfTypeName: String?,
 ): String {
+    if (kind == NumericKind.I32 && !isNumericLiteralOperand(expr) && isPointerSized(expr, selfTypeName)) return renderKotlinIndex(expr, indent, selfTypeName)
     val prev = currentExpectedNumericKind
     currentExpectedNumericKind = kind
     val rendered =
@@ -3893,6 +3848,8 @@ private fun KotlinJ2KEmitter.isNonNumericScopedAbiKey(key: String): Boolean {
         key in headerContext.crateStructFieldNames ||
         (
             scopedDef != null &&
+                // `0u.toUsize()` is a number.
+                !scopedDef.first().isDigit() &&
                 scopedDef !in setOf("I128()", "U128()", "F16()", "F128()") &&
                 (scopedDef.endsWith("()") || scopedDef.endsWith("(0)") || scopedDef == "emptyList()" || (!headerContext.rawAbiMode && scopedDef == "null"))
         )

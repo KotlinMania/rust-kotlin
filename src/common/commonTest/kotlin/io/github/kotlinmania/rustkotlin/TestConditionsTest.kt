@@ -85,7 +85,7 @@ class TestConditionsTest {
     @Test
     fun aTestExpectsWhatA32BitUsizeGives() {
         val tests = widths("common/commonTest:DemoInlineTests.kt").replace(Regex("\\s+"), " ")
-        assertContains(tests, "internal fun check(len: Int, expected: UByteArray) { check(len > 0) }")
+        assertContains(tests, "internal fun check(len: Usize, expected: UByteArray) { check(len > 0u) }")
         assertContains(tests, "if (false) { check(r == null) } else {")
     }
 

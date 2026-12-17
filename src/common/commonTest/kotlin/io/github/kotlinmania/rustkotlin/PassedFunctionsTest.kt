@@ -138,8 +138,8 @@ class PassedFunctionsTest {
     @Test
     fun aFunctionOfABodyHasTheTypeArgumentThatItsResultTells() {
         val ec = crate("common/commonTest:ec/EcInlineTests.kt")
-        assertContains(ec, "fun <E : Encoding> consumeElem(q1: Modulus, elems: List<String>, i: Int): Elem<E> {")
-        assertContains(ec, "val x = consumeElem<E>(q, elems.asSlice(), 0)")
+        assertContains(ec, "fun <E : Encoding> consumeElem(q1: Modulus, elems: List<String>, i: Usize): Elem<E> {")
+        assertContains(ec, "val x = consumeElem<E>(q, elems.asSlice(), 0u.toUsize())")
         assertContains(ec, "val expected: TestPoint<Unencoded> = consumePoint<Unencoded>(q, \"abcd, abcdefgh\")")
     }
 

@@ -2,58 +2,52 @@ package io.github.kotlinmania.rustkotlin
 
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertFalse
 
 /**
- * A `usize` is a Kotlin `Int` that is never below zero. Rust says where a difference would be, and the `Int` does not.
+ * A `usize` is the library's `Usize` and an `isize` its `Isize`. Their methods are Rust's, so a call is written as the Rust has it.
  */
-class UsizeDifferencesTest {
+class UsizeArithmeticTest {
     private val text by lazy { renderSingleKotlinFile(SOURCE).text }
 
     @Test
-    fun aCheckedDifferenceBelowZeroIsNone() {
-        assertContains(text, "return total.checkedSub(used)?.takeIf { it >= 0 }")
-        assertContains(text, "return this.end.checkedSub(this.start)?.takeIf { it >= 0 }")
-        for (signature in listOf("path(a: Int, b: Int): Int?", "aliased(a: Len, b: Len): Len?", "generic(a: Int, b: Int): Int?")) {
-            assertContains(text, "public fun $signature {\n    return a.checkedSub(b)?.takeIf { it >= 0 }\n}")
+    fun aCheckedDifferenceIsTheLibrarysOwn() {
+        assertContains(text, "public fun rest(total: Usize, used: Usize): Usize? {\n    return total.checkedSub(used)")
+        assertContains(text, "public open fun len(): Usize? {\n        return this.end.checkedSub(this.start)")
+        for (signature in listOf("path(a: Usize, b: Usize): Usize?", "aliased(a: Len, b: Len): Len?", "generic(a: Usize, b: Usize): Usize?")) {
+            assertContains(text, "public fun $signature {\n    return a.checkedSub(b)")
+        }
+        assertContains(text, "public fun signed(a: Isize, b: Isize): Isize? {\n    return a.checkedSub(b)")
+    }
+
+    @Test
+    fun nothingIsAddedToADifference() {
+        assertContains(text, "return a.saturatingSub(b) + a.wrappingSub(b) / 2u")
+        assertContains(text, "a?.let({ it -> it.saturatingSub(n) })")
+        assertContains(text, ".saturatingSub(b))")
+        assertContains(text, "this.n = this.n.saturatingSub(n)")
+        assertContains(text, "m = (m.checkedSub(by) ?: 0u.toUsize())")
+        assertContains(text, "public fun over(a: Usize, b: Usize): Pair<Usize, Boolean> {\n    return a.overflowingSub(b)")
+        assertFalse("coerceAtLeast" in text, text)
+        assertFalse("takeIf" in text, text)
+    }
+
+    @Test
+    fun aSignedStepKeepsItsName() {
+        assertContains(text, "public fun moved(a: Usize, b: Isize): Usize? {\n    return a.checkedAddSigned(b)")
+        assertContains(text, "public fun movedSat(a: Usize, b: Isize): Usize {\n    return a.saturatingAddSigned(b)")
+        assertContains(text, "public fun diff(a: Usize, b: Usize): Usize {\n    return a.absDiff(b)")
+        for (name in listOf("absDiff", "checkedAddSigned", "saturatingAddSigned", "overflowingSub")) {
+            assertContains(text, "import io.github.kotlinmania.rustlang.core.num.$name\n")
         }
     }
 
     @Test
-    fun aSaturatingDifferenceStopsAtZero() {
-        assertContains(text, "a.saturatingSub(b).coerceAtLeast(0) + a.wrappingSub(b) / 2")
-        assertContains(text, "a?.let({ it -> it.saturatingSub(n).coerceAtLeast(0) })")
-    }
-
-    @Test
-    fun aDifferenceThatIsAssignedStopsAtZeroToo() {
-        assertContains(text, ".saturatingSub(b).coerceAtLeast(0))")
-        assertContains(text, "this.n = this.n.saturatingSub(n).coerceAtLeast(0)")
-        assertContains(text, "m = (m.checkedSub(by)?.takeIf { it >= 0 } ?: 0)")
-    }
-
-    @Test
-    fun anOverflowingDifferenceSaysThatItWentBelowZero() {
-        assertContains(text, "a.overflowingSub(b).let { (value, _) -> Pair(value, value < 0) }")
-    }
-
-    @Test
-    fun aSignedStepOfASizeStopsAtZero() {
-        assertContains(text, "return a.checkedAdd(b)?.takeIf { it >= 0 }")
-        assertContains(text, "return a.saturatingAdd(b).coerceAtLeast(0)")
-        assertContains(text, "return a.absDiff(b).toInt()")
-    }
-
-    @Test
-    fun aDifferenceOfAnIsizeCanBeNegative() {
-        assertContains(text, "public fun signed(a: Int, b: Int): Int? {\n    return a.checkedSub(b)\n}")
-    }
-
-    @Test
-    fun aLimitOnACountIsOfTheLargestSize() {
+    fun theLargestSizeIsTheTypesOwn() {
         val limits = renderSingleKotlinFile(LIMITS).text
-        assertContains(limits, "public val BYTES: Int = Int.MAX_VALUE / 8")
-        assertContains(limits, "public val ITEMS: Int = Int.MAX_VALUE / sizeOf<ULong>(typeLayoutT = PrimitiveLayouts.U64)")
-        assertContains(limits, "public val ONES: Int = (UInt.MAX_VALUE / 255u).toInt()")
+        assertContains(limits, "public val BYTES: Usize = Usize.MAX_VALUE / 8u")
+        assertContains(limits, "public val ITEMS: Usize = Usize.MAX_VALUE / sizeOf<ULong>(typeLayoutT = PrimitiveLayouts.U64)")
+        assertContains(limits, "public val ONES: Usize = Usize.MAX_VALUE / 255u")
     }
 
     private companion object {

@@ -426,7 +426,7 @@ class Batch2bfObjc2BatchNTest {
         assertFalse(retainedKt.contains("Retained.newNonnull<Any?>"), retainedKt)
 
         val methodIterKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/methoditer/MethodIter.kt")
-        assertContains(methodIterKt, "run<Result<Vec<Pair<EncodingBox, Int?>, Global>, EncodingParseError>>")
+        assertContains(methodIterKt, "run<Result<Vec<Pair<EncodingBox, Isize?>, Global>, EncodingParseError>>")
 
         val hashKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/hashmod/HashMod.kt")
         assertContains(hashKt, "import io.github.kotlinmania.rustlang.core.hash.hash")

@@ -319,7 +319,7 @@ class Batch2azObjc2BatchHTest {
         assertContains(testObjKt, "state = 31 * state + this.superclass.hashCode()")
 
         // H3: #[derive(Default)] companion fun default()
-        assertContains(testObjKt, "public fun default(): ThreadTestData = ThreadTestData(0)")
+        assertContains(testObjKt, "public fun default(): ThreadTestData = ThreadTestData(0u.toUsize())")
 
         // H4: Retained.fromRaw<NSObject>(ptr) without unbound <T>, and autoreleasePtr without .deref()
         assertContains(testObjKt, "Retained.fromRaw<NSObject>(ptr)")

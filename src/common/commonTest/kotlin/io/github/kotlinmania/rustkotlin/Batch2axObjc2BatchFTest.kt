@@ -321,8 +321,8 @@ class Batch2axObjc2BatchFTest {
         assertNotNull(macroHelpersKt)
         // F2A: defineClass puts TypeLayout<Ivars> after required witness parameters, not before
         val defineClassSig = macroHelpersKt.substringAfter("fun <").substringBefore(")")
-        assertContains(macroHelpersKt, "clsSuperFn: () -> Int")
-        assertContains(macroHelpersKt, "ivarsOffsetTFn: () -> Int")
+        assertContains(macroHelpersKt, "clsSuperFn: () -> Usize")
+        assertContains(macroHelpersKt, "ivarsOffsetTFn: () -> Usize")
         assertContains(macroHelpersKt, "typeLayoutIvars: TypeLayout<Ivars> = NativeHandleTypeLayout()")
         val superFnIdx = defineClassSig.indexOf("clsSuperFn:")
         val layoutIvarsIdx = defineClassSig.indexOf("typeLayoutIvars:")
@@ -332,7 +332,7 @@ class Batch2axObjc2BatchFTest {
         assertFalse(macroHelpersKt.contains("ClassType<Super, Super, ThreadKind>"), macroHelpersKt)
         // F3A: MaybeOptionRetained treated as non-nominal-only (no superinterface in header of messageReceiveIntoReturn),
         // while ConvertArg (blanket + returns own assoc types) stays nominal!
-        assertContains(macroHelpersKt, "consumedReturnRetFn: (Ret) -> Int")
+        assertContains(macroHelpersKt, "consumedReturnRetFn: (Ret) -> Usize")
         assertContains(macroHelpersKt, "fun <Inner, Writeback, A : ConvertArg<Inner, Writeback>> intoArguments(arg: A): Pair<Inner, Writeback>")
 
         val callerKt = outputs["/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/caller/Caller.kt"]

@@ -34,10 +34,12 @@ internal class IntegerFormat private constructor(
                 "UShort" to "",
                 "UInt" to "",
                 "ULong" to "",
+                "Usize" to "toULong",
                 "Byte" to "toUByte",
                 "Short" to "toUShort",
                 "Int" to "toUInt",
                 "Long" to "toULong",
+                "Isize" to "toUsize().toULong",
             )
 
         fun of(spec: String): IntegerFormat? {

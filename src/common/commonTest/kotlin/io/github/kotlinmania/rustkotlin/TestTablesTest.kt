@@ -19,7 +19,7 @@ class TestTablesTest {
 
     @Test
     fun thePartsOfALongTupleAreCast() {
-        assertContains(text, "for ((i, part2) in TEST_CASES.mapIndexed { index, item -> Pair(index, item) }) {")
+        assertContains(text, "for ((i, part2) in TEST_CASES.mapIndexed { index, item -> Pair(index.toUsize(), item) }) {")
         assertContains(text, "val rInput = part2[0] as List<UInt>")
         assertContains(text, "val w = part2[2] as UInt")
     }
@@ -38,20 +38,20 @@ class TestTablesTest {
     @Test
     fun aRangeIsCollectedInTheTypeOfItsElements() {
         assertContains(text, "Vec.from((0u.toUByte() until 32u.toUByte()).map { it.toUByte() }, PrimitiveLayouts.U8)")
-        assertContains(text, "more.resize(4, 123u.toUByte())")
+        assertContains(text, "more.resize(4u.toUsize(), 123u.toUByte())")
         assertContains(text, "tag[0] = (tag[0] - 1u.toUByte()).toUByte()")
     }
 
     @Test
     fun anOpenRangeIsHeldAndUsedTwice() {
-        assertContains(text, "val range: RangeFrom<Int> = RangeFrom(1)")
-        assertContains(text, "return ((v).subList(r.start, (v).size)).size")
+        assertContains(text, "val range: RangeFrom<Usize> = RangeFrom(1u.toUsize())")
+        assertContains(text, "return ((v).subList(r.start.toIndex(), (v).size)).size.toUsize()")
     }
 
     @Test
     fun aPartOfAVectorIsWrittenInPlace() {
-        assertContains(text, "override fun set(index: Int, element: UByte): UByte = lentVec.set(index, element)")
-        assertContains(text, ".subList(range.start, ")
+        assertContains(text, "override fun set(index: Int, element: UByte): UByte = lentVec.set(index.toUsize(), element)")
+        assertContains(text, ".subList(range.start.toIndex(), ")
     }
 
     private companion object {

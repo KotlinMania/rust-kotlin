@@ -42,6 +42,8 @@ private val C_TYPE_OF_NUMERIC_KIND: Map<NumericKind, String> =
         NumericKind.U32 to "uint32_t",
         NumericKind.I64 to "int64_t",
         NumericKind.U64 to "uint64_t",
+        NumericKind.ISIZE to "ptrdiff_t",
+        NumericKind.USIZE to "size_t",
         NumericKind.F32 to "float",
         NumericKind.F64 to "double",
     )
@@ -51,11 +53,6 @@ private val C_TYPE_OF_INT_RENDERED_LEAF: Map<String, String> =
     mapOf(
         "i32" to "int32_t",
         "c_int" to "int",
-        "usize" to "size_t",
-        "size_t" to "size_t",
-        "isize" to "ptrdiff_t",
-        "ssize_t" to "ptrdiff_t",
-        "ptrdiff_t" to "ptrdiff_t",
     )
 
 /**
@@ -182,8 +179,7 @@ internal fun KotlinJ2KEmitter.cValueTypeOf(
         if (kind == NumericKind.I32) {
             C_TYPE_OF_INT_RENDERED_LEAF[resolvedLeaf]?.let { return it }
             val isKnownFixed32Alias =
-                resolvedLeaf !in setOf("usize", "isize", "size_t", "ssize_t", "ptrdiff_t") &&
-                    scopedAbiKeysForRenderedType(rendered).any { headerContext.crateNumericTypeKinds[it] == "I32" }
+                scopedAbiKeysForRenderedType(rendered).any { headerContext.crateNumericTypeKinds[it] == "I32" }
             if (isKnownFixed32Alias || resolvedLeaf in setOf("pid_t", "suseconds_t", "clockid_t", "key_t", "id_t", "wchar_t")) {
                 return "int32_t"
             }

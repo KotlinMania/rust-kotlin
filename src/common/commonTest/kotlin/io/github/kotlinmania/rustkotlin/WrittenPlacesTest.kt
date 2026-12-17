@@ -86,13 +86,13 @@ class WrittenPlacesTest {
     @Test
     fun whatIsWrittenToAPartOfAnArrayStaysInTheArray() {
         val held = parts("common/commonMain:parts/Parts.kt")
-        assertContains(held, "this.bytes.fill(0u.toUByte(), n, this.bytes.size)")
-        assertContains(held, "this.words.fill(0uL, 1, (n) + 1)")
-        assertContains(held, "this.bytes.reverse(0, n)")
-        assertContains(held, "this.words.sort(0, n)")
-        assertContains(held, "for (idx in n until this.words.size) {")
+        assertContains(held, "this.bytes.fill(0u.toUByte(), n.toIndex(), this.bytes.size)")
+        assertContains(held, "this.words.fill(0uL, 1, (n.toIndex()) + 1)")
+        assertContains(held, "this.bytes.reverse(0, n.toIndex())")
+        assertContains(held, "this.words.sort(0, n.toIndex())")
+        assertContains(held, "for (idx in n.toIndex() until this.words.size) {")
         assertContains(held, "this.words[idx] += 1uL")
-        assertContains(held, "this.bytes.chunksExactMut(this.bytes.size + 1).intoRemainder().subList(1, this.bytes.size).rotateLeft(1u)")
+        assertContains(held, "this.bytes.chunksExactMut((this.bytes.size + 1).toUsize()).intoRemainder().subList(1, this.bytes.size).rotateLeft(1u)")
     }
 
     @Test
@@ -103,21 +103,21 @@ class WrittenPlacesTest {
         assertContains(counted, "this.value = block.toUByteArray()")
         assertContains(counted, "} finally { this.value = held }")
         val cell = parts("common/commonMain:cell/Cell.kt").replace(Regex("\\s+"), " ")
-        assertContains(cell, "val (low, high) = held5.chunksExactMut(held5.size + 1).intoRemainder().splitAtMut(8) low[0] = high[0] this.value = held5")
+        assertContains(cell, "val (low, high) = held5.chunksExactMut((held5.size + 1).toUsize()).intoRemainder().splitAtMut(8u.toUsize()) low[0] = high[0] this.value = held5")
     }
 
     @Test
     fun aNewtypeTakenApartInItsParameterIsPutBackWhereItIsWritten() {
         val cell = parts("common/commonMain:cell/Cell.kt").replace(Regex("\\s+"), " ")
         assertContains(cell, "high[7] = ends[0] destructuredArg0.value = xi }")
-        assertContains(cell, "return xi[0] } finally { destructuredArg0.value = xi }")
-        assertContains(cell, "public fun readOnly(destructuredArg0: Xi): UByte { val xi = destructuredArg0.value return xi[0] }")
+        assertContains(cell, "return xi[0u.toUsize()] } finally { destructuredArg0.value = xi }")
+        assertContains(cell, "public fun readOnly(destructuredArg0: Xi): UByte { val xi = destructuredArg0.value return xi[0u.toUsize()] }")
     }
 
     @Test
     fun aNewtypeInNativeMemoryHasTheLayoutOfItsArray() {
         val cell = parts("common/commonMain:cell/Cell.kt")
-        assertContains(cell, "public val fieldLayout: TypeLayout<Block> = PrimitiveArrayLayouts.uByteArray(BLOCK_LEN),")
+        assertContains(cell, "public val fieldLayout: TypeLayout<Block> = PrimitiveArrayLayouts.uByteArray(BLOCK_LEN.toIndex()),")
         assertFalse("NativeHandleTypeLayout" in cell)
     }
 
@@ -144,7 +144,7 @@ class WrittenPlacesTest {
     @Test
     fun whatCWritesToLivesInTheLayoutOfItsType() {
         val sources = lent("common/commonMain:aes/ffi/Ffi.kt")
-        assertContains(sources, "MaybeUninit.uninit(PrimitiveArrayLayouts.uByteArray(BLOCK_LEN))")
+        assertContains(sources, "MaybeUninit.uninit(PrimitiveArrayLayouts.uByteArray(BLOCK_LEN.toIndex()))")
         assertContains(sources, "stackFrame.alloc(AesKey.TYPE_LAYOUT, AesKey(")
     }
 

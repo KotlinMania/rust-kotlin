@@ -171,6 +171,8 @@ private val READ_BACK_LAYOUTS: Map<String, String> =
         "UInt" to "U32",
         "Long" to "I64",
         "ULong" to "U64",
+        "Isize" to "ISIZE",
+        "Usize" to "USIZE",
         "Float" to "F32",
         "Double" to "F64",
     )

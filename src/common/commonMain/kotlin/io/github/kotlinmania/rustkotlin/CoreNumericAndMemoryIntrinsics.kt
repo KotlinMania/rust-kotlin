@@ -87,6 +87,8 @@ internal fun layoutExprForNumericKind(
             CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.U128")
             "PrimitiveLayouts.u128Layout(::U128, { it.high }, { it.low })"
         }
+        NumericKind.ISIZE -> "PrimitiveLayouts.ISIZE"
+        NumericKind.USIZE -> "PrimitiveLayouts.USIZE"
         NumericKind.F16 -> "PrimitiveLayouts.F16_LAYOUT"
         NumericKind.F32 -> "PrimitiveLayouts.F32"
         NumericKind.F64 -> "PrimitiveLayouts.F64"
@@ -222,7 +224,7 @@ private class BinaryInfixIntIntrinsicRule(
             NumericKind.U8 -> "((($a) $opSymbol ($b))).toUByte()"
             NumericKind.I16 -> "((($a) $opSymbol ($b))).toShort()"
             NumericKind.U16 -> "((($a) $opSymbol ($b))).toUShort()"
-            NumericKind.I32, NumericKind.U32, NumericKind.I64, NumericKind.U64 -> "(($a) $opSymbol ($b))"
+            NumericKind.I32, NumericKind.U32, NumericKind.I64, NumericKind.U64, NumericKind.ISIZE, NumericKind.USIZE -> "(($a) $opSymbol ($b))"
             NumericKind.I128, NumericKind.U128 ->
                 if (u128Fn != null) ctx.binary128Call(u128Fn, a, b) else "(($a) $opSymbol ($b))"
             else -> ctx.fallbackWithLayout(withLayoutFn, "$a, $b")
@@ -279,7 +281,8 @@ private class UncheckedShiftIntrinsicRule(
             NumericKind.U8 -> "(((($x).toUInt() and 0xFFu) $op ($shift).toInt()).toUByte())"
             NumericKind.I16 -> "((($x).toInt() $op ($shift).toInt()).toShort())"
             NumericKind.U16 -> "(((($x).toUInt() and 0xFFFFu) $op ($shift).toInt()).toUShort())"
-            NumericKind.I32, NumericKind.U32, NumericKind.I64, NumericKind.U64 -> "(($x) $op ($shift).toInt())"
+            NumericKind.I32, NumericKind.U32, NumericKind.I64, NumericKind.U64, NumericKind.ISIZE, NumericKind.USIZE ->
+                "(($x) $op ($shift).toInt())"
             NumericKind.U128, NumericKind.I128 -> {
                 val isSigned = ctx.kind == NumericKind.I128
                 val kmFn =
@@ -676,7 +679,7 @@ internal abstract class DirectPointeeMemoryIntrinsicEmitter(
             "u32", "i32" -> "U32"
             "char" -> if (allowChar) "U32" else null
             "u64", "i64" -> "U64"
-            "usize", "isize" -> ptrUnsignedTag
+            "usize", "isize" -> ptrUnsignedTag.takeIf { rawAbi }
             else -> null
         }
     }
@@ -701,19 +704,9 @@ internal abstract class DirectPointeeMemoryIntrinsicEmitter(
             "char" -> if (allowChar) EncodedUnsignedArg("U32", "($valExpr).code.toUInt()") else null
             "u64" -> EncodedUnsignedArg("U64", valExpr)
             "i64" -> EncodedUnsignedArg("U64", "($valExpr).toULong()")
-            "usize" -> {
-                val v =
-                    when {
-                        rawAbi -> valExpr
-                        ptrBits == 64 -> "($valExpr).toUInt().toULong()"
-                        else -> "($valExpr).toUInt()"
-                    }
-                EncodedUnsignedArg(ptrUnsignedTag, v)
-            }
-            "isize" -> {
-                val v = if (ptrBits == 64) "($valExpr).toLong().toULong()" else "($valExpr).toUInt()"
-                EncodedUnsignedArg(ptrUnsignedTag, v)
-            }
+            // Outside a raw ABI the layout of the type knows how wide the target has it.
+            "usize" -> EncodedUnsignedArg(ptrUnsignedTag, valExpr).takeIf { rawAbi }
+            "isize" -> EncodedUnsignedArg(ptrUnsignedTag, if (ptrBits == 64) "($valExpr).toULong()" else "($valExpr).toUInt()").takeIf { rawAbi }
             else -> null
         }
     }
@@ -737,8 +730,8 @@ internal abstract class DirectPointeeMemoryIntrinsicEmitter(
             "i32" -> "$rawExpr.toInt()"
             "char" -> if (allowChar) "$rawExpr.toInt().toChar()" else null
             "i64" -> "$rawExpr.toLong()"
-            "usize" -> if (rawAbi) rawExpr else "$rawExpr.toInt()"
-            "isize" -> if (rawAbi) "$rawExpr.toLong()" else "$rawExpr.toLong().toInt()"
+            "usize" -> rawExpr.takeIf { rawAbi }
+            "isize" -> "$rawExpr.toLong()".takeIf { rawAbi }
             else -> null
         }
     }

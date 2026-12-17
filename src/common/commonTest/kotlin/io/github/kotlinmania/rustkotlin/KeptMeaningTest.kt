@@ -54,7 +54,7 @@ class KeptMeaningTest {
     @Test
     fun aMethodOfItsOwnNamedIntoIsNoConversion() {
         val der = translate("into", "lib.rs" to "pub mod der;", "der.rs" to DER)("common/commonMain:der/Der.kt")
-        assertContains(der, "fun Int.Companion.from(tag: Tag): Int = tag.into().toInt()")
+        assertContains(der, "fun Usize.Companion.from(tag: Tag): Usize = tag.into().toUsize()")
         assertContains(der, "fun UByte.Companion.from(tag: Tag): UByte = tag.into()")
         assertContains(der, "&& tag.into() == actual && UByte.from(tag) == actual")
     }
@@ -66,9 +66,9 @@ class KeptMeaningTest {
         assertContains(der, "matchVal == null -> ")
         assertFalse("!= null &&" in der, der)
         val sha = read("common/commonMain:sha/Sha.kt")
-        assertContains(sha, "UByteArray(TWICE + 1)")
-        assertContains(sha, "PrimitiveArrayLayouts.uLongArray(3 * Limbs.MAX)")
-        assertContains(sha, "PrimitiveArrayLayouts.uLongArray(n)")
+        assertContains(sha, "UByteArray((TWICE + 1u).toIndex())")
+        assertContains(sha, "PrimitiveArrayLayouts.uLongArray((3u.toUsize() * Limbs.MAX).toIndex())")
+        assertContains(sha, "PrimitiveArrayLayouts.uLongArray(n.toIndex())")
         assertContains(sha, "(hi * 0x10u.toUByte()).toUByte() or lo")
         assertContains(sha, "@Suppress(\"UNCHECKED_CAST\")\n    val a1 = tupleVal1[0] as W32")
     }
@@ -77,14 +77,14 @@ class KeptMeaningTest {
     fun aWriteThroughThePartsOfASliceReachesTheArray() {
         val counter = translate("parts", "lib.rs" to "pub mod counter;", "counter.rs" to COUNTER)("common/commonMain:counter/Counter.kt")
         assertContains(counter, "val elements = this.value")
-        assertContains(counter, "elements[elements.size - 4] = ")
-        assertContains(counter, "elements[elements.size - 1] = ")
+        assertContains(counter, "elements[elements.size.toUsize() - 4u] = ")
+        assertContains(counter, "elements[elements.size.toUsize() - 1u] = ")
     }
 
     @Test
     fun aPartOfATupleThatALoopWritesIsWrittenInTheSequence() {
         val cases = translate("tuples", "lib.rs" to "pub mod cases;", "cases.rs" to CASES)("common/commonMain:cases/Cases.kt")
-        assertContains(cases, "for (writtenAt in 0 until this.attributes.len())")
+        assertContains(cases, "for (writtenAt in 0u.toUsize() until this.attributes.len())")
         assertContains(cases, "this.attributes.set(writtenAt, this.attributes.get(writtenAt).copy(third = true))")
     }
 
@@ -114,13 +114,13 @@ class KeptMeaningTest {
     fun aFunctionOfAnEnumIsNotTheVariantOfThatName() {
         val failure = translate("variant", "lib.rs" to "pub mod failure;", "failure.rs" to FAILURE)("common/commonMain:failure/Failure.kt")
         assertContains(failure, "public fun make(p: List<UByte>): Failure = Failure.partial(p)")
-        assertContains(failure, "Failure.partialInner(p.size)")
+        assertContains(failure, "Failure.partialInner(p.size.toUsize())")
     }
 
     @Test
     fun anImplementationBesideTheModuleOfItsTypeIsKept() {
         val plain = translate("beside", "lib.rs" to "pub mod plain;", "plain.rs" to PLAIN)("common/commonMain:plain/Plain.kt")
-        assertContains(plain, "public open fun size(): Int =")
+        assertContains(plain, "public open fun size(): Usize =")
         assertContains(plain, "public fun fromSlice(padding: List<UByte>?): Plain =")
     }
 

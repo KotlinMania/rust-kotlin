@@ -251,6 +251,8 @@ internal enum class NumericKind {
     U32,
     U64,
     U128,
+    ISIZE,
+    USIZE,
     F16,
     F32,
     F64,

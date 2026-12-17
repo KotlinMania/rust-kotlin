@@ -61,10 +61,10 @@ class LentToCTest {
     @Test
     fun aFunctionOfCThatAClosureDeclaresTakesItsOwnNumbers() {
         val open = translate("closures", "lib.rs" to "pub mod open;", "open.rs" to OPEN)("common/commonMain:open/Open.kt")
-        assertContains(open, "openA(output, input, len.toULong())")
-        assertContains(open, "openB(output, input, 5uL)")
-        assertContains(open, "openB(output, (output).asConstPtr(), n.toULong())")
-        assertContains(open, "openC(subSlice0, (p).asConstPtr(), len.toULong())")
+        assertContains(open, "openA(output, input, len)")
+        assertContains(open, "openB(output, input, 5u.toUsize())")
+        assertContains(open, "openB(output, (output).asConstPtr(), n)")
+        assertContains(open, "openC(subSlice0, (p).asConstPtr(), len)")
     }
 
     @Test
@@ -83,8 +83,8 @@ class LentToCTest {
     @Test
     fun theCellOfALengthIsAsWideAsTheLength() {
         val darwin = translate("length", "lib.rs" to "pub mod darwin;", "darwin.rs" to DARWIN)("common/commonMain:darwin/Darwin.kt")
-        assertContains(darwin, "stackFrame.alloc(PrimitiveLayouts.USIZE64, sizeOfVal(")
-        assertContains(darwin, ".asMutPtr(), MutPtr(0L), 0uL)")
+        assertContains(darwin, "stackFrame.alloc(PrimitiveLayouts.USIZE, sizeOfVal(")
+        assertContains(darwin, ".asMutPtr(), MutPtr(0L), 0u.toUsize())")
     }
 }
 
