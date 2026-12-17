@@ -3031,7 +3031,13 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                 else -> "(${bindings.joinToString(", ")})"
             }
         val bodyText = renderBlock(expr.body, indent, selfTypeName)
-        "for ($loopHeader in $iterText) $bodyText"
+        val narrowed = narrowedRangeItem(this, effectiveIterExpr, iterElemTy)?.removePrefix("it")
+        if (narrowed != null && bindings.size == 1 && Regex("\\b${Regex.escape(loopHeader)}\\b") in bodyText) {
+            val at = scopeBuilder.bindLocal("_at", "at", expr.pat.span()).kotlinName
+            "for ($at in $iterText) ${bodyText.replaceFirst("{", "{\n$indent    val $loopHeader = $at$narrowed")}"
+        } else {
+            "for ($loopHeader in $iterText) $bodyText"
+        }
     } finally {
         scopeBuilder.exitCompr()
         currentSmartCastNonNullLocals = prevSmart

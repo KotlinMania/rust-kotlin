@@ -175,4 +175,4 @@ private val READ_BACK_LAYOUTS: Map<String, String> =
         "Usize" to "USIZE",
         "Float" to "F32",
         "Double" to "F64",
-    )
+    ) + C_NUMBER_LAYOUTS

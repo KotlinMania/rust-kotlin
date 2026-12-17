@@ -3273,7 +3273,7 @@ private class TypeParamWitnessAnalyzer(
             registerMissingTypesInWitnessType(constTy, traitSubpkgHint)
             val constBase = constTy.headKotlinTypePath()
             val aliasDefault = emitter.headerContext.crateTypeAliasDefaults[constBase]
-            val primDefault = defaultInitializerForType(constTy).takeIf { !it.startsWith("null as ") }
+            val primDefault = emitter.defaultOfType(constTy).takeIf { !it.startsWith("null as ") }
             val hasValidDefaultExpr =
                 emitter.resolveDefaultTraitExpr(constTy)?.takeIf { resolved ->
                     !resolved.startsWith("null as ") &&

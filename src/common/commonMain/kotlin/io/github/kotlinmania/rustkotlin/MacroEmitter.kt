@@ -530,7 +530,13 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
             }
         val targetArgType = elemTarget ?: inferredSiblingTarget ?: emitter.currentExpectedParseTargetType
         val targetArgKind = elemTarget?.let(emitter::resolveNumericKind) ?: emitter.currentExpectedNumericKind
-        val args = emitter.withExpectedTargetAndKind(targetArgType, targetArgKind) { ctx.renderCommaExprs() }
+        val written = emitter.withExpectedTargetAndKind(targetArgType, targetArgKind) { ctx.renderCommaExprs() }
+        val args =
+            if (written.size != parsedElemsForInference.size) {
+                written
+            } else {
+                written.zip(parsedElemsForInference) { text, elem -> emitter.acrossC(elem, text, targetArgKind, ctx.selfTypeName) }
+            }
         if (args.isEmpty()) {
             CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.new")
             return if (elemTarget != null && elemTarget !in setOf("Any", "Any?", "Nothing", "Unit", "*")) {
@@ -1670,6 +1676,8 @@ internal open class RustLiteralKotlinEmitter(
         }
         val clean = digits.replace("_", "")
         val low64 = if (parsed128 != null && parsed128.high == 0uL) parsed128.low else null
+        val ofC = expected?.cNumber
+        if (ofC != null && (suffix.isEmpty() || suffix == ofC.rustKindOn(emitter.activeCfgProfile).name.lowercase())) return cNumberLiteral(ofC, clean, low64)
         val nonDecAtom =
             when {
                 low64 != null && low64 >= 0x8000000000000000uL -> "${clean}uL"
@@ -1748,6 +1756,7 @@ internal open class RustLiteralKotlinEmitter(
             suffix == "f16" || (suffix.isEmpty() && expected == NumericKind.F16) -> "F16.fromFloat(${normalized}f)"
             suffix == "f128" || (suffix.isEmpty() && expected == NumericKind.F128) -> "F128.fromDouble($normalized)"
             suffix == "f32" || (suffix.isEmpty() && expected == NumericKind.F32) -> "${normalized}f"
+            expected?.cNumber?.isFloat == true -> "$normalized${NUMERIC_SUFFIX_BY_KIND.getValue(expected)}"
             else -> normalized
         }
     }

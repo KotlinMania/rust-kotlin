@@ -854,6 +854,11 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
             } else {
                 val startKind = exprStart?.let { inferExprNumericKind(it, selfTypeName) }
                 val endKind = exprEnd?.let { inferExprNumericKind(it, selfTypeName) }
+                // A range of a C number goes through the numbers of Rust's that they are, for the library has none of C's.
+                (startKind ?: endKind)?.takeIf { it.isOfC }?.let { kind ->
+                    val (from, to) = listOf(exprStart, exprEnd).map { bound -> bound?.let { renderTypedNumericInitializer(it, kind.inRust(activeCfgProfile), indent, selfTypeName) } }
+                    if (from != null && to != null) return "$from${if (expr.limits is RangeLimits.Closed) ".." else " until "}$to"
+                }
                 val halfOpenWidenKind =
                     if (expr.limits is RangeLimits.HalfOpen) {
                         when (startKind ?: endKind) {

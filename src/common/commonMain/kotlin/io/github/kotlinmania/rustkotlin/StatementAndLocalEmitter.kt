@@ -2529,6 +2529,7 @@ private fun KotlinJ2KEmitter.inferUninitializedLocalTypeFromRemainingStmts(
                                         NumericKind.USIZE -> "Usize"
                                         NumericKind.F16, NumericKind.F32 -> "Float"
                                         NumericKind.F64, NumericKind.F128 -> "Double"
+                                        else -> numericKindToPureTypeName(kind)
                                     }
                                 }
                         if (inferred != null) return
@@ -4570,13 +4571,19 @@ private class AddressableLocalUsageScanner(
     }
 }
 
-private fun KotlinJ2KEmitter.addressableLocalSourceType(local: Stmt.Local): SynType? {
+private fun KotlinJ2KEmitter.addressableLocalSourceType(
+    local: Stmt.Local,
+    selfTypeName: String?,
+): SynType? {
     (local.pat as? Pat.TypeAscription)?.let { return it.ty }
     val init = local.init?.expr ?: return null
     val inferred = expressionTypes?.typeOf(init)
     // `{ let r = &mut r[..n]; r }` is a part of an array that has its own place already.
     if (((inferred as? SynType.Reference)?.elem ?: inferred) is SynType.Slice) return null
-    return sourceInitializerType(init)
+    sourceInitializerType(init)?.let { return it }
+    if (isNumericLiteralOperand(init)) return null
+    // What a function of the library gives, such as the `usize` of `size_of_val`.
+    return inferExprRenderedType(init, selfTypeName)?.let(::resolveNumericKind)?.let { parseRustTypeOrNull(it.rustName) }
 }
 
 /** Address-taken locals share one allocation for direct accesses and escaping borrows. */
@@ -4634,7 +4641,7 @@ private object AddressableLocalLowering : LocalBindingLowering() {
                     }
                 else -> null
             }
-        val sourceType = if (inferredUnsuffixedIntCodec != null) null else emitter.addressableLocalSourceType(local)
+        val sourceType = if (inferredUnsuffixedIntCodec != null) null else emitter.addressableLocalSourceType(local, selfTypeName)
         val rawAddressTaken = usage.rawAddressTaken || (usage.asPtrMethodCalled && sourceType is SynType.Array)
         if (!rawAddressTaken && !usage.mutRefTaken) return null
         if (!rawAddressTaken && literalCodec == null && (sourceType == null || !emitter.shouldUseAddressBackedMutableReference(sourceType, selfTypeName))) {

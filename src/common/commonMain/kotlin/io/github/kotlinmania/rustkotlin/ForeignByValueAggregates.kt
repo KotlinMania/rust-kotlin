@@ -185,7 +185,7 @@ internal fun KotlinJ2KEmitter.cValueTypeOf(
             }
             return null
         }
-        C_TYPE_OF_NUMERIC_KIND[kind]?.let { return it }
+        (kind?.cNumber?.cType ?: C_TYPE_OF_NUMERIC_KIND[kind])?.let { return it }
         ffiCollector.lookupTransparentNewtypeSpec(rendered)?.let { spec ->
             return cHeaderTypeForBridge(spec.bridgeKind).takeIf { spec.bridgeKind != CAbiBridgeKind.BY_VALUE_OBJECT }
         }

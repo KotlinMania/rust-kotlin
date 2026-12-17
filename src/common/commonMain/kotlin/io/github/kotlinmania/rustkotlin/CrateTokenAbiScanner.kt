@@ -565,7 +565,15 @@ internal data class ExternalCrateAbiMetadata(
 )
 
 /** The Kotlin integers that the library's names for C's are. */
-private val C_NUMBER_TYPES: Map<String, String> = mapOf("SizeT" to "Usize", "SsizeT" to "Isize", "CInt" to "Int", "CUint" to "UInt")
+private val C_NUMBER_TYPES: Map<String, String> = mapOf("SizeT" to "Usize", "SsizeT" to "Isize")
+
+/** The kinds of C's number types, as the scanner names them. */
+private val C_KIND_NAMES: Set<String> = NumericKind.entries.filter { it.isOfC }.mapTo(mutableSetOf()) { it.name }
+
+private fun cNumberNamedByKind(kind: String): CNumber? = if (kind in C_KIND_NAMES) NumericKind.valueOf(kind).cNumber else null
+
+/** The scanner's name for what Rust has for [kind]: `I32` for `C_INT`, and [kind] itself for one of Rust's own. */
+private fun kindInRust(kind: String): String = cNumberNamedByKind(kind)?.rustKindOn(TranslationSession.cfgTargetProfile)?.name ?: kind
 
 /** What a `usize` or an `isize` starts as, and its kind. */
 private val USIZE_ZERO: Pair<String?, String?> = "0u.toUsize()" to "USIZE"
@@ -1462,6 +1470,7 @@ private class CrateAbiSessionScanner(
                                 "BOOL" -> "${decl.fieldKtName}:BOOL:DIRECT_CTOR"
                                 "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "ISIZE", "USIZE", "F32", "F64" ->
                                     "${decl.fieldKtName}:$kind:DIRECT_CTOR"
+                                in C_KIND_NAMES -> "${decl.fieldKtName}:$kind:DIRECT_CTOR"
                                 else -> {
                                     // A newtype over a fixed array has no scalar to cross as; taken by reference
                                     // it is the array, which the boundary copies through native memory.
@@ -1652,8 +1661,6 @@ private class CrateAbiSessionScanner(
 
     private fun classifyBuiltinLeaf(leaf: String, ownerKtName: String): Pair<String?, String?> =
         when (leaf) {
-            "c_long" -> if (ptrWidth == 64 && !isWindows) "0L" to "I64" else "0" to "I32"
-            "c_ulong" -> if (ptrWidth == 64 && !isWindows) "0uL" to "U64" else "0u" to "U32"
             "isize" -> ISIZE_ZERO
             "usize" -> USIZE_ZERO
             "bool" -> "false" to null
@@ -1661,11 +1668,18 @@ private class CrateAbiSessionScanner(
             else -> {
                 if (isCPointerWidthSignedTypeName(leaf)) return ISIZE_ZERO
                 if (isCPointerWidthUnsignedTypeName(leaf)) return USIZE_ZERO
-                val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf]
+                val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf] ?: cAliasKind(leaf)
                 val desc = kind?.let(SCANNER_SCALAR_DESCRIPTORS_BY_KIND::get)
                 if (desc != null) desc.defaultExpr to desc.kind else null to null
             }
         }
+
+    /** The kind of C's number type [leaf]. Where the crate has an alias of its own by that name, as `libc` has, it is what Rust has for it. */
+    private fun cAliasKind(leaf: String): String? {
+        val kind = SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf] ?: return null
+        val name = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
+        return if (name in aliasLeafTargets) kindInRust(kind) else kind
+    }
 
     private fun resolveSimpleAlias(ktName: String, depth: Int = 0): Pair<String?, String?> {
         if (ktName in aliasDefaults) return aliasDefaults[ktName] to numericKinds[ktName]
@@ -4041,7 +4055,8 @@ private class CrateAbiSessionScanner(
             "isize" -> return "ISIZE"
             "usize" -> return "USIZE"
         }
-        (SCANNER_RUST_TO_SCALAR_KIND[leaf] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf])?.let { return it }
+        val isCoresOwn = pathIdents.size > 1 && pathIdents.first() in setOf("core", "std")
+        (SCANNER_RUST_TO_SCALAR_KIND[leaf] ?: if (isCoresOwn) SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf] else cAliasKind(leaf))?.let { return it }
         val ktIdent = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
         val scopedKey = if (subpkg.isEmpty()) ktIdent else "$subpkg.$ktIdent"
         if (pathIdents.size > 1) {
@@ -4271,12 +4286,13 @@ private class CrateAbiSessionScanner(
         val slotExprs =
             spec.paramTokenLists.mapIndexed { idx, paramTokens ->
                 val pName = paramNames[idx]
-                when (resolveTokenTypeScalarKind(paramTokens, spec.subpkg)) {
+                when (val kind = resolveTokenTypeScalarKind(paramTokens, spec.subpkg)) {
                     "BOOL" -> "if ($pName) 1L else 0L"
                     "I64" -> pName
                     "F32" -> "($pName.toRawBits().toLong() and 0xFFFF_FFFFL)"
                     "F64" -> "$pName.toRawBits()"
                     "I8", "U8", "I16", "U16", "I32", "U32", "U64", "ISIZE", "USIZE" -> "$pName.toLong()"
+                    in C_KIND_NAMES -> requireNotNull(packScalarBitsToLong(pName, requireNotNull(kind), 0))
                     else -> {
                         val leaf = RustTokenCursor(paramTokens).simplePathLeafIdent()
                         val ktIdent = leaf?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = rawAbiMode) }
@@ -4567,7 +4583,11 @@ private fun appendLittleEndianByteWrites(
             stmtsOut += "$bufVar[${baseOffset + b}] = ($shifted and 0xFF).toByte()"
         }
     }
-    when (kind) {
+    cNumberNamedByKind(kind)?.takeIf { it.isFloat }?.let { number ->
+        val ofRust = kindInRust(kind)
+        return appendLittleEndianByteWrites(bufVar, baseOffset, "$valueExpr.${if (number.kind == NumericKind.C_FLOAT) "toFloat" else "toDouble"}()", ofRust, stmtsOut)
+    }
+    when (kindInRust(kind)) {
         "I8", "U8" -> stmtsOut += "$bufVar[$baseOffset] = $valueExpr.toByte()"
         "BOOL" -> stmtsOut += "$bufVar[$baseOffset] = if ($valueExpr) 1 else 0"
         "I16", "U16" -> appendShiftedBytes(2, "$valueExpr.toInt()")
@@ -4628,6 +4648,11 @@ private fun buildMemoryCopySlotExpr(receiverExpr: String, layout: ComputedRecord
 private fun packScalarBitsToLong(valueExpr: String, kind: String, bitOffset: Int): String? {
     val lowBitsExpr =
         when (kind) {
+            in C_KIND_NAMES -> {
+                val ofRust = kindInRust(kind)
+                val conversion = NUMERIC_SUFFIX_BY_KIND.getValue(NumericKind.valueOf(ofRust))
+                return packScalarBitsToLong("$valueExpr$conversion", ofRust, bitOffset)
+            }
             "I64" -> valueExpr
             "U64" -> "$valueExpr.toLong()"
             "ISIZE", "USIZE" ->
@@ -4687,6 +4712,7 @@ private fun coerceRawLongToScalarKind(rawLongExpr: String, kind: String, boolMas
         "F32" -> "Float.fromBits($rawLongExpr.toInt())"
         "F64" -> "Double.fromBits($rawLongExpr)"
         "BOOL" -> "(($rawLongExpr and $boolMask) != 0L)"
+        in C_KIND_NAMES -> coerceRawLongToScalarKind(rawLongExpr, kindInRust(kind), boolMask) + NUMERIC_SUFFIX_BY_KIND.getValue(NumericKind.valueOf(kind))
         else -> null
     }
 

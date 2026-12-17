@@ -1209,9 +1209,11 @@ internal class CallLoweringContext(
                 cbParts.size == 3 && cbParts[0] == "kotlin" -> cbParts[1] to cbParts[2]
                 else -> null
             } ?: return
-        if (matchedPrimParts.first in COMPANION_CONVERT_PRIMITIVES &&
+        // `Limb::try_from` of a `type Limb = u64` is the conversion of the `u64`.
+        val isOfAlias = matchedPrimParts.second == "tryFrom" && emitter.aliasedPrimitiveKind(matchedPrimParts.first)?.isIntegerNumericKind() == true
+        val isOfPrimitive = matchedPrimParts.first in COMPANION_CONVERT_PRIMITIVES && (cbParts.size == 3 || matchedPrimParts.first !in emitter.inspector.declaredTypeNames)
+        if ((isOfPrimitive || isOfAlias) &&
             matchedPrimParts.second in setOf("from", "tryFrom") &&
-            (cbParts.size == 3 || matchedPrimParts.first !in emitter.inspector.declaredTypeNames) &&
             emitter.headerContext.packageName != "$coreNs.convert.num"
         ) {
             CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.convert.num.${matchedPrimParts.second}")
@@ -5321,7 +5323,7 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
             }
         }
     }
-    val init = defaultInitializerForType(targetTy)
+    val init = defaultOfType(targetTy)
     val qualifiedOwnerPrefix = parsedTarget?.headPath?.takeIf { it.isNotEmpty() } ?: targetBase
     return when {
         init != "null as $targetTy" &&
@@ -6304,6 +6306,7 @@ private fun KotlinJ2KEmitter.renderArrayFromFunction(call: Expr.Call, indent: St
 }
 
 internal fun KotlinJ2KEmitter.renderExprCall(expr: Expr.Call, indent: String, selfTypeName: String?): String {
+    onRustNumber(expr, selfTypeName)?.let { return renderExpr(it, indent, selfTypeName) }
     renderArrayFromFunction(expr, indent, selfTypeName)?.let { return it }
     renderLeakedSlice(expr, indent, selfTypeName)?.let { return it }
     renderNonZeroTryFrom(expr, indent, selfTypeName)?.let { return it }
@@ -6870,7 +6873,7 @@ internal fun simdZeroLiteralExpr(elemTy: String, elemKind: NumericKind?, emitter
             CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.F128")
             "F128.fromFloat(0.0f)"
         }
-        null -> defaultInitializerForType(elemTy)
+        else -> emitter.defaultOfType(elemTy)
     }
 
 private fun simdMaskAllOnesLiteral(elemKind: NumericKind?): String =

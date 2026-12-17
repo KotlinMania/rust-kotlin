@@ -97,13 +97,13 @@ rawAbiFieldRenames:
 # Zero-value initializer expressions grouped by rendered Kotlin scalar/array type.
 defaultTypeInitializers:
   - value: "0"
-    keys: "Int Short Byte CInt CShort CSchar Int8T Int16T Int32T PidT ClockidT WcharT"
+    keys: "Int Short Byte Int8T Int16T Int32T PidT ClockidT WcharT"
   - value: "0L"
-    keys: "Long CLong CLonglong Int64T SsizeT OffT Off64T TimeT SusecondsT PtrdiffT IntptrT"
+    keys: "Long Int64T SsizeT OffT Off64T TimeT SusecondsT PtrdiffT IntptrT"
   - value: "0u"
-    keys: "UInt UShort UByte CUint CUshort CUchar Uint8T Uint16T Uint32T UidT GidT SocklenT SaFamilyT"
+    keys: "UInt UShort UByte Uint8T Uint16T Uint32T UidT GidT SocklenT SaFamilyT"
   - value: "0uL"
-    keys: "ULong CUlong CUlonglong Uint64T SizeT UintptrT"
+    keys: "ULong Uint64T SizeT UintptrT"
   - value: "Usize.ZERO"
     keys: "Usize"
   - value: "Isize.ZERO"

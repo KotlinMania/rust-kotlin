@@ -257,6 +257,19 @@ internal enum class NumericKind {
     F32,
     F64,
     F128,
+    C_CHAR,
+    C_SCHAR,
+    C_UCHAR,
+    C_SHORT,
+    C_USHORT,
+    C_INT,
+    C_UINT,
+    C_LONG,
+    C_ULONG,
+    C_LONGLONG,
+    C_ULONGLONG,
+    C_FLOAT,
+    C_DOUBLE,
 }
 
 internal fun unwrapSynType(ty: SynType): SynType =

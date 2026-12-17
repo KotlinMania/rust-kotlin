@@ -14,6 +14,8 @@ internal sealed interface FormatTemplatePiece {
     ) : FormatTemplatePiece
     data class Interpolation(
         val expr: String,
+        /** Whether [expr] is a string already, as the digits are that a format such as `{:x}` asks for. */
+        val isText: Boolean = false,
     ) : FormatTemplatePiece
 }
 
@@ -66,7 +68,7 @@ internal fun renderRustFormatStringToKotlin(
                             namedLookup[selector] ?: identFallbackTransform(selector)
                         }
                     }
-                pieces += FormatTemplatePiece.Interpolation(resolvedExpr)
+                pieces += FormatTemplatePiece.Interpolation(resolvedExpr, isText = written != null)
             }
         }
     }
@@ -81,7 +83,7 @@ internal fun renderRustFormatStringToKotlin(
             .mapIndexed { index, piece ->
                 when (piece) {
                     is FormatTemplatePiece.LiteralText -> renderKotlinDoubleQuotedString(piece.text)
-                    is FormatTemplatePiece.Interpolation -> formatPlusConcatPiece(piece.expr, isFirst = index == 0)
+                    is FormatTemplatePiece.Interpolation -> formatPlusConcatPiece(piece.expr, isFirst = index == 0 && !piece.isText)
                 }
             }.joinToString(" + ")
     }

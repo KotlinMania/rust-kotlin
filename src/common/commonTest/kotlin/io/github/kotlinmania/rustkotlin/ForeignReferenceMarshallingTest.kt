@@ -325,7 +325,7 @@ class ForeignReferenceMarshallingTest {
         for ((path, content) in actuals) {
             assertContains(content, "bits.value", message = path)
             assertFalse("BitLength.typeLayout" in content, path)
-            assertContains(content, "Span.typeLayout<CInt>(PrimitiveLayouts.I32)", message = path)
+            assertContains(content, "Span.typeLayout<CInt>(PrimitiveLayouts.C_INT)", message = path)
             assertContains(content, "import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts\n", message = path)
         }
     }

@@ -437,6 +437,7 @@ internal fun KotlinJ2KEmitter.resolveLocalDeriveDefaultStructCall(
 }
 
 internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: String?): String? {
+    asOnRustNumber(expr, selfTypeName)?.let { return inferExprRenderedType(it, selfTypeName) }
     if (expr is Expr.MethodCall) (sliceConversionResultType(expr) ?: iteratorCallType(expr, selfTypeName))?.let { return it }
     if (expr is Expr.Binary || expr is Expr.Unary) wrappedArithmeticType(expr, selfTypeName)?.let { return it }
     val shouldMemoize =
@@ -557,6 +558,19 @@ internal fun KotlinJ2KEmitter.implementedFunction(expr: Expr): String? {
 }
 
 internal fun KotlinJ2KEmitter.inferExprNumericKind(expr: Expr, selfTypeName: String?): NumericKind? =
+    asOnRustNumber(expr, selfTypeName)?.let { inferExprNumericKind(it, selfTypeName) }
+        ?: ownNumericKind(expr, selfTypeName)
+
+/** [expr], where it calls on a C number what only Rust's have, as the translator writes it. */
+private fun KotlinJ2KEmitter.asOnRustNumber(expr: Expr, selfTypeName: String?): Expr? =
+    when (expr) {
+        is Expr.MethodCall -> onRustNumber(expr, selfTypeName)
+        // `c_int::try_from` is written with a `map`, and gives a `Result` of a `c_int` all the same.
+        is Expr.Call -> onRustNumber(expr, selfTypeName)?.takeUnless { it is Expr.MethodCall }
+        else -> null
+    }
+
+private fun KotlinJ2KEmitter.ownNumericKind(expr: Expr, selfTypeName: String?): NumericKind? =
     ExprTypeInferenceEngine(this, selfTypeName).inferNumericKind(expr)
         ?: expr.takeIf { it is Expr.Path }?.let { expressionTypes?.typeOf(it) }?.let { resolveNumericKind(renderType(it, null)) }
 
@@ -996,7 +1010,7 @@ private class ExprTypeInferenceEngine(
                     val boundKind =
                         bounds.firstNotNullOfOrNull { inferNumericKind(it) }
                             ?: bounds.firstNotNullOfOrNull { emitter.inferredRenderedType(it, selfTypeName)?.let(emitter::resolveNumericKind) }
-                    when (boundKind) {
+                    when (boundKind?.inRust(emitter.activeCfgProfile)) {
                         NumericKind.USIZE -> "UsizeRange"
                         NumericKind.ISIZE -> "IsizeRange"
                         NumericKind.I64 -> "LongRange"
@@ -3967,7 +3981,7 @@ internal val NUMERIC_COERCE_SUFFIX_BY_KIND: Map<NumericKind, String>
 private val NUMERIC_KIND_BY_NAME: Map<String, NumericKind> = NumericKind.entries.associateBy { it.name }
 
 internal fun NumericKind.isIntegerNumericKind(): Boolean =
-    this != NumericKind.F16 && this != NumericKind.F32 && this != NumericKind.F64 && this != NumericKind.F128
+    this != NumericKind.F16 && this != NumericKind.F32 && this != NumericKind.F64 && this != NumericKind.F128 && cNumber?.isFloat != true
 
 internal fun NumericKind.isFloatNumericKind(): Boolean = !isIntegerNumericKind()
 
@@ -4044,7 +4058,7 @@ internal fun KotlinJ2KEmitter.coerceRenderedNarrowLiteral(sourceExpr: Expr, rend
 }
 
 internal fun KotlinJ2KEmitter.isUnsignedKind(kind: NumericKind): Boolean =
-    kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.U32 || kind == NumericKind.U64 || kind == NumericKind.U128 || kind == NumericKind.USIZE
+    kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.U32 || kind == NumericKind.U64 || kind == NumericKind.U128 || kind == NumericKind.USIZE || kind.cNumber?.isUnsigned == true
 
 internal fun KotlinJ2KEmitter.coerceRenderedNumericExpr(sourceExpr: Expr, rendered: String, kind: NumericKind): String {
     if (isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
@@ -4075,6 +4089,7 @@ internal fun KotlinJ2KEmitter.numericKindToPureTypeName(kind: NumericKind): Stri
         NumericKind.F32 -> kotlinF32TypeName()
         NumericKind.F64 -> "Double"
         NumericKind.F128 -> "F128"
+        else -> requireNotNull(kind.cNumber).kotlinName
     }
 
 internal fun KotlinJ2KEmitter.numericKindFromScannerCode(code: String?): NumericKind? =

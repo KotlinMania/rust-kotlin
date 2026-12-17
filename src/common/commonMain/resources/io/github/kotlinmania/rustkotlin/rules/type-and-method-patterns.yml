@@ -829,6 +829,25 @@ numericReceiverKindMethods:
   - "overflowing_shl overflowing_shr div_euclid rem_euclid rotate_left rotate_right"
   - "pow powf powi min max atan2 hypot log mul_add to_digit"
 
+# The methods that Rust's own numbers have, and C's number types in the library have not.
+methodsOfRustNumbers:
+  - "count_ones count_zeros leading_zeros trailing_zeros leading_ones trailing_ones checked_neg checked_abs"
+  - "wrapping_neg wrapping_abs saturating_neg saturating_abs overflowing_neg overflowing_abs unchecked_neg"
+  - "reverse_bits next_power_of_two checked_next_power_of_two wrapping_next_power_of_two checked_shl checked_shr"
+  - "checked_pow wrapping_shl wrapping_shr overflowing_shl overflowing_shr unchecked_shl unchecked_shr rotate_left"
+  - "rotate_right pow checked_add checked_sub checked_mul checked_div checked_rem checked_div_euclid"
+  - "checked_rem_euclid wrapping_add wrapping_sub wrapping_mul wrapping_div wrapping_rem saturating_add"
+  - "saturating_sub saturating_mul overflowing_add overflowing_sub overflowing_mul unchecked_add unchecked_sub"
+  - "unchecked_mul unchecked_div unchecked_rem div_euclid rem_euclid to_be from_be swap_bytes to_le from_le"
+  - "saturating_div saturating_pow wrapping_pow overflowing_pow clamp powf powi min max atan2 hypot log mul_add"
+  - "to_digit abs signum is_negative is_positive unsigned_abs abs_diff isqrt ilog ilog2 ilog10 div_ceil"
+  - "next_multiple_of midpoint to_be_bytes to_le_bytes to_ne_bytes is_power_of_two checked_ilog checked_ilog2"
+  - "checked_ilog10 checked_isqrt try_into sqrt floor ceil round trunc fract is_nan is_finite is_infinite to_bits"
+
+# The functions of a number type that answer with one of it, and those that answer with a `Result` of one.
+makersOfRustNumbers: "from from_be_bytes from_le_bytes from_ne_bytes from_be from_le from_bits min_value max_value default"
+fallibleMakersOfRustNumbers: "try_from from_str_radix from_str"
+
 u32ShiftOrExpMethods:
   - "wrapping_shl wrapping_shr checked_shl checked_shr overflowing_shl overflowing_shr"
   - "unchecked_shl unchecked_shr rotate_left rotate_right pow checked_pow saturating_pow wrapping_pow overflowing_pow"
@@ -960,6 +979,19 @@ numericCoerceSuffixByKind:
   I64: "toLong()"
   ISIZE: "toIsize()"
   USIZE: "toUsize()"
+  C_CHAR: "toCChar()"
+  C_SCHAR: "toCSchar()"
+  C_UCHAR: "toCUchar()"
+  C_SHORT: "toCShort()"
+  C_USHORT: "toCUshort()"
+  C_INT: "toCInt()"
+  C_UINT: "toCUint()"
+  C_LONG: "toCLong()"
+  C_ULONG: "toCUlong()"
+  C_LONGLONG: "toCLonglong()"
+  C_ULONGLONG: "toCUlonglong()"
+  C_FLOAT: "toCFloat()"
+  C_DOUBLE: "toCDouble()"
   F32: "toFloat()"
   F64: "toDouble()"
 
@@ -1010,6 +1042,19 @@ numericSuffixByKind:
   U128: ".toU128()"
   ISIZE: ".toIsize()"
   USIZE: ".toUsize()"
+  C_CHAR: ".toCChar()"
+  C_SCHAR: ".toCSchar()"
+  C_UCHAR: ".toCUchar()"
+  C_SHORT: ".toCShort()"
+  C_USHORT: ".toCUshort()"
+  C_INT: ".toCInt()"
+  C_UINT: ".toCUint()"
+  C_LONG: ".toCLong()"
+  C_ULONG: ".toCUlong()"
+  C_LONGLONG: ".toCLonglong()"
+  C_ULONGLONG: ".toCUlonglong()"
+  C_FLOAT: ".toCFloat()"
+  C_DOUBLE: ".toCDouble()"
 
 boxedIntFromSuffixByKind:
   I8: fromByte
@@ -1030,12 +1075,14 @@ companionCapableValueTypes:
   - "Byte Short Int Long UByte UShort UInt ULong Float Double Boolean Char String"
   - "kotlin.Byte kotlin.Short kotlin.Int kotlin.Long kotlin.UByte kotlin.UShort kotlin.UInt kotlin.ULong"
   - "kotlin.Float kotlin.Double kotlin.Boolean kotlin.Char kotlin.String I128 U128 Isize Usize F16 F128 RustChar"
+  - "CChar CSchar CUchar CShort CUshort CInt CUint CLong CUlong CLonglong CUlonglong CFloat CDouble"
 
 iteratorAssocTraits: "Iterator DoubleEndedIterator ExactSizeIterator FusedIterator AsyncIterator"
 
 witnessMutRefScalars:
   - "Byte UByte Short UShort Int UInt Long ULong I128 U128 Isize Usize"
   - "Float kotlin.Float Double Char RustChar ConstPtr MutPtr"
+  - "CChar CSchar CUchar CShort CUshort CInt CUint CLong CUlong CLonglong CUlonglong CFloat CDouble"
 
 zeroArgSelfProducerMethods:
   - "zero one min_value max_value nan infinity neg_infinity neg_zero"
@@ -1076,6 +1123,19 @@ literalCodecTypes:
   U64: ULong
   ISIZE: Isize
   USIZE: Usize
+  C_CHAR: CChar
+  C_SCHAR: CSchar
+  C_UCHAR: CUchar
+  C_SHORT: CShort
+  C_USHORT: CUshort
+  C_INT: CInt
+  C_UINT: CUint
+  C_LONG: CLong
+  C_ULONG: CUlong
+  C_LONGLONG: CLonglong
+  C_ULONGLONG: CUlonglong
+  C_FLOAT: CFloat
+  C_DOUBLE: CDouble
 
 extendedScalarPointedPrimitives: "isize usize i128 u128 f16 f32 f64 f128 char"
 addressBackedSysRoots: "libc wasip1 windows_sys wasi"

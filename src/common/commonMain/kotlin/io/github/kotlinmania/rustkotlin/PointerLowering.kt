@@ -94,9 +94,12 @@ internal fun isConstRawPointerRenderedType(type: String?): Boolean {
  * Generic T, aggregates, and pointer-sized words require an explicit layout
  * dictionary; neither a Kotlin value nor an erased cast supplies that evidence.
  */
-internal fun fixedScalarPointerCodec(pointee: SynType?): String? {
+internal fun fixedScalarPointerCodec(
+    pointee: SynType?,
+    isAlias: (CNumber) -> Boolean = { false },
+): String? {
     val ident = singleUnqualifiedPathIdent(pointee) ?: return null
-    val codec = FIXED_SCALAR_CODECS[ident] ?: return null
+    val codec = FIXED_SCALAR_CODECS[ident] ?: cNumberNamed(ident)?.let { if (isAlias(it)) it.rustKindOn(TranslationSession.cfgTargetProfile).name else it.kind.name } ?: return null
     return "PrimitiveLayouts.$codec"
 }
 
@@ -126,7 +129,7 @@ internal fun KotlinJ2KEmitter.shouldUseAddressBackedMutableReference(
 ): Boolean {
     if (headerContext.rawAbiMode) return false
     val resolved = resolveLayoutType(elemTy, emptyMap())
-    if (fixedScalarPointerCodec(resolved) != null) return true
+    if (fixedScalarPointerCodec(resolved, ::crateHasItsOwn) != null) return true
     if (singleUnqualifiedPathIdent(resolved) in EXTENDED_SCALAR_POINTED_PRIMITIVES) return true
     if (resolved is SynType.Ptr || runtimeCellField(resolved) != null) return true
     val resolvedPath = (resolved as? SynType.Path)?.path
@@ -155,7 +158,7 @@ internal fun scalarNumericCodecName(kind: NumericKind?): String? =
         NumericKind.F64 -> "F64"
         NumericKind.ISIZE -> "ISIZE"
         NumericKind.USIZE -> "USIZE"
-        else -> null
+        else -> kind?.cNumber?.kind?.name
     }
 
 internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
@@ -238,7 +241,7 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
                 "Float",
                 "Double",
                 "Char",
-            )
+            ) + C_NUMBER_LAYOUTS.keys
         if (trimmed == "this" &&
             selfTypeName?.trim()?.removeSuffix("?")?.headKotlinTypePath() in nonWrappableHeads
         ) {
@@ -1499,7 +1502,7 @@ private class SourcePointerLayoutResolver(
         if (resolved is SynType.Tuple && resolved.elems.isEmpty()) return primitiveLayouts("UNIT")
         if (resolved is SynType.Array) {
             val elemRendered = emitter.renderType(resolved.elem, selfType)
-            val length = emitter.renderExpr(resolved.len, "", selfType)
+            val length = emitter.renderUsize(resolved.len, "", selfType)
             val lengthInt = emitter.normalizeArrayLengthToIntExpr(length, resolved.len, selfType)
             val primFactory = emitter.primitiveArrayLayoutFactory(resolved.elem, elemRendered, emitter.activeCfgProfile.pointerWidth.toLong())
             if (primFactory != null) {
@@ -1525,7 +1528,7 @@ private class SourcePointerLayoutResolver(
             return emitter.primitiveTypeLayoutExpression(rendered)
         }
         if (emitter.isRuntimeRustCharType(rendered)) return emitter.primitiveTypeLayoutExpression(rendered)
-        fixedScalarPointerCodec(resolved)?.let { return importMem("PrimitiveLayouts", it) }
+        fixedScalarPointerCodec(resolved, emitter::crateHasItsOwn)?.let { return importMem("PrimitiveLayouts", it) }
         when (val primitive = singleUnqualifiedPathIdent(resolved)) {
             "f16", "F16" -> return primitiveLayouts("F16_LAYOUT")
             "f32" -> return primitiveLayouts("F32")

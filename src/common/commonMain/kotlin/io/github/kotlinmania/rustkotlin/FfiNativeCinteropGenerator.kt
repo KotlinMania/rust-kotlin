@@ -540,7 +540,7 @@ private class WasmWasiActualsEmitter(
                 val given =
                     when (param.pointerWidthCType) {
                         null -> name
-                        "size_t" -> "$name.toUInt().toLong()"
+                        "size_t", "unsigned long" -> "$name.toUInt().toLong()"
                         else -> "$name.toLong()"
                     }
                 convertReturnExpr(given, param.kotlinType, param.bridgeKind, "")

@@ -1054,6 +1054,7 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
         NumericKind.F64 -> return "0.0"
         NumericKind.F128 -> return "F128()"
         null -> {}
+        else -> return requireNotNull(resolveNumericKind(clean)?.cNumber).zero
     }
     synthesizedSamDefaultsByName[clean]?.let { return it }
     val isLocallyDeclaredNominal =
@@ -1144,7 +1145,7 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
     if (isLocallyDeclaredNominal && !headerContext.rawAbiMode && !headerContext.finalClasses) {
         return "null as $clean"
     }
-    return registerPtrDefaultImportIfNeeded(defaultInitializerForType(clean))
+    return registerPtrDefaultImportIfNeeded(defaultOfType(clean))
 }
 
 private fun KotlinJ2KEmitter.supportsCompanionDefault(renderedType: String): Boolean {
@@ -2337,7 +2338,7 @@ private class StructDeclarationEmitter(
                 val cName = rustValueIdentToKotlin(gp.ident.toString().removePrefix("r#"))
                 if (!seenConstProps.add(cName)) continue
                 val cType = emitter.renderType(gp.ty, selfTypeWithGenerics)
-                val defVal = gp.default?.expr?.let { emitter.renderExpr(it, "", selfTypeWithGenerics) } ?: defaultInitializerForType(cType)
+                val defVal = gp.default?.expr?.let { emitter.renderExpr(it, "", selfTypeWithGenerics) } ?: emitter.defaultOfType(cType)
                 add("$indent    public val $cName: $cType = $defVal")
             }
         }
@@ -2809,7 +2810,7 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                             explicitExpr != null ->
                                 renderTypedNumericInitializer(explicitExpr, reprNumKind, "$indent    ", selfTypeName = selfTypeWithGenerics)
                             prevVariantName != null -> formatSealedVariantStep("$prevVariantName.value", reprNumKind)
-                            else -> defaultInitializerForType(reprKotlinType)
+                            else -> defaultOfType(reprKotlinType)
                         }
                     } else {
                         null

@@ -50,7 +50,146 @@ class UsizeArithmeticTest {
         assertContains(limits, "public val ONES: Usize = Usize.MAX_VALUE / 255u")
     }
 
+    @Test
+    fun aSizeHasTheWidthOfAnAddress() {
+        for (part in listOf(
+            "WIDEST: Usize = Usize.MAX_VALUE",
+            "BIG: Usize = 1u.toUsize() shl 32",
+            "LEAST: Isize = Isize.MIN_VALUE",
+            "len.checkedMul(8u.toUsize())",
+            "Usize.fromBeBytes(bytes)",
+            "{ value: Usize -> value.toBeBytes() }",
+            "sizeOf<Usize>(typeLayoutT = PrimitiveLayouts.USIZE)",
+            "NonZero.new<NonZeroUsizeInner, Usize>(count - 1u)",
+            "UByte.tryFrom(n)",
+        )) {
+            assertContains(sizes, part)
+        }
+    }
+
+    @Test
+    fun whatKotlinCountsIsConverted() {
+        for (part in listOf(
+            "1u shl bit.toInt()",
+            ".take(n.toCount())",
+            ".take(Usize.MAX_VALUE.toCount())",
+            "(0u.toUsize() until list.size.toUsize()).reversed()",
+            "list[at] + list[at + 1u]",
+            ".alloc(PrimitiveLayouts.USIZE, list.size.toUsize())",
+        )) {
+            assertContains(sizes, part)
+        }
+    }
+
+    @Test
+    fun aSizeIsAddedRaisedAndWrittenAsOne() {
+        for (part in listOf(
+            "list.fold(Usize.ZERO) { sum, item -> sum + item }",
+            "optElems.fold(Usize.ZERO)",
+            "in 0..9 -> true",
+            "n.clamp(1u.toUsize(), high)",
+            "n.pow(3u)",
+            "public fun nothing(): List<Usize?>",
+            "listOf(1u.toUByte(), (-2).toShort(), n, true)",
+            "(n.toULong().toString(16)) + \" \" + (\"0b\" + n.toULong().toString(2).padStart(4, '0'))",
+        )) {
+            assertContains(sizes, part)
+        }
+    }
+
+    @Test
+    fun aLoopOverBytesHasBytes() {
+        assertContains(sizes, "in 0u until n.toUInt()) {\n        val i = at.toUByte()\n")
+    }
+
+    private val sizes by lazy { renderSingleKotlinFile(SIZES).text }
+
     private companion object {
+        const val SIZES = """
+use core::num::NonZero;
+
+pub const WIDEST: usize = usize::MAX;
+pub const BIG: usize = 1 << 32;
+pub const LEAST: isize = isize::MIN;
+
+pub fn doubled(len: usize) -> Option<usize> {
+    len.checked_mul(8)
+}
+pub fn of_bytes(bytes: [u8; 8]) -> usize {
+    usize::from_be_bytes(bytes)
+}
+pub fn all_bytes(list: &[usize]) -> Vec<[u8; 8]> {
+    list.iter().copied().map(usize::to_be_bytes).collect()
+}
+pub fn mask(bit: usize) -> u32 {
+    1u32 << bit
+}
+pub fn first(list: &[u8], n: usize) -> Vec<u8> {
+    list.iter().copied().take(n).collect()
+}
+pub fn everything(list: &[u8]) -> Vec<u8> {
+    list.iter().copied().take(usize::MAX).collect()
+}
+pub fn total(list: &[usize]) -> usize {
+    list.iter().sum()
+}
+pub fn total_if_all(list: &[Option<usize>]) -> Option<usize> {
+    list.iter().copied().sum()
+}
+pub fn digit(n: i32) -> bool {
+    matches!(n, 0..=9)
+}
+pub fn rest(count: usize) -> Option<NonZero<usize>> {
+    NonZero::<usize>::new(count - 1)
+}
+pub fn same_size() -> bool {
+    core::mem::size_of::<usize>() == core::mem::size_of::<*const u8>()
+}
+pub fn backwards(list: &[u8]) -> Vec<usize> {
+    let mut at = Vec::new();
+    for i in (0..list.len()).rev() {
+        at.push(i);
+    }
+    at
+}
+pub fn hex(n: usize) -> String {
+    format!("{:x} {:#06b}", n, n)
+}
+pub fn within(n: usize, high: usize) -> usize {
+    n.clamp(1, high)
+}
+pub fn power(n: usize) -> usize {
+    n.pow(3)
+}
+pub fn nothing() -> [Option<usize>; 2] {
+    [None; 2]
+}
+pub fn mixed(n: usize) -> (u8, i16, usize, bool) {
+    (1, -2, n, true)
+}
+pub fn narrow(n: usize) -> Result<u8, core::num::TryFromIntError> {
+    u8::try_from(n)
+}
+pub fn as_index(list: &[u32], at: usize) -> u32 {
+    list[at] + list[at + 1]
+}
+pub fn octets(n: u8) -> u32 {
+    let mut sum = 0u32;
+    for i in 0..n {
+        sum += u32::from(i);
+    }
+    sum
+}
+pub fn advance(at: &mut usize) {
+    *at += 1;
+}
+pub fn advanced(list: &[u8]) -> usize {
+    let mut at = list.len();
+    advance(&mut at);
+    at
+}
+"""
+
         const val SOURCE = """
 pub struct Span { pub start: usize, pub end: usize }
 impl Span {

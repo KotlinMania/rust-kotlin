@@ -99,7 +99,7 @@ internal object PrimitiveNumericOpCatalog {
         kind == NumericKind.F16 || kind == NumericKind.F32 || kind == NumericKind.F64 || kind == NumericKind.F128
 
     fun isUnsignedKind(kind: NumericKind): Boolean =
-        kind in setOf(NumericKind.U8, NumericKind.U16, NumericKind.U32, NumericKind.U64, NumericKind.U128, NumericKind.USIZE)
+        kind in setOf(NumericKind.U8, NumericKind.U16, NumericKind.U32, NumericKind.U64, NumericKind.U128, NumericKind.USIZE) || kind.cNumber?.isUnsigned == true
 
     fun floatSubpackage(kind: NumericKind): String =
         when (kind) {
@@ -590,7 +590,10 @@ internal fun KotlinJ2KEmitter.primitiveTypeLayoutExpression(renderedType: String
         val primitiveLayouts = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.PrimitiveLayouts")
         return "$primitiveLayouts.RUST_CHAR"
     }
-    val layout = PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[clean.removePrefix("kotlin.")] ?: return null
+    val layout =
+        PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[clean.removePrefix("kotlin.")]
+            ?: cNumberNamed(clean)?.let { resolveNumericKind(clean)?.name }
+            ?: return null
     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
     return "PrimitiveLayouts.$layout"
 }
@@ -1026,7 +1029,7 @@ internal data class StaticPrimitiveCallSpec(
 )
 
 internal fun KotlinJ2KEmitter.rustPrimitivePathNameToKind(raw: String): NumericKind? =
-    directPrimitivePathNameToKind(raw) ?: aliasedPrimitiveKind(raw)
+    directPrimitivePathNameToKind(raw) ?: aliasedPrimitiveKind(raw) ?: cNumberNamed(raw.removePrefix("r#"))?.takeUnless(::crateHasItsOwn)?.kind
 
 /** The primitive an alias of an alias, or an alias of another module, stands for (`Limb` for `u64`). */
 
@@ -1106,7 +1109,7 @@ internal fun KotlinJ2KEmitter.parseStaticPrimitiveCallSpec(
     val turbofishType = angleArgs?.firstNotNullOfOrNull { (it as? GenericArgument.TypeArg)?.type }
     val lastIdent = segs.last().ident.toString()
     val methodName = lastIdent.removePrefix("r#")
-    return StaticPrimitiveCallSpec(primKind = primKind, methodName = methodName, turbofishType = turbofishType)
+    return StaticPrimitiveCallSpec(primKind = primKind.inRust(activeCfgProfile), methodName = methodName, turbofishType = turbofishType)
 }
 
 internal fun KotlinJ2KEmitter.inferPrimitiveOpReturnRenderedType(

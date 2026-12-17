@@ -40,6 +40,15 @@ internal class IntegerFormat private constructor(
                 "Int" to "toUInt",
                 "Long" to "toULong",
                 "Isize" to "toUsize().toULong",
+                "CChar" to "toUByte",
+                "CSchar" to "toUByte",
+                "CUchar" to "toUByte",
+                "CShort" to "toUShort",
+                "CUshort" to "toUShort",
+                "CInt" to "toUInt",
+                "CUint" to "toUInt",
+                "CLonglong" to "toULong",
+                "CUlonglong" to "toULong",
             )
 
         fun of(spec: String): IntegerFormat? {

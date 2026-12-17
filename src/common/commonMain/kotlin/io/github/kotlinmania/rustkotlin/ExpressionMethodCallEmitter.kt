@@ -386,6 +386,7 @@ private val WRITING_SLICE_METHODS =
 private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, indent: String, selfTypeName: String?): String {
     val rawMethod = expr.method.toString()
     val cleanMethod = rawMethod.removePrefix("r#")
+    onRustNumber(expr, selfTypeName)?.let { return renderExprMethodCallImpl(it, indent, selfTypeName) }
     if (cleanMethod == "collect") tryRenderRepeatedOwnedStringCollect(expr, indent, selfTypeName)?.let { return it }
     tryRenderPreReceiverMethodCall(expr, rawMethod, cleanMethod, indent, selfTypeName)?.let { return it }
     renderIteratorCall(expr, indent, selfTypeName)?.let { return it }
@@ -412,7 +413,10 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
                 }
             }
             val writtenPart = if (cleanMethod in WRITING_SLICE_METHODS) renderWrittenPart(effectiveReceiverExpr, indent, selfTypeName) else null
-            val value = writtenPart ?: renderExpr(effectiveReceiverExpr, indent, selfTypeName)
+            val value =
+                writtenPart
+                    ?: renderNarrowedRange(effectiveReceiverExpr, cleanMethod, indent, selfTypeName)
+                    ?: renderExpr(effectiveReceiverExpr, indent, selfTypeName)
             val unwrappedRecv = unwrapParenOrGroupExpr(effectiveReceiverExpr)
             val isUnionNullableFieldRecv =
                 unwrappedRecv is Expr.Field &&
@@ -2241,12 +2245,17 @@ private object TryIntoStdlibIntegerMethodRule : MethodLoweringRule() {
         }
         fun stripStdlibType(raw: String?): String? = raw?.removeSuffix("?")?.removePrefix("kotlin.")?.trim()
 
-        val srcSimple = ctx.inferredRecvTy?.removePrefix("kotlin.")?.trim()
+        val srcSimple =
+            ctx.inferredRecvTy
+                ?.removePrefix("kotlin.")
+                ?.trim()
+                ?.takeIf { it in STDLIB_INT_TYPES }
+                ?: emitter.inferExprNumericKind(ctx.expr.receiver, ctx.selfTypeName)?.let(emitter::numericKindToPureTypeName)
         val explicitDst = ctx.expr.firstTurbofishTypeArg()?.let { stripStdlibType(emitter.renderType(it, ctx.selfTypeName)) }
         val dstSimple =
             explicitDst
+                ?: stripStdlibType(emitter.expressionTypes?.payloadOf(ctx.expr)?.let { emitter.renderType(it, ctx.selfTypeName) })?.takeIf { it in STDLIB_INT_TYPES || cNumberNamed(it) != null }
                 ?: stripStdlibType(rustResultTypeArguments(ctx.methodEntryParseTarget)?.first)
-                ?: stripStdlibType(emitter.expressionTypes?.payloadOf(ctx.expr)?.let { emitter.renderType(it, ctx.selfTypeName) })?.takeIf { it in STDLIB_INT_TYPES }
                 ?: if (emitter.callArgumentNestingDepth == 0) {
                     stripStdlibType(
                         ctx.methodEntryParseTarget?.takeIf { stripStdlibType(it) != srcSimple }
@@ -2260,6 +2269,11 @@ private object TryIntoStdlibIntegerMethodRule : MethodLoweringRule() {
             emitter.currentTypeParamWitnessCalls[targetTp to "try_from"]?.let { witnessFn ->
                 return "$witnessFn(${ctx.receiver})"
             }
+        }
+        val ofC = dstSimple?.let(::cNumberNamed)?.takeUnless(emitter::crateHasItsOwn)
+        if (ofC != null && srcSimple in STDLIB_INT_TYPES) {
+            val conversion = callWith(parseRustExpr("${ofC.rustName}::try_from"), ctx.expr.receiver)
+            return emitter.renderExpr(conversion, ctx.indent, ctx.selfTypeName)
         }
         if (srcSimple == null || dstSimple == null || srcSimple !in STDLIB_INT_TYPES || dstSimple !in STDLIB_INT_TYPES) {
             return null
@@ -3062,21 +3076,23 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
     private val RAW_ABI_BYTE_OFFSET_METHODS: Set<String>
         get() = activeRules().words("rawAbiByteOffsetMethods")
 
+    private val LIBRARY_NUMBERS: Set<String> = wordSet("Usize Isize")
+
     private val COMPARABLE_SCALAR_ELEM_TYPES: Set<String> =
         wordSet("Int UInt Long ULong Byte UByte Short UShort Isize Usize Float Double Char String")
 
-    /** A sum of `usize`s or `isize`s in a Kotlin collection, whose `sum()` is for Kotlin's own integers. */
-    private fun renderPointerSizedSum(ctx: MethodCallLoweringContext): String? {
+    /** A sum of numbers in a Kotlin collection that are of no type of Kotlin's own, which its `sum()` is for. */
+    private fun renderSumOfLibraryNumbers(ctx: MethodCallLoweringContext): String? {
         if (ctx.emitter.headerContext.rawAbiMode || ctx.emitter.hasCrateDeclaredTrait("Iterator")) return null
         val element = ctx.inferredRecvTy?.let { ctx.emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }?.trim()
         val written = ctx.typeArgs.removeSurrounding("<", ">").trim()
-        val type = listOf(written, element).firstOrNull { it == "Usize" || it == "Isize" } ?: return null
+        val type = listOf(written, element).firstOrNull { it in LIBRARY_NUMBERS || it?.let(::cNumberNamed)?.takeUnless(ctx.emitter::crateHasItsOwn) != null } ?: return null
         return "${ctx.recvAtom}.fold($type.ZERO) { sum, item -> sum + item }"
     }
 
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.rawMethod == "collect" && ctx.renderedValueArgs.isEmpty()) return tryRenderCollect(ctx)
-        if (ctx.rawMethod == "sum" && ctx.renderedValueArgs.isEmpty()) renderPointerSizedSum(ctx)?.let { return it }
+        if (ctx.rawMethod == "sum" && ctx.renderedValueArgs.isEmpty()) renderSumOfLibraryNumbers(ctx)?.let { return it }
         if (ctx.rawMethod == "sum" && ctx.renderedValueArgs.isEmpty() && ctx.typeArgs.isNotEmpty()) {
             val recvHead =
                 ctx.inferredRecvTy
@@ -3108,9 +3124,11 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             if (elemTy in setOf("Int?", "UInt?", "Long?", "ULong?", "Double?")) {
                 return "(${ctx.recvAtom}).let { optElems -> if (optElems.any { it == null }) null else optElems.sumOf { it!! } }"
             }
-            if (elemTy == "Usize?" || elemTy == "Isize?") {
-                val type = elemTy.removeSuffix("?")
-                CoreIntrinsicLowering.registerCoreImport(emitter, "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.$type")
+            val type = elemTy?.takeIf { it.endsWith("?") }?.removeSuffix("?")
+            val ofC = type?.let(::cNumberNamed)?.takeUnless(emitter::crateHasItsOwn)
+            if (type != null && (type in LIBRARY_NUMBERS || ofC != null)) {
+                val owner = if (ofC == null) "" else ".ffi.primitives"
+                CoreIntrinsicLowering.registerCoreImport(emitter, "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}$owner.$type")
                 return "(${ctx.recvAtom}).let { optElems -> if (optElems.any { it == null }) null else optElems.fold($type.ZERO) { sum, item -> sum + item!! } }"
             }
         }

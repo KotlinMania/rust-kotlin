@@ -93,6 +93,7 @@ internal fun layoutExprForNumericKind(
         NumericKind.F32 -> "PrimitiveLayouts.F32"
         NumericKind.F64 -> "PrimitiveLayouts.F64"
         NumericKind.F128 -> "PrimitiveLayouts.F128_LAYOUT"
+        else -> "PrimitiveLayouts.${kind.name}"
     }
 }
 

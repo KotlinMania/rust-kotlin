@@ -1475,7 +1475,6 @@ internal open class RustTypeSliceInspector(
                 return SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.arrayType
             }
             return when (elemLeaf) {
-                "c_char" -> if (rawAbiMode) "ByteArray" else "UByteArray"
                 "usize" -> if (rawAbiMode) "ULongArray" else null
                 "isize" -> if (rawAbiMode) "LongArray" else null
                 else -> {

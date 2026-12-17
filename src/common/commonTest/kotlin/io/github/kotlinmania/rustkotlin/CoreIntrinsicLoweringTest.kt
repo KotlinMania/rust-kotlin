@@ -664,8 +664,8 @@ class CoreIntrinsicLoweringTest {
         assertFalse(numConstKt.contains("io.github.kotlinmania.cuint"), numConstKt)
         assertFalse(numConstKt.contains("io.github.kotlinmania.f16"), numConstKt)
         assertFalse(numConstKt.contains("io.github.kotlinmania.f128"), numConstKt)
-        assertContains(numConstKt, "Int.MAX_VALUE")
-        assertContains(numConstKt, "UInt.MAX_VALUE")
+        assertContains(numConstKt, "CInt.MAX_VALUE.toUsize()")
+        assertContains(numConstKt, "CUint.MAX_VALUE.toUsize()")
         assertContains(numConstKt, "F16.SIGN_MASK")
         assertContains(numConstKt, "F128.SIGN_MASK")
     }

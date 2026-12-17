@@ -435,7 +435,7 @@ internal class CompiledCrate(
             known.name == "Wrapping" -> "core::num::Wrapping$generics"
             known.name == "str" -> "&str"
             known.name == "String" -> "alloc::string::String"
-            known.isParameter || known.name in WRITABLE -> known.name + generics
+            known.isParameter || known.name in WRITABLE || cNumberNamed(known.name) != null -> known.name + generics
             known.name in RustType.NON_ZERO -> "core::num::${known.name}"
             known.name == "RangeFrom" -> "core::ops::${known.name}$generics"
             else -> null

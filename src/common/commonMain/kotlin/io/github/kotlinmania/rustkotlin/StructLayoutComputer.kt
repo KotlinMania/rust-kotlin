@@ -753,7 +753,7 @@ public object StructLayoutComputer {
                     visiting = visiting,
                 ) ?: return null
             val staticLen = extractStaticIntLiteral(resolved.len)
-            val lenExpr = staticLen?.toString() ?: emitter.renderExpr(resolved.len, "", selfTypeName)
+            val lenExpr = staticLen?.toString() ?: emitter.renderUsize(resolved.len, "", selfTypeName)
             val elemStaticStride =
                 if (elemSpec.staticSize != null && elemSpec.staticAlign != null) {
                     alignUp(elemSpec.staticSize, elemSpec.staticAlign)
@@ -1179,6 +1179,14 @@ public object StructLayoutComputer {
             NumericKind.U128 -> fixed(16L, "U128")
             NumericKind.ISIZE -> fixed(ptrBytes, "ISIZE")
             NumericKind.USIZE -> fixed(ptrBytes, "USIZE")
+            NumericKind.C_CHAR, NumericKind.C_SCHAR, NumericKind.C_UCHAR -> fixed(1L, numKind.name)
+            NumericKind.C_SHORT, NumericKind.C_USHORT -> fixed(2L, numKind.name)
+            NumericKind.C_INT, NumericKind.C_UINT, NumericKind.C_FLOAT -> fixed(4L, numKind.name)
+            NumericKind.C_LONGLONG, NumericKind.C_ULONGLONG, NumericKind.C_DOUBLE -> fixed(8L, numKind.name)
+            NumericKind.C_LONG, NumericKind.C_ULONG -> {
+                val layout = "$primitiveLayoutsRef.${numKind.name}"
+                FieldLayoutSpec(null, null, "$layout.sizeBytes", "$layout.alignBytes", layout)
+            }
         }
     }
 

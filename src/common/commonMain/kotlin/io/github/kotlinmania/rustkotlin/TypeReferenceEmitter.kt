@@ -40,7 +40,7 @@ private val CORE_OPS_ASSIGN_TRAITS_MEMO =
 internal val CORE_OPS_ASSIGN_TRAITS: Set<String>
     get() = CORE_OPS_ASSIGN_TRAITS_MEMO.get()
 
-private val NUMERIC_SUFFIX_BY_KIND: Map<NumericKind, String>
+internal val NUMERIC_SUFFIX_BY_KIND: Map<NumericKind, String>
     get() = activeRules().numericKindKeyMap("numericSuffixByKind")
 
 private val BOXED_INT_FROM_SUFFIX_BY_KIND: Map<NumericKind, String>
@@ -704,7 +704,7 @@ internal fun KotlinJ2KEmitter.convertNumericReceiver(
             usesRustChar = true
             "RustChar(${convertNumericReceiver(recv, "UInt", sourceKind)})"
         }
-        else -> recv
+        else -> if (targetKind?.isOfC == true) "$recv${NUMERIC_SUFFIX_BY_KIND.getValue(targetKind)}" else recv
     }
 }
 
@@ -923,7 +923,7 @@ private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: St
         NumericKind.U64 -> "ULongArray"
         NumericKind.F32 -> "FloatArray"
         NumericKind.F64 -> "DoubleArray"
-        NumericKind.I128, NumericKind.U128, NumericKind.ISIZE, NumericKind.USIZE, NumericKind.F16, NumericKind.F128, null -> {
+        else -> {
             if (elemRendered.asKotlinRenderedType()?.simpleName in CELLS_WRITTEN_IN_PLACE ||
                 elemRendered.startsWith("MutableList<MaybeUninit<")
             ) {
@@ -3337,12 +3337,6 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
         "F128" -> return NumericKind.F128
     }
     val simpleBase = base.substringAfterLast('.')
-    val ptrWidth = activeCfgProfile.pointerWidth
-    val isWindows =
-        activeCfgProfile.targetOs == "windows" ||
-            activeCfgProfile.targetFamilies?.contains("windows") == true
-    val cLongSigned = if (ptrWidth == 64 && !isWindows) NumericKind.I64 else NumericKind.I32
-    val cLongUnsigned = if (ptrWidth == 64 && !isWindows) NumericKind.U64 else NumericKind.U32
 
     if (depth < 8) {
         val aliasTarget =
@@ -3375,12 +3369,14 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
     ) {
         return null
     }
-    if (simpleBase == "CLong" || simpleBase == "c_long" || simpleBase == "CUlong" || simpleBase == "c_ulong") {
+    val ofC = cNumberNamed(simpleBase)
+    if (ofC != null && !crateHasItsOwn(ofC)) return ofC.kind
+    if (ofC?.isLong == true) {
         val curSub = currentSubpackageString()
         if (curSub.isNotEmpty()) {
             numericKindFromScannerCode(headerContext.crateNumericTypeKinds["$curSub.$simpleBase"])?.let { return it }
         }
-        return if (simpleBase == "CLong" || simpleBase == "c_long") cLongSigned else cLongUnsigned
+        return ofC.rustKindOn(activeCfgProfile)
     }
     for (variant in distinctBaseAndSimpleKeys(base, simpleBase)) {
         for (key in scopedAbiKeysForRenderedType(variant)) {
@@ -3390,25 +3386,23 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
     }
     if (isCPointerWidthSignedTypeName(simpleBase)) return NumericKind.ISIZE
     if (isCPointerWidthUnsignedTypeName(simpleBase)) return NumericKind.USIZE
+    if (ofC != null) return ofC.rustKindOn(activeCfgProfile)
     return when (simpleBase) {
-        "CSchar", "c_schar", "Int8T", "int8_t" -> NumericKind.I8
-        "CChar", "c_char" -> if (headerContext.rawAbiMode) NumericKind.I8 else NumericKind.U8
-        "CShort", "c_short", "Int16T", "int16_t" -> NumericKind.I16
-        "CInt", "c_int", "Int32T", "int32_t", "PidT", "pid_t", "ClockidT", "clockid_t", "WcharT", "wchar_t",
+        "Int8T", "int8_t" -> NumericKind.I8
+        "Int16T", "int16_t" -> NumericKind.I16
+        "Int32T", "int32_t", "PidT", "pid_t", "ClockidT", "clockid_t", "WcharT", "wchar_t",
         "KeyT", "key_t", "IdT", "id_t", "SusecondsT", "suseconds_t",
         -> NumericKind.I32
-        "CLonglong", "c_longlong", "Int64T", "int64_t", "OffT", "off_t", "Off64T", "off64_t",
+        "Int64T", "int64_t", "OffT", "off_t", "Off64T", "off64_t",
         "TimeT", "time_t", "BlkcntT", "blkcnt_t", "BlksizeT", "blksize_t",
         -> NumericKind.I64
-        "CUchar", "c_uchar", "Uint8T", "uint8_t" -> NumericKind.U8
-        "CUshort", "c_ushort", "Uint16T", "uint16_t", "SaFamilyT", "sa_family_t", "InPortT", "in_port_t" ->
+        "Uint8T", "uint8_t" -> NumericKind.U8
+        "Uint16T", "uint16_t", "SaFamilyT", "sa_family_t", "InPortT", "in_port_t" ->
             NumericKind.U16
-        "CUint", "c_uint", "Uint32T", "uint32_t", "CanidT", "canid_t", "UidT", "uid_t", "GidT", "gid_t",
+        "Uint32T", "uint32_t", "CanidT", "canid_t", "UidT", "uid_t", "GidT", "gid_t",
         "ModeT", "mode_t", "SocklenT", "socklen_t", "InAddrT", "in_addr_t",
         -> NumericKind.U32
-        "CUlonglong", "c_ulonglong", "Uint64T", "uint64_t" -> NumericKind.U64
-        "CFloat", "c_float" -> NumericKind.F32
-        "CDouble", "c_double" -> NumericKind.F64
+        "Uint64T", "uint64_t" -> NumericKind.U64
         else -> null
     }
 }
@@ -3420,6 +3414,7 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
     selfTypeName: String?,
 ): String {
     if (kind == NumericKind.I32 && !isNumericLiteralOperand(expr) && isPointerSized(expr, selfTypeName)) return renderKotlinIndex(expr, indent, selfTypeName)
+    if (kind != null) withEndsAcrossC(expr, kind, selfTypeName)?.let { return renderTypedNumericInitializer(it, kind, indent, selfTypeName) }
     val prev = currentExpectedNumericKind
     currentExpectedNumericKind = kind
     val rendered =

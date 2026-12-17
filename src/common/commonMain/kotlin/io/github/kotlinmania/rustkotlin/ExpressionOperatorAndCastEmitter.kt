@@ -338,7 +338,8 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         val leftMutRefLocal = extractSingleSegmentLocalKotlinName(expr.left)
         val leftMutRefStorage = leftMutRefLocal?.let { currentStackMutRefLocals[it] }
         if (leftMutRefStorage != null) {
-            val rhsRendered = renderExpr(expr.right, indent, selfTypeName)
+            val storedKind = inferExprNumericKind(expr.left, selfTypeName)
+            val rhsRendered = if (storedKind != null) renderTypedNumericInitializer(expr.right, storedKind, indent, selfTypeName) else renderExpr(expr.right, indent, selfTypeName)
             val bitOp = compoundBitwiseKotlinOp(expr.op)
             if (bitOp != null) {
                 return "$leftMutRefStorage.write($leftMutRefStorage.read() $bitOp ($rhsRendered))"
@@ -697,7 +698,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             leftInferredKind != null &&
             rightInferredKind != null &&
             leftInferredKind != rightInferredKind &&
-            (isBitwiseOp || isEqOp || isUnsignedKind(leftInferredKind) || isUnsignedKind(rightInferredKind))
+            (isBitwiseOp || isEqOp || isUnsignedKind(leftInferredKind) || isUnsignedKind(rightInferredKind) || leftInferredKind.isOfC || rightInferredKind.isOfC)
     val targetPairKind =
         if (isMismatchedExplicitKinds) {
             savedKind ?: leftInferredKind
@@ -1728,7 +1729,7 @@ private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String,
                 val rhsNumKind =
                     when {
                         pointeeLayout.startsWith("PrimitiveLayouts.") ->
-                            when (pointeeLayout.removePrefix("PrimitiveLayouts.")) {
+                            when (val layout = pointeeLayout.removePrefix("PrimitiveLayouts.")) {
                                 "U8" -> NumericKind.U8
                                 "U16" -> NumericKind.U16
                                 "U32" -> NumericKind.U32
@@ -1741,7 +1742,7 @@ private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String,
                                 "ISIZE" -> resolvePointerSizedNumericKind(signed = true)
                                 "F32" -> NumericKind.F32
                                 "F64" -> NumericKind.F64
-                                else -> null
+                                else -> numericKindFromScannerCode(layout)?.takeIf { it.isOfC }
                             }
                         else ->
                             rawPointerPointeeType(inferExprRenderedType(leftExpr.expr, selfTypeName))?.let(::resolveNumericKind)
@@ -1761,7 +1762,14 @@ private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String,
                 if (rhsDeref != null && (mutableReferencePointeeType(rhsDerefTy) != null || rhsDerefTy?.asKotlinRenderedType()?.simpleName == "Ref")) {
                     return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).writeCopyFrom(${renderExpr(rhsDeref, indent, selfTypeName)})"
                 }
-                return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).write(${renderExpr(expr.right, indent, selfTypeName)})"
+                val pointeeKind = mutableReferencePointeeType(inferExprRenderedType(leftExpr.expr, selfTypeName))?.let(::resolveNumericKind)
+                val written =
+                    if (pointeeKind != null) {
+                        renderTypedNumericInitializer(expr.right, pointeeKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(expr.right, indent, selfTypeName)
+                    }
+                return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).write($written)"
             }
             DerefPlaceKind.MUTABLE_PLACE ->
                 return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).set(${renderExpr(expr.right, indent, selfTypeName)})"

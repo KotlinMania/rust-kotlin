@@ -249,6 +249,7 @@ coreEnumVariantImports:
 
 coreExtensionImportRoutes:
   - { condition: always, subpkg: "", symbols: "toUsize toIsize" }
+  - { condition: always, subpkg: "ffi.primitives", symbols: "toCChar toCSchar toCUchar toCShort toCUshort toCInt toCUint toCLong toCUlong toCLonglong toCUlonglong toCFloat toCDouble" }
   - { condition: always, subpkg: "clone", symbols: "clone cloneToUninit" }
   - { condition: always, subpkg: "cmp", symbols: "cmp" }
   - { condition: asciiCharIdent, subpkg: "ascii.asciichar", symbols: "asStr" }
@@ -323,6 +324,17 @@ primOwnerAndBitsByKind:
   - { kind: U128, owner: U128, bits: "128u" }
   - { kind: ISIZE, owner: Isize, bits: "Isize.BITS" }
   - { kind: USIZE, owner: Usize, bits: "Usize.BITS" }
+  - { kind: C_CHAR, owner: CChar, bits: "CChar.BITS" }
+  - { kind: C_SCHAR, owner: CSchar, bits: "CSchar.BITS" }
+  - { kind: C_UCHAR, owner: CUchar, bits: "CUchar.BITS" }
+  - { kind: C_SHORT, owner: CShort, bits: "CShort.BITS" }
+  - { kind: C_USHORT, owner: CUshort, bits: "CUshort.BITS" }
+  - { kind: C_INT, owner: CInt, bits: "CInt.BITS" }
+  - { kind: C_UINT, owner: CUint, bits: "CUint.BITS" }
+  - { kind: C_LONG, owner: CLong, bits: "CLong.BITS" }
+  - { kind: C_ULONG, owner: CUlong, bits: "CUlong.BITS" }
+  - { kind: C_LONGLONG, owner: CLonglong, bits: "CLonglong.BITS" }
+  - { kind: C_ULONGLONG, owner: CUlonglong, bits: "CUlonglong.BITS" }
   - { kind: F32, owner: Float, bits: "32u" }
   - { kind: F64, owner: Double, bits: "64u" }
 
@@ -358,6 +370,19 @@ numericConversionMethodByKind:
   U128: toLong
   ISIZE: toIsize
   USIZE: toUsize
+  C_CHAR: toCChar
+  C_SCHAR: toCSchar
+  C_UCHAR: toCUchar
+  C_SHORT: toCShort
+  C_USHORT: toCUshort
+  C_INT: toCInt
+  C_UINT: toCUint
+  C_LONG: toCLong
+  C_ULONG: toCUlong
+  C_LONGLONG: toCLonglong
+  C_ULONGLONG: toCUlonglong
+  C_FLOAT: toCFloat
+  C_DOUBLE: toCDouble
 
 numericDefaultFallbackByKind:
   I8: "(-1).toByte()"
@@ -376,10 +401,23 @@ numericDefaultFallbackByKind:
   U128: "U128.ZERO"
   ISIZE: "(-1).toIsize()"
   USIZE: "0u.toUsize()"
+  C_CHAR: "(-1).toCChar()"
+  C_SCHAR: "(-1).toCSchar()"
+  C_UCHAR: "0u.toCUchar()"
+  C_SHORT: "(-1).toCShort()"
+  C_USHORT: "0u.toCUshort()"
+  C_INT: "(-1).toCInt()"
+  C_UINT: "0u.toCUint()"
+  C_LONG: "(-1).toCLong()"
+  C_ULONG: "0u.toCUlong()"
+  C_LONGLONG: "(-1).toCLonglong()"
+  C_ULONGLONG: "0u.toCUlonglong()"
+  C_FLOAT: "0.0.toCFloat()"
+  C_DOUBLE: "0.0.toCDouble()"
 
 builtinKotlinIdents:
   - "null true false Unit Nothing Boolean Byte UByte Short UShort Int UInt Long ULong Float Double"
-  - "Usize Isize toUsize toIsize String ZERO toByte toUByte toShort toUShort toInt toUInt toLong toULong toFloat toDouble"
+  - "String ZERO toByte toUByte toShort toUShort toInt toUInt toLong toULong toFloat toDouble"
   - "error emptyArray intArrayOf longArrayOf byteArrayOf shortArrayOf floatArrayOf doubleArrayOf"
   - "ubyteArrayOf ushortArrayOf uintArrayOf ulongArrayOf booleanArrayOf"
 
@@ -462,6 +500,19 @@ booleanToNumericCastTemplates:
   U128: "(if ({cond}) U128.ONE else U128.ZERO)"
   Isize: "(if ({cond}) 1 else 0).toIsize()"
   Usize: "(if ({cond}) 1u else 0u).toUsize()"
+  CChar: "(if ({cond}) 1 else 0).toCChar()"
+  CSchar: "(if ({cond}) 1 else 0).toCSchar()"
+  CUchar: "(if ({cond}) 1u else 0u).toCUchar()"
+  CShort: "(if ({cond}) 1 else 0).toCShort()"
+  CUshort: "(if ({cond}) 1u else 0u).toCUshort()"
+  CInt: "(if ({cond}) 1 else 0).toCInt()"
+  CUint: "(if ({cond}) 1u else 0u).toCUint()"
+  CLong: "(if ({cond}) 1 else 0).toCLong()"
+  CUlong: "(if ({cond}) 1u else 0u).toCUlong()"
+  CLonglong: "(if ({cond}) 1 else 0).toCLonglong()"
+  CUlonglong: "(if ({cond}) 1u else 0u).toCUlonglong()"
+  CFloat: "(if ({cond}) 1.0 else 0.0).toCFloat()"
+  CDouble: "(if ({cond}) 1.0 else 0.0).toCDouble()"
   Float: "(if ({cond}) 1.0f else 0.0f)"
   "kotlin.Float": "(if ({cond}) 1.0f else 0.0f)"
   Double: "(if ({cond}) 1.0 else 0.0)"

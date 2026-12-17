@@ -168,9 +168,22 @@ internal fun KotlinJ2KEmitter.exactSizeSupertype(attachedImpls: List<Item.Impl>,
 
 private val COLLECTION_METHODS = setOf("is_empty", "contains", "clear", "remove", "add", "size", "stream", "to_array")
 
-/** What makes an item of the range [source] the [element] it is in Rust: Kotlin's ranges of bytes and shorts give `Int` or `UInt`. */
-internal fun narrowedRangeItem(emitter: KotlinJ2KEmitter, source: Expr, element: String?): String? =
-    when (element.takeIf { emitter.unwrapParenOrGroupExpr(source) is Expr.Range }) {
-        "UByte", "UShort", "Byte", "Short" -> "it.to$element()"
-        else -> null
-    }
+/**
+ * What makes an item of the range [source] the [element] it is in Rust: Kotlin's ranges of bytes and shorts give `Int` or
+ * `UInt`, and a range of one of C's numbers is written as one of the numbers it is in Rust.
+ */
+internal fun narrowedRangeItem(emitter: KotlinJ2KEmitter, source: Expr, element: String?): String? {
+    if (element == null || emitter.unwrapParenOrGroupExpr(source) !is Expr.Range) return null
+    val isNarrow = element in setOf("UByte", "UShort", "Byte", "Short") || cNumberNamed(element)?.let(emitter::crateHasItsOwn) == false
+    return if (isNarrow) "it.to$element()" else null
+}
+
+/** The range [source] as the list of the items it has in Rust, for an iterator's [method], where Kotlin's range has others. */
+internal fun KotlinJ2KEmitter.renderNarrowedRange(source: Expr, method: String, indent: String, selfTypeName: String?): String? {
+    if (method in RANGE_METHODS || unwrapParenOrGroupExpr(source) !is Expr.Range) return null
+    val item = narrowedRangeItem(this, source, inferForLoopElementRenderedType(source, selfTypeName)) ?: return null
+    return "(${renderExpr(unwrapParenOrGroupExpr(source), indent, selfTypeName)}).map { $item }"
+}
+
+/** The methods that are written as those of Kotlin's range itself. */
+private val RANGE_METHODS = setOf("contains", "is_empty", "len", "rev", "step_by", "collect")

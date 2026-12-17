@@ -277,8 +277,21 @@ scannerScalarDescriptors:
   # As wide as a pointer of the target: `scalarKindSizeAndAlign`.
   - { kind: ISIZE, kotlinType: Isize, defaultExpr: "0.toIsize()" }
   - { kind: USIZE, kotlinType: Usize, defaultExpr: "0u.toUsize()" }
+  - { kind: C_CHAR, kotlinType: CChar, defaultExpr: "0.toCChar()", size: 1, align: 1 }
+  - { kind: C_SCHAR, kotlinType: CSchar, defaultExpr: "0.toCSchar()", size: 1, align: 1 }
+  - { kind: C_UCHAR, kotlinType: CUchar, defaultExpr: "0u.toCUchar()", size: 1, align: 1 }
+  - { kind: C_SHORT, kotlinType: CShort, defaultExpr: "0.toCShort()", size: 2, align: 2 }
+  - { kind: C_USHORT, kotlinType: CUshort, defaultExpr: "0u.toCUshort()", size: 2, align: 2 }
+  - { kind: C_INT, kotlinType: CInt, defaultExpr: "0.toCInt()", size: 4, align: 4 }
+  - { kind: C_UINT, kotlinType: CUint, defaultExpr: "0u.toCUint()", size: 4, align: 4 }
+  - { kind: C_LONG, kotlinType: CLong, defaultExpr: "0.toCLong()" }
+  - { kind: C_ULONG, kotlinType: CUlong, defaultExpr: "0u.toCUlong()" }
+  - { kind: C_LONGLONG, kotlinType: CLonglong, defaultExpr: "0.toCLonglong()", size: 8, align: 8 }
+  - { kind: C_ULONGLONG, kotlinType: CUlonglong, defaultExpr: "0u.toCUlonglong()", size: 8, align: 8 }
   - { kind: F32, kotlinType: Float, defaultExpr: "0.0f", arrayType: FloatArray, size: 4, align: 4 }
   - { kind: F64, kotlinType: Double, defaultExpr: "0.0", arrayType: DoubleArray, size: 8, align: 8 }
+  - { kind: C_FLOAT, kotlinType: CFloat, defaultExpr: "0.0.toCFloat()", size: 4, align: 4 }
+  - { kind: C_DOUBLE, kotlinType: CDouble, defaultExpr: "0.0.toCDouble()", size: 8, align: 8 }
   - { kind: BOOL, kotlinType: Boolean, defaultExpr: "false", arrayType: BooleanArray, arrayFactory: booleanArrayOf, size: 1, align: 1 }
 
 scannerRustToScalarKind:
@@ -297,19 +310,19 @@ scannerRustToScalarKind:
   bool: BOOL
 
 scannerCAliasToScalarKind:
-  c_char: I8
-  c_schar: I8
-  c_uchar: U8
-  c_short: I16
-  c_ushort: U16
-  c_int: I32
-  c_uint: U32
-  c_long: I64
-  c_ulong: U64
-  c_longlong: I64
-  c_ulonglong: U64
-  c_float: F32
-  c_double: F64
+  c_char: C_CHAR
+  c_schar: C_SCHAR
+  c_uchar: C_UCHAR
+  c_short: C_SHORT
+  c_ushort: C_USHORT
+  c_int: C_INT
+  c_uint: C_UINT
+  c_long: C_LONG
+  c_ulong: C_ULONG
+  c_longlong: C_LONGLONG
+  c_ulonglong: C_ULONGLONG
+  c_float: C_FLOAT
+  c_double: C_DOUBLE
   int8_t: I8
   uint8_t: U8
   int16_t: I16

@@ -591,11 +591,21 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
                     raw
                 }
             }
+            // The elements of a tuple are numbers of the types that those beside them have.
+            otherType != null && unwrapParenOrGroupExpr(expr) is Expr.Tuple -> {
+                val outer = currentExpectedParseTargetType
+                currentExpectedParseTargetType = otherType
+                try {
+                    renderExpr(expr, indent, selfType)
+                } finally {
+                    currentExpectedParseTargetType = outer
+                }
+            }
             else -> withExpectedTargetIfUnconstrained(expr, otherType) { renderExpr(expr, indent, selfType) }
         }
 
     val rawLhs = renderEqualitySide(left, leftKind, leftSomeArg, rightType, rightKind, rightOptElemKind)
-    val rawRhs = renderEqualitySide(right, rightKind, rightSomeArg, leftType, leftKind, leftOptElemKind)
+    val rawRhs = acrossC(right, renderEqualitySide(right, rightKind, rightSomeArg, leftType, leftKind, leftOptElemKind), leftKind, selfType)
     val cleanLeftType = leftType?.removeSuffix("?")?.trim()
     val cleanRightType = rightType?.removeSuffix("?")?.trim()
     val effectiveLeftType =

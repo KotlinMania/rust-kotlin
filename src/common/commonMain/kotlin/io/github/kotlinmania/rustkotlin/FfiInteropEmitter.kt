@@ -522,7 +522,7 @@ private fun bridgeKindOf(
     when (kind) {
         NumericKind.USIZE -> TargetCWidthProfile.from(cfgProfile).ptrUnsigned
         NumericKind.ISIZE -> TargetCWidthProfile.from(cfgProfile).ptrSigned
-        else -> NUMERIC_KIND_TO_BRIDGE_KIND[kind]
+        else -> NUMERIC_KIND_TO_BRIDGE_KIND[kind.inRust(cfgProfile)]
     }
 
 internal fun bridgeDescriptorFor(kind: CAbiBridgeKind): CAbiBridgeDescriptor =
@@ -878,7 +878,7 @@ internal class FfiInteropCollector(
                             NumericKind.U64 -> "uint64_t"
                             NumericKind.F32 -> "float"
                             NumericKind.F64 -> "double"
-                            else -> null
+                            else -> numKind.cNumber?.cType
                         }
                     else -> null
                 } ?: return
@@ -1212,8 +1212,8 @@ internal class FfiInteropCollector(
     }
 
     /**
-     * C's name for the integer as wide as a pointer that [ty] is, by itself or through aliases, `NonZero`, `Wrapping`
-     * and transparent newtypes; null for any other type.
+     * C's name for the integer that [ty] is, by itself or through aliases, `NonZero`, `Wrapping` and transparent newtypes,
+     * where C has it in another width on another target: one as wide as a pointer, or a `long`. Null for any other type.
      */
     internal fun pointerWidthCTypeOf(
         ty: SynType?,
@@ -1233,6 +1233,7 @@ internal class FfiInteropCollector(
             name == "Wrapping" || name == "NonZero" -> pointerWidthCTypeOf(argument, depth + 1)
             else -> {
                 crateAliasNamed(path.path)?.let { return pointerWidthCTypeOf(it.ty, depth + 1) }
+                cNumberNamed(name)?.let { number -> return number.cType.takeIf { number.isLong } }
                 val decl = crateStructNamed(name)?.takeIf { StructLayoutComputer.parseStructRepr(it.attrs).isTransparent } ?: return null
                 val held = sourceSingleField(decl)?.ty ?: return null
                 val ownParams =
@@ -2184,6 +2185,8 @@ internal class FfiInteropCollector(
                 add("F128" to coreNs)
                 add("I128" to coreNs)
                 add("U128" to coreNs)
+                for (name in listOf("Usize", "Isize", "toUsize", "toIsize")) add(name to coreNs)
+                for (name in C_CONVERSIONS) add(name to "$coreNs.ffi.primitives")
                 add("CVoid" to cVoidPkg)
                 if (!headerContext.rawAbiMode) {
                     for (ffiSym in CoreIntrinsicLowering.STDLIB_CORE_FFI_SYMBOLS.values.distinct()) {

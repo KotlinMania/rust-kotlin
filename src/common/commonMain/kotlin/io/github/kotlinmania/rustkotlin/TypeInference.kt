@@ -1274,7 +1274,8 @@ internal class TypeInference(
     /** `u64::to_be_bytes` and the functions of its kind, whose arrays are as long as the integer. */
     private fun integerFunction(type: RustType.Named, name: String): RustType.Named? {
         heldByNonZero(type)?.let { return if (name == "new") named(RustType.FN, it, named("Option", type)) else null }
-        val bytes = INTEGER_BYTES[type.name] ?: return null
+        if (name == "try_from" && (type.name in RustType.INTEGERS || rustIntegerOfC(type.name) != null)) return named(RustType.FN, unknown(), named("Result", type, unknown()))
+        val bytes = INTEGER_BYTES[rustIntegerOfC(type.name) ?: type.name] ?: return null
         val array = named(RustType.ARRAY, named("u8"), RustType.Constant(integer(bytes), null))
         return when (name) {
             "to_be_bytes", "to_le_bytes", "to_ne_bytes" -> named(RustType.FN, type, array)
@@ -1395,7 +1396,7 @@ internal class TypeInference(
             }
             known.item != null || known.isParameter -> null
             known.name in HOLDERS -> known.arguments.firstOrNull()?.let(::integerInMemory)
-            else -> ATOMICS[known.name] ?: C_INTEGERS[known.name] ?: known.name.takeIf { it in RustType.INTEGERS }
+            else -> ATOMICS[known.name] ?: rustIntegerOfC(known.name) ?: known.name.takeIf { it in RustType.INTEGERS }
         }
     }
 
@@ -1442,6 +1443,8 @@ internal class TypeInference(
     private fun method(e: Expr.MethodCall, receiver: RustType.Named, arguments: List<RustType>, result: RustType) {
         val name = e.method.cleanIdent()
         val item = receiver.item
+        val ofRust = if (item == null && name in activeRules().words("methodsOfRustNumbers")) rustIntegerOfC(receiver.name) else null
+        if (ofRust != null) return method(e, named(ofRust), arguments, result)
         if (name == "into" && (item == null || !crate.hasOwnMethod(item, name))) conversion(e, receiver, result)
         if (name == "try_into") {
             val converted = unknown()
@@ -1763,11 +1766,6 @@ internal class TypeInference(
         val OF_ITERATORS = setOf("for_each", "map", "enumerate", "zip", "fold", "any", "all", "position", "count")
         val SMALLER_OR_GREATER = setOf("min", "max")
         val SIZES = setOf("size_of", "size_of_val", "align_of", "align_of_val")
-
-        /** C's integers that have one size on every target. */
-        private val C_INTEGERS =
-            mapOf("c_schar" to "i8", "c_uchar" to "u8", "c_short" to "i16", "c_ushort" to "u16") +
-                mapOf("c_int" to "i32", "c_uint" to "u32", "c_longlong" to "i64", "c_ulonglong" to "u64")
 
         /** The types of the standard library that are in memory what they hold. */
         const val MAYBE_UNINIT = "MaybeUninit"
