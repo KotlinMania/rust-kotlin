@@ -2463,6 +2463,17 @@ private class CrateAbiSessionScanner(
                             if (curSubpkg.isNotEmpty()) {
                                 crateStructGenericsCandidates.getOrPut("$curSubpkg.$ktName") { mutableListOf() }.add(generics)
                             }
+                            val derivedClone =
+                                when (item) {
+                                    is Item.Struct -> hasDeriveTrait(item.attrs, "Clone")
+                                    is Item.Enum -> hasDeriveTrait(item.attrs, "Clone")
+                                }
+                            if (derivedClone) {
+                                ownerImplementedTraits.getOrPut(ktName) { linkedSetOf() }.add("Clone")
+                                if (curSubpkg.isNotEmpty()) {
+                                    ownerImplementedTraits.getOrPut(scopedKey) { linkedSetOf() }.add("Clone")
+                                }
+                            }
                         }
                         if (item is Item.Struct) {
                             crateStructItemCandidates.getOrPut(ktName) { mutableListOf() }.add(item)

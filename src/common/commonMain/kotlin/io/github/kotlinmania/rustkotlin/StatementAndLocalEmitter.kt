@@ -640,7 +640,7 @@ private class BlockEmissionScope(
             )
             if (closeBraceTrivia.isNotBlank()) lines += closeBraceTrivia.trimEnd('\n')
             lines.addAll(trailingInjectedLines)
-            if (emitter.headerContext.isBatchCrateOutput) emitter.sanitizeBatchBlockLocals(lines)
+            if (emitter.headerContext.isBatchCrateOutput || emitter.headerContext.testClassName != null) emitter.sanitizeBatchBlockLocals(lines)
             if (emitter.currentBlockUsesStackFrame && lines.size > bodyStartIndex) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.withStackFrame")
@@ -1021,7 +1021,7 @@ private class BlockEmissionScope(
                     blockEntryExpectedKind = capturedTailKind,
                     blockEntryTailExpectsUnitResultOk = capturedTailUnitResultOk,
                 )
-                if (emitter.headerContext.isBatchCrateOutput) emitter.sanitizeBatchBlockLocals(scopeLines)
+                if (emitter.headerContext.isBatchCrateOutput || emitter.headerContext.testClassName != null) emitter.sanitizeBatchBlockLocals(scopeLines)
                 ktVar
             } finally {
                 emitter.currentTypedLocals = prevTyped
@@ -1168,24 +1168,29 @@ internal fun KotlinJ2KEmitter.sanitizeBatchBlockLocals(lines: MutableList<String
     for (i in lines.indices.reversed()) {
         val entryLines = lines[i].split('\n')
         val firstCodeIdx = entryLines.indexOfFirst { !it.trimStart().startsWith("//") }
-        if (firstCodeIdx < 0 || entryLines.size - firstCodeIdx != 1) continue
+        if (firstCodeIdx < 0) continue
         val triviaPart = if (firstCodeIdx > 0) entryLines.subList(0, firstCodeIdx).joinToString("\n") else ""
         val decl = KotlinTokenWalker(entryLines[firstCodeIdx]).parseSingleLineLocalDeclaration() ?: continue
+        val tailLines = entryLines.subList(firstCodeIdx + 1, entryLines.size)
+        if (tailLines.isNotEmpty() && !KotlinTokenWalker(decl.rhs).hasUnclosedDelimiters()) continue
+        val fullRhs = if (tailLines.isEmpty()) decl.rhs else (listOf(decl.rhs).filter { it.isNotEmpty() } + tailLines).joinToString("\n")
         val afterText = if (i + 1 < lines.size) lines.subList(i + 1, lines.size).joinToString("\n") else ""
         val afterWalker = KotlinTokenWalker(afterText)
         if (!afterWalker.containsIdentifier(decl.ident)) {
             val keptLine =
-                if (isSideEffectFreeRenderedKotlinRhs(decl.rhs)) {
+                if (isSideEffectFreeRenderedKotlinRhs(fullRhs)) {
                     triviaPart
                 } else {
-                    val exprStmt = "${decl.indent}${decl.rhs}"
+                    val exprLines = listOfNotNull("${decl.indent}${decl.rhs}".takeIf { decl.rhs.isNotEmpty() }) + tailLines
+                    val exprStmt = exprLines.joinToString("\n")
                     if (triviaPart.isNotEmpty()) "$triviaPart\n$exprStmt" else exprStmt
                 }
             if (keptLine.isNotEmpty()) lines[i] = keptLine else lines.removeAt(i)
             continue
         }
         if (decl.keyword == "var" && !afterWalker.isIdentifierMutated(decl.ident)) {
-            val updatedCode = "${decl.indent}val ${decl.ident}${decl.typeClause} = ${decl.rhs}"
+            val updatedHead = "${decl.indent}val ${decl.ident}${decl.typeClause} = ${decl.rhs}".trimEnd()
+            val updatedCode = (listOf(updatedHead) + tailLines).joinToString("\n")
             lines[i] = if (triviaPart.isNotEmpty()) "$triviaPart\n$updatedCode" else updatedCode
         }
     }
@@ -2760,7 +2765,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                     Triple(initExpr, "run $blockBody", blockBody)
                 }
             }
-        if (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts)) {
+        if ((headerContext.isBatchCrateOutput || headerContext.testClassName != null) && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts)) {
             return if ((singleExpr != null && isSideEffectFreeExpr(singleExpr)) || KotlinTokenWalker(renderedBlockRhs.trim()).isSingleSimpleIdentifierOrThis()) "" else "$indent$renderedBlockRhs"
         }
         val (patText, rawBlockTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
@@ -2790,7 +2795,8 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         }
     val unwrappedPat = unwrapTransparentPat(pat)
     val isWildOrUnusedUnderscore =
-        unwrappedPat is Pat.Wild || (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))
+        unwrappedPat is Pat.Wild ||
+            ((headerContext.isBatchCrateOutput || headerContext.testClassName != null) && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))
     val prevClosureInferredParamTys = currentClosureInferredParamTypes
     val prevClosureExpectedRetTy = currentClosureExpectedReturnType
     if (inferredLocalClosureParamTys.isNotEmpty()) {
@@ -3979,7 +3985,9 @@ private fun KotlinJ2KEmitter.isUnusedUnderscoreIdentLocalPat(
     pat: Pat,
     remainingStmts: List<Stmt>,
 ): Boolean {
-    val identPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return false
+    val outer = unwrapTransparentPat(pat)
+    val inner = if (outer is Pat.TypeAscription) unwrapTransparentPat(outer.pat) else outer
+    val identPat = inner as? Pat.Ident ?: return false
     if (identPat.subpat != null) return false
     val raw = identPat.ident.toString().removePrefix("r#")
     if (!raw.startsWith('_') || raw.length <= 1) return false

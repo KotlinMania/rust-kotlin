@@ -742,6 +742,18 @@ internal open class KotlinTokenWalker(
         return nextNonTriviaIndex(first + 1) >= tokens.size
     }
 
+    fun hasUnclosedDelimiters(): Boolean {
+        var depth = 0
+        for (tok in tokens) {
+            val ch = (tok as? KotlinLexToken.Punct)?.ch ?: continue
+            when (ch) {
+                '(', '[', '{' -> depth++
+                ')', ']', '}' -> if (depth > 0) depth--
+            }
+        }
+        return depth > 0
+    }
+
     fun declaresFunctionNamed(fnName: String): Boolean {
         var idx = 0
         while (idx < tokens.size) {

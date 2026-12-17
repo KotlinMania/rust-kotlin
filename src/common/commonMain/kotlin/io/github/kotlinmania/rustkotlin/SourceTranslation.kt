@@ -347,6 +347,7 @@ internal class KotlinJ2KEmitter(
     internal var currentReceiverIsMutBorrow: Boolean = false
     internal var usesRustChar: Boolean = false
     internal var memberResolvedCloneCallCount: Int = 0
+    internal var memberResolvedLenCallCount: Int = 0
     internal var inWrappingMethodChain: Boolean = false
     internal var inInlineComparatorClosure: Boolean = false
     internal var usesSourceOption: Boolean = false
@@ -1410,8 +1411,20 @@ private class KotlinFileImportSynthesizer(
                         extPkg == "$activeCoreNs.clone" &&
                         emitter.memberResolvedCloneCallCount > 0 &&
                         emitter.memberResolvedCloneCallCount == bodyTokens.memberCallCount("clone")
+                val isOnlyLocalMemberLenCall =
+                    extName == "len" &&
+                        extPkg in
+                        setOf(
+                            "$activeCoreNs.slice",
+                            "$activeCoreNs.str",
+                            "$activeCoreNs.ptr.constptr",
+                            "$activeCoreNs.ptr.mutptr",
+                        ) &&
+                        emitter.memberResolvedLenCallCount > 0 &&
+                        emitter.memberResolvedLenCallCount == bodyTokens.memberCallCount("len")
                 if (!isOnlyThisFmtCall &&
                     !isOnlyLocalMemberCloneCall &&
+                    !isOnlyLocalMemberLenCall &&
                     canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone") &&
                     bodyTokens.hasMemberCall(extName)
                 ) {
@@ -1460,7 +1473,7 @@ private class KotlinFileImportSynthesizer(
                         seenImportedSimpleNames.add(boundName) || line in stdlibOverloadExtImports
                     }
                 }.let { filtered ->
-                    if (headerContext.isBatchCrateOutput || TranslationSession.finalStructs) {
+                    if (headerContext.isBatchCrateOutput || headerContext.testClassName != null || TranslationSession.finalStructs) {
                         sortImportsForKtlint(filtered)
                     } else {
                         filtered.sorted()

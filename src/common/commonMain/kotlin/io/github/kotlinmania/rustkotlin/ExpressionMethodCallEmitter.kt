@@ -6298,23 +6298,56 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                         .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
                             "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$effectiveTypeArgs($args)"
                         } else {
-                            if (method == "clone" && args.isEmpty() && effectiveTypeArgs.isEmpty()) {
-                                val cloneOwner =
+                            if (args.isEmpty() && effectiveTypeArgs.isEmpty() && (method == "clone" || method == "len")) {
+                                val ownerRaw =
                                     (if (recvTrimmed == "this") selfTypeName else recvCleanTy)
                                         ?.removeSuffix("?")
                                         ?.trim()
-                                        ?.simpleKotlinTypeName()
-                                if (cloneOwner != null &&
-                                    cloneOwner in emitter.inspector.declaredTypeNames &&
-                                    (
-                                        "clone" in emitter.inspector.instanceMethodsByType[cloneOwner].orEmpty() ||
-                                            emitter.file.items.any { item ->
-                                                (item is Item.Struct && rustTypeIdentToKotlin(item.ident.cleanIdent()) == cloneOwner && hasDeriveTrait(item.attrs, "Clone")) ||
-                                                    (item is Item.Enum && rustTypeIdentToKotlin(item.ident.cleanIdent()) == cloneOwner && hasDeriveTrait(item.attrs, "Clone"))
-                                            }
-                                    )
-                                ) {
-                                    emitter.memberResolvedCloneCallCount++
+                                val ownerSimple = ownerRaw?.simpleKotlinTypeName()
+                                if (ownerRaw != null && ownerSimple != null) {
+                                    val cloneTraitRequested = method == "clone"
+                                    val isDeclaredOwner =
+                                        ownerSimple in emitter.inspector.declaredTypeNames ||
+                                            emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$ownerSimple.$method") } ||
+                                            "$ownerSimple.$method" in emitter.headerContext.crateInstanceMethodKeys ||
+                                            emitter.scopedAbiKeysForRenderedType(ownerRaw).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
+                                            (
+                                                cloneTraitRequested &&
+                                                    (
+                                                        "Clone" in emitter.headerContext.crateOwnerImplementedTraits[ownerSimple].orEmpty() ||
+                                                            emitter.scopedAbiKeysForRenderedType(ownerRaw).any {
+                                                                "Clone" in emitter.headerContext.crateOwnerImplementedTraits[it].orEmpty()
+                                                            }
+                                                    )
+                                            )
+                                    val hasMember =
+                                        isDeclaredOwner &&
+                                            (
+                                                method in emitter.inspector.instanceMethodsByType[ownerSimple].orEmpty() ||
+                                                    "$ownerSimple.$method" in emitter.headerContext.crateInstanceMethodKeys ||
+                                                    emitter.scopedAbiKeysForRenderedType(ownerRaw).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
+                                                    emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$ownerSimple.$method") } ||
+                                                    (
+                                                        cloneTraitRequested &&
+                                                            (
+                                                                "Clone" in emitter.headerContext.crateOwnerImplementedTraits[ownerSimple].orEmpty() ||
+                                                                    emitter.scopedAbiKeysForRenderedType(ownerRaw).any {
+                                                                        "Clone" in emitter.headerContext.crateOwnerImplementedTraits[it].orEmpty()
+                                                                    } ||
+                                                                    emitter.file.items.any { item ->
+                                                                        (item is Item.Struct && rustTypeIdentToKotlin(item.ident.cleanIdent()) == ownerSimple && hasDeriveTrait(item.attrs, "Clone")) ||
+                                                                            (item is Item.Enum && rustTypeIdentToKotlin(item.ident.cleanIdent()) == ownerSimple && hasDeriveTrait(item.attrs, "Clone"))
+                                                                    }
+                                                            )
+                                                    )
+                                            )
+                                    if (hasMember) {
+                                        if (cloneTraitRequested) {
+                                            emitter.memberResolvedCloneCallCount++
+                                        } else {
+                                            emitter.memberResolvedLenCallCount++
+                                        }
+                                    }
                                 }
                             }
                             if (emitter.inWrappingMethodChain && '\n' !in args) {

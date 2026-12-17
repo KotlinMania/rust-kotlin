@@ -1513,26 +1513,34 @@ public object CoreIntrinsicLowering {
                     (segCount == 1 && emitter.isBareStdlibFunctionInScope(spec.rawName, setOf(".mem", ".intrinsics")))
             )
         ) {
-            val resolvedRef = emitter.resolveLayoutType(spec.explicitTypes[0], emptyMap()) as? SynType.Reference
-            if (resolvedRef != null) {
-                val coreNs = resolveCoreNamespace(emitter.headerContext)
-                registerCoreImport(emitter, "$coreNs.mem.PrimitiveLayouts")
+            val resolvedPointee =
+                when (val resolvedTy = emitter.resolveLayoutType(spec.explicitTypes[0], emptyMap())) {
+                    is SynType.Reference -> resolvedTy.elem to false
+                    is SynType.Ptr -> resolvedTy.elem to true
+                    else -> null
+                }
+            if (resolvedPointee != null) {
+                val (pointeeElem, requireUnsized) = resolvedPointee
                 val isUnsized =
-                    resolvedRef.elem.let { elem ->
+                    pointeeElem.let { elem ->
                         val unwrapped = unwrapSynType(elem)
                         unwrapped is SynType.Slice || unwrapped is SynType.TraitObject || singleUnqualifiedPathIdent(unwrapped) == "str"
                     }
-                val metric =
-                    when {
-                        spec.canonicalName == "size_of" && isUnsized -> "(PrimitiveLayouts.USIZE.sizeBytes * 2L)"
-                        spec.canonicalName == "size_of" -> "PrimitiveLayouts.USIZE.sizeBytes"
-                        else -> "PrimitiveLayouts.USIZE.alignBytes"
+                if (!requireUnsized || isUnsized) {
+                    val coreNs = resolveCoreNamespace(emitter.headerContext)
+                    registerCoreImport(emitter, "$coreNs.mem.PrimitiveLayouts")
+                    val metric =
+                        when {
+                            spec.canonicalName == "size_of" && isUnsized -> "(PrimitiveLayouts.USIZE.sizeBytes * 2L)"
+                            spec.canonicalName == "size_of" -> "PrimitiveLayouts.USIZE.sizeBytes"
+                            else -> "PrimitiveLayouts.USIZE.alignBytes"
+                        }
+                    return if (emitter.headerContext.rawAbiMode) {
+                        "$metric.toULong()"
+                    } else {
+                        registerCoreImport(emitter, "$coreNs.toUsize")
+                        "$metric.toUsize()"
                     }
-                return if (emitter.headerContext.rawAbiMode) {
-                    "$metric.toULong()"
-                } else {
-                    registerCoreImport(emitter, "$coreNs.toUsize")
-                    "$metric.toUsize()"
                 }
             }
         }

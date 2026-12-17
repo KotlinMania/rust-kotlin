@@ -257,4 +257,144 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "FieldSpec(\"signedOffset\", PrimitiveLayouts.ISIZE.sizeBytes, PrimitiveLayouts.ISIZE.alignBytes)")
         assertContains(kt, "toULongOrNull()?.takeIf { it <= Usize.MAX.toULong() }?.toUsize()")
     }
+
+    @Test
+    fun pointerSizeOfUsesDynamicTargetLayouts() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                use core::mem::{align_of, size_of};
+
+                pub fn raw_ptr_metrics() -> (usize, usize, usize, usize) {
+                    (
+                        size_of::<*const u8>(),
+                        size_of::<*mut u8>(),
+                        size_of::<*const [u8]>(),
+                        align_of::<*mut [u8]>(),
+                    )
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(kt, "PrimitiveLayouts.CONST_PTR")
+        assertContains(kt, "PrimitiveLayouts.MUT_PTR")
+        assertFalse("constPtrLayout(64L)" in kt, kt)
+        assertFalse("mutPtrLayout(64L)" in kt, kt)
+        assertContains(kt, "(PrimitiveLayouts.USIZE.sizeBytes * 2L).toUsize()")
+        assertContains(kt, "PrimitiveLayouts.USIZE.alignBytes.toUsize()")
+    }
+
+    @Test
+    fun localAndCrateMemberLenAndCloneSuppressUnusedCoreImports() {
+        val repo = KmPath(root, "member-imports/demo-kotlin")
+        writeFile(
+            KmPath(repo, "gradle.properties"),
+            "project.group=io.github.kotlinmania\nproject.name=demo-kotlin\nproject.namespace=io.github.kotlinmania.demo\nproject.features=\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/src/lib.rs"),
+            """
+            pub mod reader;
+
+            pub use reader::Reader;
+            """.trimIndent() + "\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/src/reader.rs"),
+            """
+            #[derive(Clone)]
+            pub struct Reader(pub usize);
+
+            impl Reader {
+                pub fn len(&self) -> usize { self.0 }
+                pub fn use_self_len(&self) -> usize { self.len() }
+            }
+            """.trimIndent() + "\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/tests/tests.rs"),
+            """
+            use demo::Reader;
+
+            #[test]
+            fn reader_len_and_clone() {
+                let r = Reader(3);
+                assert_eq!(r.len(), 3);
+                let r2 = r.clone();
+                assert_eq!(r2.len(), 3);
+            }
+            """.trimIndent() + "\n",
+        )
+        runSingleFileCommand(args = arrayOf("-r", "--force", KmPath(repo, "tmp/demo").toString(), "-o", repo.toString()), report = {})
+        val readerKt = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/reader/Reader.kt"))
+        val testsKt = readKmFileText(KmPath(repo, "src/common/commonTest/kotlin/io/github/kotlinmania/demo/tests/tests/TestsTests.kt"))
+        assertFalse("import io.github.kotlinmania.rustlang.core.slice.len" in readerKt, readerKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in readerKt, readerKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in testsKt, testsKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.slice.len" in testsKt, testsKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in testsKt, testsKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in testsKt, testsKt)
+    }
+
+    @Test
+    fun batchSanitizationCoversMatchArmsTypedUnderscoresMultilineLocalsAndCargoTests() {
+        val repo = KmPath(root, "sanitize-batch/demo-kotlin")
+        writeFile(
+            KmPath(repo, "gradle.properties"),
+            "project.group=io.github.kotlinmania\nproject.name=demo-kotlin\nproject.namespace=io.github.kotlinmania.demo\nproject.features=\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/src/lib.rs"),
+            """
+            pub struct Boxed(pub u32);
+            impl Boxed {
+                pub fn take(&mut self) -> u32 { self.0 }
+                pub fn build() -> Self { Boxed(1) }
+            }
+
+            pub fn check_match_val(opt: Option<u32>, f: impl FnOnce(&mut Boxed) -> u32) -> u32 {
+                match opt {
+                    Some(v) => {
+                        let mut b = Boxed(v);
+                        f(&mut b)
+                    }
+                    None => 0,
+                }
+            }
+            """.trimIndent() + "\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/tests/tests.rs"),
+            """
+            use demo::Boxed;
+
+            #[test]
+            fn unused_locals_clean() {
+                const _C: Boxed = Boxed(1);
+                let _typed: Boxed = Boxed::build();
+                let multi = demo::check_match_val(
+                    Some(7),
+                    |b| b.take(),
+                );
+                let _ = multi;
+            }
+            """.trimIndent() + "\n",
+        )
+        runSingleFileCommand(args = arrayOf("-r", "--force", KmPath(repo, "tmp/demo").toString(), "-o", repo.toString()), report = {})
+        val libKt = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/DemoFunctions.kt"))
+        val testsKt = readKmFileText(KmPath(repo, "src/common/commonTest/kotlin/io/github/kotlinmania/demo/tests/tests/TestsTests.kt"))
+        assertContains(libKt, "val b = Boxed(")
+        assertFalse("var b =" in libKt, libKt)
+        assertFalse("val C:" in testsKt, testsKt)
+        assertContains(testsKt, "run<Boxed> { Boxed.build() }")
+        assertFalse("val typed:" in testsKt, testsKt)
+        assertFalse("val multi =" in testsKt, testsKt)
+    }
 }

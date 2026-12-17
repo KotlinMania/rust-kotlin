@@ -1618,6 +1618,9 @@ private class SourcePointerLayoutResolver(
         }
         receiverPointerLayout(rendered, selfType)?.let { return it }
         if (resolved is SynType.Ptr) {
+            if (!headerContext.rawAbiMode) {
+                return primitiveLayouts(if (resolved.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR")
+            }
             val factory = if (resolved.mutability is PointerMutability.Mut) "mutPtrLayout" else "constPtrLayout"
             return primitiveLayouts("$factory<${emitter.renderType(resolved.elem, selfType)}>(${emitter.activeCfgProfile.pointerWidth}L)")
         }

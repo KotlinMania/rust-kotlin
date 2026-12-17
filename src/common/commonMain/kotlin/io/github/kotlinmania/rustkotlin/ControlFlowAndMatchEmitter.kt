@@ -4311,6 +4311,9 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
         if (!endsInJump) {
             blockLines.addAll(trailingLines)
         }
+        if ((headerContext.isBatchCrateOutput || headerContext.testClassName != null) && finallyWritebackLines.isEmpty()) {
+            sanitizeBatchBlockLocals(blockLines)
+        }
         return "{\n${blockLines.joinToString("\n")}\n$indent}"
     }
     if (bodyExpr is Expr.BlockExpr) {
