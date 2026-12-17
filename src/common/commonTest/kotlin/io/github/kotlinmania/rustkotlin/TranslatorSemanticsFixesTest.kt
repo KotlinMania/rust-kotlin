@@ -423,4 +423,51 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "public typealias CUlong = io.github.kotlinmania.rustlang.core.ffi.primitives.CUlong")
         assertContains(kt, "public typealias Int32T = Int")
     }
+
+    @Test
+    fun nonRecursiveLibcInvocationKeepsPrimitivesInCommonMainWithoutTargetsDir() {
+        val repo = KmPath(root, "libc-nonrec/libc-kotlin")
+        writeFile(
+            KmPath(repo, "gradle.properties"),
+            "project.group=io.github.kotlinmania\nproject.name=libc-kotlin\nproject.namespace=io.github.kotlinmania.libc\nproject.features=\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/libc/src/lib.rs"),
+            "mod primitives;\npub use primitives::*;\n",
+        )
+        val primitivesRs = KmPath(repo, "tmp/libc/src/primitives.rs")
+        writeFile(
+            primitivesRs,
+            """
+            pub type c_int = i32;
+            cfg_if! {
+                if #[cfg(target_arch = "aarch64")] {
+                    pub type c_char = u8;
+                } else {
+                    pub type c_char = i8;
+                }
+            }
+            cfg_if! {
+                if #[cfg(all(target_pointer_width = "64", not(windows)))] {
+                    pub type c_long = i64;
+                    pub type c_ulong = u64;
+                } else {
+                    pub type c_long = i32;
+                    pub type c_ulong = u32;
+                }
+            }
+            """.trimIndent() + "\n",
+        )
+        val reports = mutableListOf<String>()
+        runSingleFileCommand(args = arrayOf("--force", primitivesRs.toString(), "-o", repo.toString()), report = { reports += it })
+        val primary = KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/libc/Primitives.kt")
+        val nested = KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/libc/primitives/Primitives.kt")
+        val targetFile = if (SystemFileSystem.exists(primary)) primary else nested
+        val primitivesKt = readKmFileText(targetFile)
+        assertContains(primitivesKt, "public typealias CChar = io.github.kotlinmania.rustlang.core.ffi.primitives.CChar")
+        assertContains(primitivesKt, "public typealias CInt = io.github.kotlinmania.rustlang.core.ffi.primitives.CInt")
+        assertContains(primitivesKt, "public typealias CLong = io.github.kotlinmania.rustlang.core.ffi.primitives.CLong")
+        assertContains(primitivesKt, "public typealias CUlong = io.github.kotlinmania.rustlang.core.ffi.primitives.CUlong")
+        assertFalse(SystemFileSystem.exists(KmPath(repo, "src/targets")), "src/targets should not be created in non-recursive mode")
+    }
 }

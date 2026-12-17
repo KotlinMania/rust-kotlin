@@ -2880,7 +2880,8 @@ private fun executeTranslate(
         fun emitForArchitectures(): Boolean {
             val commonPath = outputPath
             val target = ArchitectureTarget.all.find(entryPartition)?.takeIf { it.parts.isNotEmpty() }
-            if (target == null ||
+            if (!enableCfgPartitioning ||
+                target == null ||
                 entryDirective == "tests" ||
                 plan.cfgDispatcher != null ||
                 commonPath == null ||
