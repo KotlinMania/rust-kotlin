@@ -809,8 +809,14 @@ public object StructLayoutComputer {
         }
         val targetLeaf = path.lastCleanIdent() ?: return null
         val targetKt = rustTypeIdentToKotlin(targetLeaf)
+        val cleanHead = cleanRenderedKt.headKotlinTypePath()
+        val isQualifiedExternalPkg =
+            '.' in cleanHead &&
+                cleanHead.substringBeforeLast('.') != emitter.headerContext.packageName
         // A struct the file declares under the name of a numeric type, such as `U128`, is that struct.
-        val namesDeclaredStruct = emitter.localReprCStruct(rawType) != null || structOfLayoutScope(targetKt, emitter) != null
+        val namesDeclaredStruct =
+            !isQualifiedExternalPkg &&
+                (emitter.localReprCStruct(rawType) != null || structOfLayoutScope(targetKt, emitter) != null)
         if (!namesDeclaredStruct) {
             scalarLayoutSpec(targetLeaf, cleanRenderedKt, ptrBytes, memPkg, emitter)?.let { return it }
         }
@@ -825,8 +831,8 @@ public object StructLayoutComputer {
                 return FieldLayoutSpec(ptrBytes, ptrBytes, "${ptrBytes}L", "${ptrBytes}L", "$primitiveLayoutsRef.$factory(${ptrBytes * 8L})")
             }
         }
-        val localDecl = emitter.localReprCStruct(rawType)
-        val nestedDecl = localDecl ?: structOfLayoutScope(targetKt, emitter)
+        val localDecl = if (isQualifiedExternalPkg) null else emitter.localReprCStruct(rawType)
+        val nestedDecl = localDecl ?: if (isQualifiedExternalPkg) null else structOfLayoutScope(targetKt, emitter)
         if (nestedDecl != null &&
             nestedDecl.generics.params.none { it is GenericParam.TypeParam } &&
             !keepsFieldInNativeMemory(nestedDecl, targetKt, emitter)
@@ -1015,10 +1021,11 @@ public object StructLayoutComputer {
         if (!item.generics.params.isEmpty()) return null
         val field = sourceSingleField(item) ?: return null
         val structKtName = emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(item.ident.toString()))
+        val renderedFieldKt = emitter.renderType(field.ty, structKtName)
         val fieldSpec =
             resolveFieldLayoutSpec(
                 rawType = field.ty,
-                renderedFieldKt = emitter.renderType(field.ty, structKtName),
+                renderedFieldKt = renderedFieldKt,
                 selfTypeName = structKtName,
                 genericParamLayouts = emptyMap(),
                 usedTypeParams = linkedSetOf(),
@@ -1026,6 +1033,20 @@ public object StructLayoutComputer {
                 emitter = emitter,
                 visiting = setOf(structKtName),
             ) ?: return null
+        val expandedFieldKt =
+            (emitter.expandValueAlias(renderedFieldKt.trim()) ?: renderedFieldKt)
+                .trim()
+                .removeSuffix("?")
+                .trim()
+        if (expandedFieldKt.startsWith("MutableList<") &&
+            expandedFieldKt.endsWith(">") &&
+            !fieldSpec.layoutExpr.contains("TransparentTypeLayout(")
+        ) {
+            val elemKt = expandedFieldKt.removePrefix("MutableList<").removeSuffix(">").trim()
+            val memPkg = "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.mem"
+            val transparentRef = qualOrImportMemSymbol("TransparentTypeLayout", memPkg, emitter)
+            return "$transparentRef<$expandedFieldKt, List<$elemKt>>(${fieldSpec.layoutExpr}, { it.toMutableList() }, { it })"
+        }
         return fieldSpec.layoutExpr
     }
 
@@ -1084,7 +1105,12 @@ public object StructLayoutComputer {
                         emitter = emitter,
                         visiting = setOf(unionKtName),
                     ) ?: return null
-                members += UnionMemberLayout(name, spec.layoutExpr, "(${spec.layoutExpr}).readNative(addr)")
+                members +=
+                    UnionMemberLayout(
+                        name,
+                        spec.layoutExpr,
+                        adaptReadExprForFieldType("(${spec.layoutExpr}).readNative(addr)", rendered, spec.layoutExpr, emitter),
+                    )
             }
         } finally {
             emitter.activeTypeParamNames = previousTypeParams
@@ -1205,21 +1231,25 @@ public object StructLayoutComputer {
         rawReadExpr: String,
         ktFieldType: String,
         fieldLayoutExpr: String,
+        emitter: KotlinJ2KEmitter? = null,
     ): String {
-        val clean = ktFieldType.trim()
+        val rawClean = ktFieldType.trim().removeSuffix("?").trim()
+        val clean = (emitter?.expandValueAlias(rawClean) ?: rawClean).trim().removeSuffix("?").trim()
         if (fieldLayoutExpr.contains("PrimitiveArrayLayouts.")) {
             return if (clean.startsWith("MutableList<")) "$rawReadExpr.toMutableList()" else rawReadExpr
         }
         PrimitiveArrayTypeCatalog.toArrayMethodName(clean)?.let { return "$rawReadExpr.$it()" }
         if (clean.startsWith("List<") && clean.endsWith(">")) {
-            val inner2d = clean.removePrefix("List<").removeSuffix(">").trim()
-            if (PrimitiveArrayTypeCatalog.isPrimitiveArrayType(inner2d)) {
-                return "$rawReadExpr.map { ${adaptReadExprForFieldType("it", inner2d, "")} }"
+            val inner2dRaw = clean.removePrefix("List<").removeSuffix(">").trim()
+            val inner2d = (emitter?.expandValueAlias(inner2dRaw) ?: inner2dRaw).trim()
+            if (PrimitiveArrayTypeCatalog.isPrimitiveArrayType(inner2d) || inner2d.startsWith("MutableList<")) {
+                return "$rawReadExpr.map { ${adaptReadExprForFieldType("it", inner2d, "", emitter)} }"
             }
-        } else if (clean.startsWith("MutableList<")) {
-            val innerMut = clean.removePrefix("MutableList<").removeSuffix(">").trim()
-            return if (PrimitiveArrayTypeCatalog.isPrimitiveArrayType(innerMut)) {
-                "$rawReadExpr.map { ${adaptReadExprForFieldType("it", innerMut, "")} }.toMutableList()"
+        } else if (clean.startsWith("MutableList<") && clean.endsWith(">")) {
+            val innerMutRaw = clean.removePrefix("MutableList<").removeSuffix(">").trim()
+            val innerMut = (emitter?.expandValueAlias(innerMutRaw) ?: innerMutRaw).trim()
+            return if (PrimitiveArrayTypeCatalog.isPrimitiveArrayType(innerMut) || innerMut.startsWith("MutableList<")) {
+                "$rawReadExpr.map { ${adaptReadExprForFieldType("it", innerMut, "", emitter)} }.toMutableList()"
             } else {
                 "$rawReadExpr.toMutableList()"
             }
@@ -1341,7 +1371,7 @@ public object StructLayoutComputer {
                 for (field in layout.fields) {
                     val effectiveType = emittedFieldTypesByName[field.kotlinFieldName] ?: field.kotlinFieldType
                     val addrExpr = fieldAddrExpr(field, dynamicOffsetBase)
-                    val readExpr = adaptReadExprForFieldType("(${field.layoutExpr}).readNative($addrExpr)", effectiveType, field.layoutExpr)
+                    val readExpr = adaptReadExprForFieldType("(${field.layoutExpr}).readNative($addrExpr)", effectiveType, field.layoutExpr, emitter)
                     sb.append("$bodyIndent    this.${field.kotlinFieldName} = $readExpr\n")
                 }
                 sb.append("$bodyIndent}\n")
@@ -1350,7 +1380,7 @@ public object StructLayoutComputer {
                 for (field in layout.fields) {
                     val effectiveType = emittedFieldTypesByName[field.kotlinFieldName] ?: field.kotlinFieldType
                     val addrExpr = fieldAddrExpr(field, dynamicOffsetBase)
-                    val readExpr = adaptReadExprForFieldType("(${field.layoutExpr}).readNative($addrExpr)", effectiveType, field.layoutExpr)
+                    val readExpr = adaptReadExprForFieldType("(${field.layoutExpr}).readNative($addrExpr)", effectiveType, field.layoutExpr, emitter)
                     sb.append("$bodyIndent    $readExpr,\n")
                 }
                 for (const in constructorConsts) sb.append("$bodyIndent    $const,\n")

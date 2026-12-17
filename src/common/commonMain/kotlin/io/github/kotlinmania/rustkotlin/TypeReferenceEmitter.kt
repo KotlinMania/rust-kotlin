@@ -3369,30 +3369,46 @@ internal fun extractSinglePrimitiveTargetIdent(ty: SynType): String? {
 internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int = 0): NumericKind? {
     val base = kotlinType.trim()
     if (base.endsWith("?")) return null
+    fun isUnqualifiedBuiltinShadowed(name: String): Boolean =
+        name in inspector.typeAliasTargets ||
+            name in inspector.declaredTypeNames ||
+            name in headerContext.moduleDeclaredTypeNames ||
+            importedSimpleNameToPkg[name]?.let { !it.startsWith("kotlin") } == true ||
+            currentSubpackageString().let { sub -> sub.isNotEmpty() && "$sub.$name" in headerContext.crateNumericTypeKinds }
     when (base) {
         "Boolean", "kotlin.Boolean", "Char", "kotlin.Char", "String", "kotlin.String" -> return null
         "Unit", "kotlin.Unit", "Any", "kotlin.Any", "Nothing", "kotlin.Nothing" -> return null
-        "Byte", "kotlin.Byte" -> return NumericKind.I8
-        "Short", "kotlin.Short" -> return NumericKind.I16
-        "Int", "kotlin.Int" -> return NumericKind.I32
-        "Long", "kotlin.Long" -> return NumericKind.I64
+        "kotlin.Byte" -> return NumericKind.I8
+        "kotlin.Short" -> return NumericKind.I16
+        "kotlin.Int" -> return NumericKind.I32
+        "kotlin.Long" -> return NumericKind.I64
+        "kotlin.UByte" -> return NumericKind.U8
+        "kotlin.UShort" -> return NumericKind.U16
+        "kotlin.UInt" -> return NumericKind.U32
+        "kotlin.ULong" -> return NumericKind.U64
+        "kotlin.Float" -> return NumericKind.F32
+        "kotlin.Double" -> return NumericKind.F64
+        "Byte" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.I8
+        "Short" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.I16
+        "Int" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.I32
+        "Long" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.I64
+        "UByte" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.U8
+        "UShort" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.U16
+        "UInt" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.U32
+        "ULong" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.U64
+        "Float" -> return if (isKotlinFloatShadowed()) null else NumericKind.F32
+        "Double" -> if (!isUnqualifiedBuiltinShadowed(base)) return NumericKind.F64
         "I128" -> return NumericKind.I128
-        "UByte", "kotlin.UByte" -> return NumericKind.U8
-        "UShort", "kotlin.UShort" -> return NumericKind.U16
-        "UInt", "kotlin.UInt" -> return NumericKind.U32
-        "ULong", "kotlin.ULong" -> return NumericKind.U64
         "U128" -> return NumericKind.U128
         "Isize" -> return NumericKind.ISIZE
         "Usize" -> return NumericKind.USIZE
-        "kotlin.Float" -> return NumericKind.F32
-        "Float" -> return if (isKotlinFloatShadowed()) null else NumericKind.F32
-        "Double", "kotlin.Double" -> return NumericKind.F64
         "F16" -> return NumericKind.F16
         "F128" -> return NumericKind.F128
     }
     val simpleBase = base.substringAfterLast('.')
+    val samePkgOrUnqualified = '.' !in base || base.substringBeforeLast('.') == headerContext.packageName
 
-    if (depth < 8) {
+    if (depth < 8 && samePkgOrUnqualified) {
         val aliasTarget =
             inspector.typeAliasTargets[base]
                 ?: inspector.typeAliasTargets[simpleBase]
@@ -3415,7 +3431,8 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
             }
         }
     }
-    if ((
+    if (samePkgOrUnqualified &&
+        (
             (simpleBase in inspector.declaredTypeNames && simpleBase !in inspector.typeAliasTargets) ||
                 simpleBase in headerContext.moduleDeclaredNominalTypeNames
         ) &&

@@ -2009,7 +2009,7 @@ internal class CallLoweringContext(
                 when {
                     (callee == "ioctl" || callee.endsWith(".ioctl")) && argIdx >= 2 ->
                         renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = true, preferI64Init = false)
-                    callee == "syscall" || callee.endsWith(".syscall") ->
+                    (callee == "syscall" || callee.endsWith(".syscall")) && (argIdx >= 1 || paramKind == null) ->
                         renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = argIdx > 0, preferI64Init = argIdx == 0)
                     paramKind != null -> {
                         emitter.currentExpectedParseTargetType = expectedParamSimpleType ?: emitter.numericKindToPureTypeName(paramKind)
@@ -5959,12 +5959,15 @@ private object ZeroedAndPaddingCallRule : CalleeDispatchRule() {
         return when {
             args.isEmpty() && (cb == "zeroed" || ctx.matchesCalleeOrSuffix("mem.zeroed")) ->
                 renderMemZeroedCall(emitter)
-            args.isEmpty() && ctx.matchesCalleeOrSuffix("Padding.uninit") ->
-                if (emitter.currentExpectedParseTargetType in PRIMITIVE_ARRAY_TYPES) {
-                    "${emitter.currentExpectedParseTargetType}(0)"
-                } else {
-                    emitter.renderIntLiteral("0", "")
+            args.isEmpty() && ctx.matchesCalleeOrSuffix("Padding.uninit") -> {
+                val target = emitter.currentExpectedParseTargetType?.trim()?.removeSuffix("?")
+                when {
+                    target in PRIMITIVE_ARRAY_TYPES -> "$target(0)"
+                    target?.startsWith("MutableList<") == true -> "mutableListOf()"
+                    target?.startsWith("List<") == true -> "emptyList()"
+                    else -> emitter.renderIntLiteral("0", "")
                 }
+            }
             args.size == 1 && ctx.matchesCalleeOrSuffix("Padding.new") ->
                 if (emitter.currentExpectedParseTargetType != null && emitter.currentExpectedParseTargetType in PRIMITIVE_ARRAY_TYPES) {
                     emitter.renderStructPrimitiveArrayFieldInit(args[0], emitter.currentExpectedParseTargetType!!, ctx.indent, ctx.selfTypeName)

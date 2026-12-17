@@ -1233,6 +1233,14 @@ internal open class RustTypeSliceInspector(
         return inner.takeIf { it.isNotEmpty() }
     }
 
+    fun extractPaddingAngleInnerTokens(): List<TokenTree>? {
+        val tailIdx = findPathTailIdentIndex() ?: return null
+        if (identAt(tailIdx) != "Padding") return null
+        if (punctCharAt(tailIdx + 1) != '<' || punctCharAt(size - 1) != '>') return null
+        val inner = trees.subList(tailIdx + 2, size - 1)
+        return inner.takeIf { it.isNotEmpty() }
+    }
+
     fun extractResultAngleInnerTokens(): Pair<List<TokenTree>, List<TokenTree>>? {
         val tailIdx = findPathTailIdentIndex() ?: return null
         if (identAt(tailIdx) != "Result") return null
@@ -1406,6 +1414,16 @@ internal open class RustTypeSliceInspector(
                 ) ?: "*"
             return "Result<$okKt, $errKt>"
         }
+        val paddingInner = extractPaddingAngleInnerTokens()
+        if (paddingInner != null) {
+            return RustTypeSliceInspector(paddingInner).mapFieldTypeQuick(
+                rawAbiMode = rawAbiMode,
+                selfOwnerKt = selfOwnerKt,
+                insideExternBlock = insideExternBlock,
+                numericKinds = numericKinds,
+                subpkg = subpkg,
+            )
+        }
         if (punctCharAt(0) == '*') {
             if (rawAbiMode) return "Long"
             val mutOrConst = identAt(1)
@@ -1463,6 +1481,7 @@ internal open class RustTypeSliceInspector(
         }
         val arraySpec = if (size == 1) extractBracketArrayTypeAndLen(0) else null
         if (arraySpec != null) {
+            val innerInspector = RustTypeSliceInspector(arraySpec.first)
             val elemLeaf = RustTokenCursor(arraySpec.first).simplePathLeafIdent()
             val elemKt = elemLeaf?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = rawAbiMode) }
             val resolvedElemKind =
@@ -1472,14 +1491,32 @@ internal open class RustTypeSliceInspector(
                     null
                 }
             if (resolvedElemKind != null && resolvedElemKind != "BOOL") {
-                return SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.arrayType
+                SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.arrayType?.let { return it }
+                if (!rawAbiMode) {
+                    SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.kotlinType?.let { return "MutableList<$it>" }
+                }
             }
             return when (elemLeaf) {
-                "usize" -> if (rawAbiMode) "ULongArray" else null
-                "isize" -> if (rawAbiMode) "LongArray" else null
+                "usize" -> if (rawAbiMode) "ULongArray" else "MutableList<Usize>"
+                "isize" -> if (rawAbiMode) "LongArray" else "MutableList<Isize>"
                 else -> {
                     val kind = elemLeaf?.let { SCANNER_RUST_TO_SCALAR_KIND[it] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[it] }
-                    kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.arrayType }
+                    kind?.let { k ->
+                        SCANNER_SCALAR_DESCRIPTORS_BY_KIND[k]?.arrayType
+                            ?: if (!rawAbiMode) SCANNER_SCALAR_DESCRIPTORS_BY_KIND[k]?.kotlinType?.let { "MutableList<$it>" } else null
+                    }
+                        ?: if (!rawAbiMode) {
+                            innerInspector
+                                .mapFieldTypeQuick(
+                                    rawAbiMode = false,
+                                    selfOwnerKt = selfOwnerKt,
+                                    insideExternBlock = insideExternBlock,
+                                    numericKinds = numericKinds,
+                                    subpkg = subpkg,
+                                )?.let { "List<$it>" }
+                        } else {
+                            null
+                        }
                 }
             }
         }

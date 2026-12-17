@@ -1888,14 +1888,28 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         return "if ($patHeader) $thenBlock$elseSuffix"
     }
     val savedParseTargetBeforeIf = currentExpectedParseTargetType
+    val savedNumericKindBeforeIf = currentExpectedNumericKind
     val jointIfResultTarget =
         if (savedParseTargetBeforeIf == null && expr.elseBranch != null && usesTaggedCoreResult()) {
             inferJointIfBranchResultType(expr, selfTypeName)
         } else {
             null
         }
+    val jointIfNumericKind =
+        if (savedParseTargetBeforeIf == null &&
+            expr.elseBranch != null &&
+            savedNumericKindBeforeIf == null &&
+            jointIfResultTarget == null
+        ) {
+            inferJointIfBranchNumericKind(expr, selfTypeName)
+        } else {
+            null
+        }
     if (jointIfResultTarget != null) {
         currentExpectedParseTargetType = jointIfResultTarget
+    }
+    if (jointIfNumericKind != null) {
+        currentExpectedNumericKind = jointIfNumericKind
     }
     return try {
         val condTextRaw = withNeutralConditionContext { renderExpr(cond, indent, selfTypeName) }
@@ -1939,7 +1953,45 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         "if ($condText) $thenText$elseSuffix"
     } finally {
         currentExpectedParseTargetType = savedParseTargetBeforeIf
+        currentExpectedNumericKind = savedNumericKindBeforeIf
     }
+}
+
+private fun isUnsuffixedIntTailExpr(expr: Expr): Boolean =
+    when (val u = unwrapExprParens(expr)) {
+        is Expr.Lit -> (u.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
+        is Expr.Unary ->
+            (u.op is UnOp.Neg || u.op is UnOp.NotOp) &&
+                ((unwrapExprParens(u.expr) as? Expr.Lit)?.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
+        else -> false
+    }
+
+private fun KotlinJ2KEmitter.inferJointIfBranchNumericKind(
+    expr: Expr.If,
+    selfTypeName: String?,
+): NumericKind? {
+    val branchTailExprs = mutableListOf<Expr>()
+    fun collectTails(e: Expr?) {
+        when (val u = e?.let(::unwrapParenOrGroupExpr)) {
+            is Expr.If -> {
+                collectBranchTailsFromBlock(u.thenBranch, branchTailExprs)
+                u.elseBranch?.expr?.let(::collectTails)
+            }
+            is Expr.BlockExpr -> collectBranchTailsFromBlock(u.block, branchTailExprs)
+            null -> {}
+            else -> branchTailExprs += u
+        }
+    }
+    collectTails(expr)
+    if (branchTailExprs.size < 2) return null
+    if (branchTailExprs.none(::isUnsuffixedIntTailExpr)) return null
+    val concreteKinds =
+        branchTailExprs
+            .filterNot(::isUnsuffixedIntTailExpr)
+            .map { tail -> inferExprNumericKind(tail, selfTypeName) ?: return null }
+            .distinct()
+    val onlyKind = concreteKinds.singleOrNull() ?: return null
+    return onlyKind.takeIf { it != NumericKind.I32 }
 }
 
 internal fun KotlinJ2KEmitter.inferJointIfBranchResultType(

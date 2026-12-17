@@ -321,7 +321,7 @@ internal fun KotlinJ2KEmitter.inferArrayElementNumericKind(expr: Expr, selfTypeN
 
 internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: String, selfTypeName: String?): String? =
     walkLocalAliasChain(containerTy, selfTypeName) { parsed ->
-        PrimitiveArrayTypeCatalog.elemType(parsed.nonNullText, kotlinF32TypeName())
+        PrimitiveArrayTypeCatalog.elemType(parsed.nonNullText, kotlinF32TypeName())?.let(::kotlinBuiltinTypeName)
             ?: rangeElement(parsed.nonNullText)
             ?: parsed
                 .takeIf { it.simpleName == "Vec" && it.typeArgs.isNotEmpty() }

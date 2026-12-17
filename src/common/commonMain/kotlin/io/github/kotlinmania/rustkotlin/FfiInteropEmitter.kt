@@ -1996,8 +1996,34 @@ internal class FfiInteropCollector(
                 } else {
                     profile.boolExpr
                 }
-            CAbiBridgeKind.F32 -> wrapScalarIfTransparent(profile.f32Expr)
-            CAbiBridgeKind.F64 -> wrapScalarIfTransparent(profile.f64Expr)
+            CAbiBridgeKind.F32 ->
+                wrapScalarIfTransparent(
+                    if (retNonNullNumeric != null && retNonNullNumeric != NumericKind.F32) {
+                        val recv =
+                            if (KotlinTokenWalker.hasNoTopLevelSpacesOrColons(profile.f32Expr)) {
+                                profile.f32Expr
+                            } else {
+                                "(${profile.f32Expr})"
+                            }
+                        "$recv.${conversionMethodForNumericKind(retNonNullNumeric)}()"
+                    } else {
+                        profile.f32Expr
+                    },
+                )
+            CAbiBridgeKind.F64 ->
+                wrapScalarIfTransparent(
+                    if (retNonNullNumeric != null && retNonNullNumeric != NumericKind.F64) {
+                        val recv =
+                            if (KotlinTokenWalker.hasNoTopLevelSpacesOrColons(profile.f64Expr)) {
+                                profile.f64Expr
+                            } else {
+                                "(${profile.f64Expr})"
+                            }
+                        "$recv.${conversionMethodForNumericKind(retNonNullNumeric)}()"
+                    } else {
+                        profile.f64Expr
+                    },
+                )
             CAbiBridgeKind.I8, CAbiBridgeKind.U8,
             CAbiBridgeKind.I16, CAbiBridgeKind.U16,
             CAbiBridgeKind.I32, CAbiBridgeKind.U32,

@@ -170,8 +170,26 @@ internal fun KotlinJ2KEmitter.arrayBehindPointer(expr: Expr, indent: String, sel
     val rendered = renderExpr(pointer, indent, selfTypeName)
     if (!rendered.endsWith(ARRAY_POINTER_CALL)) return null
     expressionTypes?.pointeeOf(pointer.receiver)?.let { pointee ->
+        val renderedPointeeElem = renderType(pointee.element, selfTypeName).trim()
+        val ktReceiverElem =
+            if (pointee.fields.isEmpty()) {
+                inferExprRenderedType(pointer.receiver, selfTypeName)?.trim()?.let { arrTy ->
+                    PrimitiveArrayTypeCatalog.elemType(arrTy, "Float").takeIf { arrTy in PRIMITIVE_ARRAY_TYPES }
+                        ?: arrTy.asKotlinRenderedType()?.singleArgOf("MutableList", "Array", "List")
+                }
+            } else {
+                null
+            }
+        val useKtCNumber =
+            ktReceiverElem != null &&
+                ktReceiverElem != renderedPointeeElem &&
+                cNumberNamed(ktReceiverElem) != null
         val resolvedElem =
-            resolveArrayPointerElementLayout(renderType(pointee.element, selfTypeName), pointee.element, selfTypeName)
+            if (useKtCNumber) {
+                resolveArrayPointerElementLayout(ktReceiverElem, null, selfTypeName)
+            } else {
+                resolveArrayPointerElementLayout(renderedPointeeElem, pointee.element, selfTypeName)
+            }
         if (resolvedElem == null && !pointee.isOfParameter) return null
         val elements = pointee.fields.joinToString("") { ".$it" }
         val place = if (elements.isEmpty()) rendered.removeSuffix(ARRAY_POINTER_CALL) else renderExpr(parseRustExpr("${pointer.receiver.toTokenStream()}$elements"), indent, selfTypeName)

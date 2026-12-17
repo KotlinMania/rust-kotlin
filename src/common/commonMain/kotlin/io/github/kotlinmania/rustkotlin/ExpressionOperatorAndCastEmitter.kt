@@ -967,7 +967,18 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 currentExpectedNumericKind = null
             }
             try {
-                "-${renderExpr(expr.expr, indent, selfTypeName)}"
+                val inner = renderExpr(expr.expr, indent, selfTypeName)
+                when {
+                    inner.endsWith(".toByte()") &&
+                        inner.removeSuffix(".toByte()").let { digits ->
+                            digits.isNotEmpty() && !digits.startsWith("-") && digits.all { it.isDigit() || it == '_' || it in "xXaAbBcCdDeEfF" }
+                        } -> "(-${inner.removeSuffix(".toByte()")}).toByte()"
+                    inner.endsWith(".toShort()") &&
+                        inner.removeSuffix(".toShort()").let { digits ->
+                            digits.isNotEmpty() && !digits.startsWith("-") && digits.all { it.isDigit() || it == '_' || it in "xXaAbBcCdDeEfF" }
+                        } -> "(-${inner.removeSuffix(".toShort()")}).toShort()"
+                    else -> "-$inner"
+                }
             } finally {
                 currentExpectedNumericKind = savedKind
             }

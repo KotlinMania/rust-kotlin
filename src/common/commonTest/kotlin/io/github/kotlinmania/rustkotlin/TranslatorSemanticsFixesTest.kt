@@ -566,4 +566,181 @@ class TranslatorSemanticsFixesTest {
         assertFalse("flags.clone()" in commonText, commonText)
         assertContains(jvmText, ".toCUint()")
     }
+
+    @Test
+    fun libcUnionsArraysTransparentWrappersFloatActualsShadowedTypesSyscallAndMinLiterals() {
+        val repo = KmPath(root, "libc-edge-fixes/libc-kotlin")
+        writeFile(
+            KmPath(repo, "gradle.properties"),
+            "project.group=io.github.kotlinmania\nproject.name=libc-kotlin\nproject.namespace=io.github.kotlinmania.libc\nproject.features=\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/libc/src/lib.rs"),
+            "mod primitives;\npub use primitives::*;\npub mod arch_a;\npub mod arch_b;\npub mod edge;\npub use edge::*;\n",
+        )
+        val primitivesRs = KmPath(repo, "tmp/libc/src/primitives.rs")
+        writeFile(
+            primitivesRs,
+            """
+            pub type c_char = i8;
+            pub type c_uchar = u8;
+            pub type c_short = i16;
+            pub type c_ushort = u16;
+            pub type c_int = i32;
+            pub type c_uint = u32;
+            pub type c_long = i64;
+            pub type c_ulong = u64;
+            pub type c_float = f32;
+            pub type c_double = f64;
+            pub type c_void = u8;
+            """.trimIndent() + "\n",
+        )
+        val archARs = KmPath(repo, "tmp/libc/src/arch_a.rs")
+        writeFile(
+            archARs,
+            """
+            use crate::*;
+            pub type nlink_t = u32;
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub struct ipc_perm {
+                pub uid: c_uint,
+            }
+            """.trimIndent() + "\n",
+        )
+        val archBRs = KmPath(repo, "tmp/libc/src/arch_b.rs")
+        writeFile(
+            archBRs,
+            """
+            use crate::*;
+            pub type nlink_t = u64;
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub struct ipc_perm {
+                pub uid: c_ulong,
+            }
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub struct shmid_ds {
+                pub perm: crate::arch_a::ipc_perm,
+                pub nlink: crate::arch_a::nlink_t,
+            }
+            """.trimIndent() + "\n",
+        )
+        val edgeRs = KmPath(repo, "tmp/libc/src/edge.rs")
+        writeFile(
+            edgeRs,
+            """
+            use crate::*;
+            pub type u_int = c_uint;
+            pub type char_buf = [c_char; 4];
+
+            pub const INT8_MIN: i8 = -128;
+            pub const INT16_MIN: i16 = -32768;
+
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub struct pargs {
+                pub ar_ref: u_int,
+            }
+
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub struct padded_struct {
+                pub bytes: [c_char; 4],
+                __pad: Padding<[c_char; 4]>,
+            }
+
+            pub const PADDED_INIT: padded_struct = padded_struct {
+                bytes: [0; 4],
+                __pad: Padding::uninit(),
+            };
+
+            pub const PADDED_LIST_INIT: padded_struct = padded_struct {
+                bytes: [0, 1, 2, 3],
+                __pad: Padding::uninit(),
+            };
+
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub struct matrix_chars {
+                pub grid: [[c_char; 2]; 2],
+                pub alias_buf: char_buf,
+            }
+
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub union sample_union {
+                pub raw_chars: [c_char; 4],
+                pub alias_chars: char_buf,
+            }
+
+            #[repr(C, align(4))]
+            #[derive(Copy, Clone)]
+            pub struct in6_addr {
+                pub s6_addr: [c_uchar; 16],
+            }
+
+            extern "C" {
+                pub fn c_atof(s: *const c_char) -> c_double;
+                pub fn c_strtof(s: *const c_char) -> c_float;
+                pub fn syscall(num: c_long, ...) -> c_long;
+            }
+
+            pub const SYS_CALL_NO: c_int = 102;
+
+            pub unsafe fn call_sys(fd: c_int) -> c_int {
+                let mut args = [fd as c_long];
+                syscall(SYS_CALL_NO as c_long, args[..].as_mut_ptr()) as c_int
+            }
+
+            pub fn branch_errno(err: c_int, ok: bool) -> c_int {
+                let ret = if !ok { err } else { 0 };
+                ret
+            }
+            """.trimIndent() + "\n",
+        )
+        runSingleFileCommand(
+            args = arrayOf("--force", primitivesRs.toString(), archARs.toString(), archBRs.toString(), edgeRs.toString(), "-o", repo.toString()),
+            report = {},
+        )
+        val archBKt = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/libc/archb/ArchB.kt"))
+        val edgeKt = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/libc/edge/Edge.kt"))
+        val jvmActuals =
+            listKotlinFilesUnder(KmPath(repo, "src/jvm/jvmMain").toString())
+                .joinToString("\n") { readKmFileText(KmPath(it)) }
+
+        // Qualified external struct & typealias use archA, not current archB
+        assertContains(archBKt, "io.github.kotlinmania.libc.archa.IpcPerm.typeLayout()")
+        assertContains(archBKt, "(PrimitiveLayouts.U32).readNative")
+
+        // Negative byte/short min literals keep parens
+        assertContains(edgeKt, "(-128).toByte()")
+        assertContains(edgeKt, "(-32768).toShort()")
+
+        // Shadowed UInt (= CUint) uses PrimitiveLayouts.C_UINT
+        assertContains(edgeKt, "(PrimitiveLayouts.C_UINT).readNative")
+
+        // Padding::uninit, [0; 4], [0, 1, 2, 3] for MutableList<CChar>
+        assertContains(edgeKt, "pad = mutableListOf()")
+        assertContains(edgeKt, "MutableList(4)")
+        assertContains(edgeKt, "mutableListOf(0.toCChar()")
+
+        // 2D list, alias list, union list readNative
+        assertContains(edgeKt, ".map { it.toMutableList() }")
+        assertContains(edgeKt, "toMutableList()")
+
+        // Transparent array wrapper wraps fixedListTypeLayout in TransparentTypeLayout
+        assertContains(edgeKt, "TransparentTypeLayout<MutableList<CUchar>, List<CUchar>>(fixedListTypeLayout(")
+
+        // syscall arg0 as CLong and MutableList<CLong> readback uses PrimitiveLayouts.C_LONG
+        assertContains(edgeKt, "PrimitiveLayouts.C_LONG.readNative")
+
+        // if/else branch joint CInt numeric kind
+        assertContains(edgeKt, "0.toCInt()")
+
+        // FFI actuals wrap CDouble / CFloat
+        assertContains(jvmActuals, ".toCDouble()")
+        assertContains(jvmActuals, ".toCFloat()")
+    }
 }
