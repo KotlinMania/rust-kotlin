@@ -152,8 +152,10 @@ class Wave4KanbanTranspilerFixesTest {
         val kt = renderSingleKotlinFile(swarSource).text
         assertContains(kt, "end.sub(USIZE_BYTES, PrimitiveLayouts.U8).cast().read(PrimitiveLayouts.USIZE)")
         assertContains(kt, "ptr.add(1u.toUsize(), PrimitiveLayouts.ISIZE).readUnaligned(PrimitiveLayouts.ISIZE)")
-        assertContains(kt, "(PrimitiveLayouts.USIZE).readNative(addr)")
-        assertContains(kt, "(PrimitiveLayouts.ISIZE).readNative(addr + 8L)")
+        assertContains(kt, "FieldSpec(\"pos\", PrimitiveLayouts.USIZE.sizeBytes, PrimitiveLayouts.USIZE.alignBytes)")
+        assertContains(kt, "FieldSpec(\"delta\", PrimitiveLayouts.ISIZE.sizeBytes, PrimitiveLayouts.ISIZE.alignBytes)")
+        assertContains(kt, "(PrimitiveLayouts.USIZE).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"pos\"))")
+        assertContains(kt, "(PrimitiveLayouts.ISIZE).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"delta\"))")
         assertFalse(kt.contains("USIZE64"), "Expected 32-bit Int usize lowering to use USIZE32, not USIZE64:\n$kt")
         assertFalse(kt.contains("ISIZE64"), "Expected 32-bit Int isize lowering to use ISIZE32, not ISIZE64:\n$kt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "SwarWord.kt")

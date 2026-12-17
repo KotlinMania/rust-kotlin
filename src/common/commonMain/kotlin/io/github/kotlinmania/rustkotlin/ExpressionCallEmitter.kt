@@ -3873,6 +3873,18 @@ internal class CallLoweringContext(
         val erasedPtrNoTypeArgCall =
             rewrittenTraitElemCallee == null &&
                 nonZeroTail in setOf("NonNull.newUnchecked", "NonNull.new", "AtomicPtr.new", "Unique.newUnchecked", "Unique.new")
+        val atomicOwner = nonZeroTail.substringBefore('.')
+        if (!emitter.headerContext.rawAbiMode &&
+            rewrittenTraitElemCallee == null &&
+            nonZeroTail.substringAfter('.') == "new" &&
+            atomicOwner in STDLIB_ATOMIC_COMPANION_NEW_OWNERS &&
+            atomicOwner !in emitter.inspector.declaredTypeNames
+        ) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            if (emitter.headerContext.packageName != "$coreNs.sync.atomic") {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.sync.atomic.new")
+            }
+        }
         val callExpr =
             when {
                 rewrittenTraitElemCallee != null -> "$rewrittenTraitElemCallee($fullArgs)"
@@ -5547,6 +5559,93 @@ private object MemReplaceCallRule : CalleeDispatchRule() {
     }
 }
 
+private object MemSwapCallRule : CalleeDispatchRule() {
+    private data class SwapPlace(
+        val prep: String?,
+        val readExpr: String,
+        val writeExpr: (String) -> String,
+    )
+
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        if (ctx.nonUnitArgs.size != 2) return null
+        val emitter = ctx.emitter
+        val segs =
+            ctx.plainFuncPath
+                ?.takeIf { it.qself == null }
+                ?.path
+                ?.segments
+                ?.toList()
+                .orEmpty()
+        if (segs.lastOrNull()?.cleanIdent() != "swap") return null
+        val importedPkg = emitter.importedSimpleNameToPkg["swap"]
+        val resolvedBinding = emitter.scopeBuilder.resolveModuleBinding("swap")?.importedPath
+        val isMemSwap =
+            (segs.size >= 2 && segs[segs.lastIndex - 1].cleanIdent() == "mem") ||
+                (
+                    segs.size == 1 &&
+                        ctx.calleeBase == "swap" &&
+                        (
+                            importedPkg?.let { it.endsWith(".core.mem") || it.endsWith(".mem") || it == "mem" } == true ||
+                                resolvedBinding?.let { it.endsWith(".mem.swap") || it == "mem.swap" } == true ||
+                                emitter.extraTypePathImports.any { it.endsWith(".core.mem.swap") || it.endsWith(".mem.swap") } ||
+                                emitter.headerContext.packageName?.endsWith(".core.mem") == true
+                        )
+                )
+        if (!isMemSwap) return null
+
+        fun resolveSwapPlace(rawArg: Expr, slotIdx: Int): SwapPlace? {
+            val unwrapped = emitter.unwrapParenOrGroupExpr(rawArg)
+            val unwrappedTy = emitter.inferExprRenderedType(unwrapped, ctx.selfTypeName)
+            if (mutableReferencePointeeType(unwrappedTy) != null) {
+                val renderedRef = emitter.renderExpr(unwrapped, ctx.indent, ctx.selfTypeName)
+                val isSimpleRef = renderedRef.all { it.isLetterOrDigit() || it == '_' || it == '.' }
+                return if (isSimpleRef) {
+                    SwapPlace(null, "$renderedRef.read()", { v -> "$renderedRef.write($v)" })
+                } else {
+                    val refVar = "swapRef${emitter.closureLabelCounter++}_$slotIdx"
+                    SwapPlace("val $refVar = $renderedRef", "$refVar.read()", { v -> "$refVar.write($v)" })
+                }
+            }
+            val refExpr = unwrapped as? Expr.Reference ?: return null
+            if (refExpr.mutability == null) return null
+            val target = emitter.unwrapParenOrGroupExpr(refExpr.expr)
+            if (target is Expr.Unary && target.op is UnOp.Deref) {
+                val innerTy = emitter.inferExprRenderedType(target.expr, ctx.selfTypeName)
+                if (mutableReferencePointeeType(innerTy) != null) {
+                    val renderedRef = emitter.renderExpr(target.expr, ctx.indent, ctx.selfTypeName)
+                    val isSimpleRef = renderedRef.all { it.isLetterOrDigit() || it == '_' || it == '.' }
+                    return if (isSimpleRef) {
+                        SwapPlace(null, "$renderedRef.read()", { v -> "$renderedRef.write($v)" })
+                    } else {
+                        val refVar = "swapRef${emitter.closureLabelCounter++}_$slotIdx"
+                        SwapPlace("val $refVar = $renderedRef", "$refVar.read()", { v -> "$refVar.write($v)" })
+                    }
+                }
+                return null
+            }
+            val isSimpleAssignablePlace =
+                target is Expr.Path ||
+                    (
+                        target is Expr.Field &&
+                            emitter.unwrapParenOrGroupExpr(target.base).let { b ->
+                                b is Expr.Path || b is Expr.Field
+                            }
+                    )
+            if (!isSimpleAssignablePlace) return null
+            val renderedPlace = emitter.renderExpr(target, ctx.indent, ctx.selfTypeName)
+            if (renderedPlace.startsWith("MutRef(") || renderedPlace.startsWith("RustMutableReference(")) return null
+            return SwapPlace(null, renderedPlace, { v -> "$renderedPlace = $v" })
+        }
+
+        val left = resolveSwapPlace(ctx.nonUnitArgs[0], 0) ?: return null
+        val right = resolveSwapPlace(ctx.nonUnitArgs[1], 1) ?: return null
+        val tmp = "swapTmp${emitter.closureLabelCounter++}"
+        val preps = listOfNotNull(left.prep, right.prep).joinToString("; ")
+        val prepPrefix = if (preps.isEmpty()) "" else "$preps; "
+        return "run { ${prepPrefix}val $tmp = ${left.readExpr}; ${left.writeExpr(right.readExpr)}; ${right.writeExpr(tmp)} }"
+    }
+}
+
 private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
     override fun tryRender(ctx: CallLoweringContext): String? {
         val emitter = ctx.emitter
@@ -5731,6 +5830,13 @@ private fun tryRenderDeclarativeCalleeRules(
             "fmtTraitMethodStrArg0" -> isFmtTraitMethodCallee(calleeBase) && checkGuard("strArg0") && checkGuard("fmtArg1StringBuilder")
             "fmtTraitMethod" -> isFmtTraitMethodCallee(calleeBase) && checkGuard("fmtArg1StringBuilder")
             "notPtrFromRawParts" -> ctx.rawFuncPathSegs.takeLast(2) !in setOf(listOf("ptr", "from_raw_parts"), listOf("ptr", "from_raw_parts_mut"))
+            "isStdIterCall" ->
+                ctx.rawFuncPathSegs.getOrNull(ctx.rawFuncPathSegs.size - 2)?.let { modSeg ->
+                    modSeg == "iter" && modSeg !in emitter.inspector.localInlineModuleNames
+                } ?: (
+                    ctx.rawFuncPathSegs.size == 1 &&
+                        emitter.isBareStdlibFunctionInScope(ctx.rawFuncPathSegs[0], setOf(".iter"))
+                )
             else -> throw IllegalArgumentException("Unknown calleeGuard '$guard'")
         }
 
@@ -6317,11 +6423,30 @@ private object StdFromNumericCallRule : CalleeDispatchRule() {
     }
 }
 
+private val STDLIB_ATOMIC_COMPANION_NEW_OWNERS: Set<String> =
+    setOf(
+        "AtomicBool",
+        "AtomicI8",
+        "AtomicU8",
+        "AtomicI16",
+        "AtomicU16",
+        "AtomicI32",
+        "AtomicU32",
+        "AtomicI64",
+        "AtomicU64",
+        "AtomicI128",
+        "AtomicU128",
+        "AtomicIsize",
+        "AtomicUsize",
+        "AtomicPtr",
+    )
+
 private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
     listOf(
         DefaultTraitCallRule,
         MemTakeCallRule,
         MemReplaceCallRule,
+        MemSwapCallRule,
         TransparentBoxNewCallRule,
         RustManuallyDropCallRule,
         PrimitiveCmpMinMaxCallRule,

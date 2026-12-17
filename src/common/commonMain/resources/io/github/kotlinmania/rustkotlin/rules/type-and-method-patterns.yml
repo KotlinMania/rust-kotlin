@@ -736,8 +736,8 @@ calleePatternRules:
   - { match: "BTreeSet.new", matchOnBase: false, arity: 0, unlessCrateTypes: "BTreeSet", imports: ["io.github.kotlinmania.btree.BTreeSet"], replace: "BTreeSet.new{turbofish}()" }
   - { match: "HashMap.new HashMap.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashMap", replace: "mutableMapOf{turbofish}()" }
   - { match: "HashSet.new HashSet.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashSet", replace: "mutableSetOf{turbofish}()" }
-  - { match: "empty iter.empty", matchOnBase: false, arity: 0, unlessTopSignatures: "empty", replace: "ArrayDeque()" }
-  - { match: "once", matchSuffix: "iter.once", arity: 1, unlessTopSignatures: "once", unlessDeclaredTopFns: "once", replace: "listOf{turbofish}({arg0})" }
+  - { match: "empty iter.empty", matchOnBase: false, arity: 0, calleeGuard: "isStdIterCall", unlessTopSignatures: "empty", replace: "ArrayDeque()" }
+  - { match: "once", matchSuffix: "iter.once", arity: 1, calleeGuard: "isStdIterCall", unlessTopSignatures: "once", unlessDeclaredTopFns: "once", replace: "listOf{turbofish}({arg0})" }
   - { match: "min cmp.min", matchOnBase: false, arity: 2, unlessDeclaredTopFns: "min", imports: ["{coreNs}.cmp.min"], replace: "min({arg0}, {arg1})" }
   - { match: "max cmp.max", matchOnBase: false, arity: 2, unlessDeclaredTopFns: "max", imports: ["{coreNs}.cmp.max"], replace: "max({arg0}, {arg1})" }
 
@@ -921,8 +921,8 @@ strPrimitiveParseMethods:
   UInt: "toUIntOrNull()"
   Long: "toLongOrNull()"
   ULong: "toULongOrNull()"
-  Isize: "toLongOrNull()?.toIsize()"
-  Usize: "toULongOrNull()?.toUsize()"
+  Isize: "toLongOrNull()?.takeIf { it in Isize.MIN.toLong()..Isize.MAX.toLong() }?.toIsize()"
+  Usize: "toULongOrNull()?.takeIf { it <= Usize.MAX.toULong() }?.toUsize()"
   Float: "toFloatOrNull()"
   kotlin.Float: "toFloatOrNull()"
   Double: "toDoubleOrNull()"

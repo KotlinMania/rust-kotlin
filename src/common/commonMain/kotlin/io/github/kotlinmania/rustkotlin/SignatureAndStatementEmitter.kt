@@ -7122,6 +7122,28 @@ private class IdentReassignmentScanner(
         }
         super.visitExprMatch(e)
     }
+
+    override fun visitExprCall(e: Expr.Call) {
+        if (matched) return
+        val path = (emitter.unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.takeIf { it.qself == null }
+        val leaf = path?.path?.lastCleanIdent()
+        val isScalarMutRefBorrow =
+            e.args.toList().any { arg ->
+                val unwrapped = emitter.unwrapParenOrGroupExpr(arg) as? Expr.Reference ?: return@any false
+                if (unwrapped.mutability == null || emitter.singlePlainPathCleanIdent(unwrapped.expr) != targetRawIdent) {
+                    return@any false
+                }
+                if (leaf in setOf("swap", "replace", "take")) return@any true
+                val kt = emitter.scopeBuilder.resolveLocalKotlinName(targetRawIdent)
+                val ty = kt?.let { emitter.currentTypedLocals[it] }
+                ty != null && emitter.resolveNumericKind(ty.removeSuffix("?").trim()) != null
+            }
+        if (isScalarMutRefBorrow) {
+            markMatched()
+            return
+        }
+        super.visitExprCall(e)
+    }
 }
 
 private class BindingSetMutationScanner(

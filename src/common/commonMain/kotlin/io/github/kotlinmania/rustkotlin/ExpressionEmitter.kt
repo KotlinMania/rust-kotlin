@@ -2031,6 +2031,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                 val prevFnParamPointerKinds = currentFunctionParamPointerKinds
                 val savedClosureLocalFnRaws = mutableListOf<String>()
                 val closureLocalBlockItems = mutableListOf<Item>()
+                val hoistedClosureStatics = linkedSetOf<Item.Static>()
                 for (stmt in stmts) {
                     val stmtItem = (stmt as? Stmt.ItemStmt)?.item ?: continue
                     if (itemHasDocOnlyCfg(stmtItem)) continue
@@ -2044,17 +2045,6 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                             }
                         }
                         is Item.ForeignMod -> registerForeignParams(stmtItem, selfTypeName)
-                        is Item.Static -> {
-                            val rawStatic = stmtItem.ident.toString().removePrefix("r#")
-                            if (rawStatic != "_") {
-                                val ktStatic = rustConstIdentToKotlin(rawStatic)
-                                val renderedTy = renderType(stmtItem.ty, selfTypeName)
-                                if (renderedTy.isNotEmpty()) {
-                                    currentTypedLocals = currentTypedLocals + (ktStatic to renderedTy)
-                                    currentBlockStaticConstTypedLocals = currentBlockStaticConstTypedLocals + (ktStatic to renderedTy)
-                                }
-                            }
-                        }
                         is Item.Const -> {
                             val rawConst = stmtItem.ident.toString().removePrefix("r#")
                             if (rawConst != "_") {
@@ -2072,12 +2062,40 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                 if (closureLocalBlockItems.isNotEmpty()) {
                     activeLocalBlockItems = prevActiveLocalBlockItems + closureLocalBlockItems
                 }
+                val closureLocalStatics = closureLocalBlockItems.filterIsInstance<Item.Static>()
+                if (closureLocalStatics.isNotEmpty()) {
+                    val unhoistable = collectUnhoistableLocalIdents(activeLocalBlockItems).toMutableSet()
+                    for (stmtItem in closureLocalStatics) {
+                        val rawStatic = stmtItem.ident.toString().removePrefix("r#")
+                        if (rawStatic == "_") continue
+                        val hoisted = tryHoistLocalStaticItem(stmtItem, unhoistable)
+                        if (hoisted != null) {
+                            val (hoistedKt, renderedTy) = hoisted
+                            hoistedClosureStatics += stmtItem
+                            val boundKt = scopeBuilder.bindLocal(rawStatic, hoistedKt, stmtItem.ident.span()).kotlinName
+                            currentTypedLocals = currentTypedLocals + (boundKt to renderedTy)
+                            currentBlockStaticConstTypedLocals = currentBlockStaticConstTypedLocals + (boundKt to renderedTy)
+                        } else {
+                            val ktStatic = rustConstIdentToKotlin(rawStatic)
+                            unhoistable += ktStatic
+                            val renderedTy = renderType(stmtItem.ty, selfTypeName)
+                            if (renderedTy.isNotEmpty()) {
+                                currentTypedLocals = currentTypedLocals + (ktStatic to renderedTy)
+                                currentBlockStaticConstTypedLocals = currentBlockStaticConstTypedLocals + (ktStatic to renderedTy)
+                            }
+                        }
+                    }
+                }
                 try {
                     if (stmts.isEmpty() && hoistedDestructurings.isEmpty()) {
                         ""
                     } else {
                         val renderedStmts =
-                            stmts.mapIndexed { stmtIdx, stmt ->
+                            stmts.mapIndexedNotNull { stmtIdx, stmt ->
+                                val itemInStmt = (stmt as? Stmt.ItemStmt)?.item
+                                if (itemInStmt is Item.Static && itemInStmt in hoistedClosureStatics) {
+                                    return@mapIndexedNotNull null
+                                }
                                 val isLastValueExpr =
                                     stmtIdx == stmts.lastIndex &&
                                         stmt is Stmt.ExprStmt &&

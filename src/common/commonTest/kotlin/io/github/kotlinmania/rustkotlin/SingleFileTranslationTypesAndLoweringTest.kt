@@ -435,9 +435,10 @@ class SingleFileTranslationTypesAndLoweringTest {
                     finalClasses = true,
                 ),
             ).text
-        assertContains(kt, "PrimitiveLayouts.USIZE).readNative(addr)")
-        assertContains(kt, "PrimitiveArrayLayouts.uByteArray(8)).readNative(addr + 8L)")
-        assertContains(kt, ".writeNative(addr + 8L, value.name)")
+        assertContains(kt, "FieldSpec(\"len\", PrimitiveLayouts.USIZE.sizeBytes, PrimitiveLayouts.USIZE.alignBytes)")
+        assertContains(kt, "(PrimitiveLayouts.USIZE).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"len\"))")
+        assertContains(kt, "(PrimitiveArrayLayouts.uByteArray(8)).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"name\"))")
+        assertContains(kt, ".writeNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"name\"), value.name)")
         assertContains(kt, "public val TYPE_LAYOUT: StructTypeLayout<SmallBuf> =")
         assertContains(kt, "StructLayout.compute(")
         assertContains(kt, "HugeProc().apply {")
@@ -1082,7 +1083,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertFalse(kt.contains("?: ."), "or_else(top_level_fn) should not emit stray dot:\n$kt")
         assertContains(kt, "?: fallbackFn()")
         assertFalse(kt.contains("::parse<"), "Callable reference must not carry type args:\n$kt")
-        assertContains(kt, ".toULongOrNull()?.toUsize()")
+        assertContains(kt, ".toULongOrNull()?.takeIf { it <= Usize.MAX.toULong() }?.toUsize()")
         assertFalse(kt.contains("0b11111111.0f"), "Binary int coerced to Float must not get .0f suffix:\n$kt")
         assertFalse(kt.contains("0xFF.0"), "Hex int coerced to Float/Double must not get .0/.0f suffix:\n$kt")
         assertContains(kt, "(0xFF).toFloat()")

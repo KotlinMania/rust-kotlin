@@ -336,6 +336,7 @@ private class BlockEmissionScope(
     private val prevBlockLocalFnReturnSynTypes = linkedMapOf<String, SynType?>()
     private val prevBlockLocalTypeAliases = linkedMapOf<String, SynType?>()
     private val savedBlockLocalExternFnNames = linkedSetOf<String>()
+    private val hoistedLocalStatics = linkedSetOf<Item.Static>()
 
     private fun recordLocalCallableReturn(cleanRaw: String, ktName: String, retTy: SynType) {
         val map = emitter.inspector.topLevelFnReturnSynTypes
@@ -459,19 +460,33 @@ private class BlockEmissionScope(
                         }
                     }
                 }
-                is Item.Static -> {
-                    val rawStatic = stmtItem.ident.toString().removePrefix("r#")
-                    if (rawStatic != "_") {
-                        val ktStatic = rustConstIdentToKotlin(rawStatic)
-                        val boundKt = emitter.scopeBuilder.bindLocal(rawStatic, ktStatic, stmtItem.ident.span()).kotlinName
-                        val renderedTy = emitter.renderType(stmtItem.ty, selfTypeName)
-                        if (renderedTy.isNotEmpty()) {
-                            emitter.currentTypedLocals = emitter.currentTypedLocals + (boundKt to renderedTy)
-                            emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (boundKt to renderedTy)
-                        }
+                is Item.Static -> {}
+                else -> {}
+            }
+        }
+        val localStaticItems = localScopeItems.filterIsInstance<Item.Static>().filter { !itemHasDocOnlyCfg(it) }
+        if (localStaticItems.isNotEmpty()) {
+            val unhoistable = emitter.collectUnhoistableLocalIdents(emitter.activeLocalBlockItems).toMutableSet()
+            for (stmtItem in localStaticItems) {
+                val rawStatic = stmtItem.ident.toString().removePrefix("r#")
+                if (rawStatic == "_") continue
+                val hoisted = emitter.tryHoistLocalStaticItem(stmtItem, unhoistable)
+                if (hoisted != null) {
+                    val (hoistedKt, renderedTy) = hoisted
+                    hoistedLocalStatics += stmtItem
+                    val boundKt = emitter.scopeBuilder.bindLocal(rawStatic, hoistedKt, stmtItem.ident.span()).kotlinName
+                    emitter.currentTypedLocals = emitter.currentTypedLocals + (boundKt to renderedTy)
+                    emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (boundKt to renderedTy)
+                } else {
+                    val ktStatic = rustConstIdentToKotlin(rawStatic)
+                    val boundKt = emitter.scopeBuilder.bindLocal(rawStatic, ktStatic, stmtItem.ident.span()).kotlinName
+                    unhoistable += boundKt
+                    val renderedTy = emitter.renderType(stmtItem.ty, selfTypeName)
+                    if (renderedTy.isNotEmpty()) {
+                        emitter.currentTypedLocals = emitter.currentTypedLocals + (boundKt to renderedTy)
+                        emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (boundKt to renderedTy)
                     }
                 }
-                else -> {}
             }
         }
         if (blockLocalForeignRenames.isNotEmpty()) {
@@ -498,6 +513,7 @@ private class BlockEmissionScope(
         for (stmt in stmts) {
             val itemInStmt = (stmt as? Stmt.ItemStmt)?.item ?: continue
             if (itemHasDocOnlyCfg(itemInStmt) || itemInStmt is Item.Use) continue
+            if (itemInStmt is Item.Static && itemInStmt in hoistedLocalStatics) continue
             if (itemInStmt is Item.Impl && emitter.extractAttachableDirectOwnerTypeName(itemInStmt, localScopeItems) in localAttachableNames) {
                 continue
             }
@@ -2949,6 +2965,10 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         }
     if (diverge == null) rhs = copyBoundValue(initExpr, rhs, isMutablePattern(pat), remainingStmts, selfTypeName)
     val arrayPointee = arrayBehindPointer(initExpr, indent, selfTypeName) ?: arrayBehindPointerLocal(initExpr)
+    if (diverge == null && arrayPointee != null && arrayPointee.needsStackFrameAlloc && arrayPointee.layout != null && rhs.endsWith(".asMutPtr()")) {
+        currentBlockUsesStackFrame = true
+        rhs = "stackFrame.allocSlice(${arrayPointee.layout}, ${arrayPointee.text}.size) { ${arrayPointee.text}[it] }.asMutPtr()"
+    }
     val arrayPart = if (diverge == null) mutableArrayPart(initExpr, indent, selfTypeName) else null
     if (arrayPart != null) rhs = arrayPart.value
     val preBindInitType = arrayPart?.type ?: forcedRangeStructType ?: if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null

@@ -48,7 +48,13 @@ internal fun renderRustFormatStringToKotlin(
             }
             is FormatToken.Capture -> {
                 val selector = token.capture.substringBefore(':').trim()
-                val spec = token.capture.substringAfter(':', "").trim()
+                val rawSpec = token.capture.substringAfter(':', "")
+                val spec =
+                    if (rawSpec.length >= 2 && rawSpec[0] == ' ' && rawSpec[1] in setOf('<', '>', '^')) {
+                        rawSpec.trimEnd()
+                    } else {
+                        rawSpec.trim()
+                    }
                 val written = withSpec(selector.ifEmpty { nextAutoIndex.toString() }, spec)
                 val resolvedExpr =
                     when {

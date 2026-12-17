@@ -293,7 +293,17 @@ private class MacroInvocationContext(
                 withSpec = { selector, spec ->
                     IntegerFormat.of(spec)?.let { format ->
                         (values[selector]?.let(::parse) ?: parseRustExpr(selector).takeIf { selector.toIntOrNull() == null })?.let { value ->
-                            emitter.inferExprRenderedType(value, selfTypeName)?.let { type ->
+                            val inferredType =
+                                emitter.inferExprRenderedType(value, selfTypeName)
+                                    ?: emitter.inferExprNumericKind(value, selfTypeName)?.let(emitter::numericKindToPureTypeName)
+                                    ?: run {
+                                        val core = emitter.unwrapParenOrGroupExpr(value)
+                                        val intCore =
+                                            (core as? Expr.Unary)?.takeIf { it.op is UnOp.Neg }?.expr?.let(emitter::unwrapParenOrGroupExpr)
+                                                ?: core
+                                        if ((intCore as? Expr.Lit)?.lit is Lit.Int) "Int" else null
+                                    }
+                            inferredType?.let { type ->
                                 format.textOf(emitter.atomicRecvExpr(value, emitter.renderExpr(value, indent, selfTypeName)), type)
                             }
                         }
@@ -3499,6 +3509,17 @@ private class ExprPathResolutionEmitter(
         if ((cleanPrev == "str" || cleanPrev == "String") && baseMethodKt == "parse") {
             val strParseMethod = typeArgContent?.let { STR_PRIMITIVE_PARSE_METHODS[it] }
             if (strParseMethod != null) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                when (typeArgContent) {
+                    "Usize" -> {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.Usize")
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.toUsize")
+                    }
+                    "Isize" -> {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.Isize")
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.toIsize")
+                    }
+                }
                 val res = emitter.sourceResultName()
                 return "{ (it.$strParseMethod?.let { v -> $res.Ok(v) } ?: $res.Err(\"failed to parse $typeArgContent\")) }"
             }

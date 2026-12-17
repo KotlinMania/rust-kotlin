@@ -571,19 +571,63 @@ internal fun KotlinJ2KEmitter.renderItemConst(
     val rawIdent = item.ident.toString()
     if (rawIdent == "_") {
         val expr = item.expr
+        val renderedTy = renderType(item.ty, selfTypeName = null).ifBlank { "Unit" }
         if (expr is Expr.BlockExpr) {
             val blockStmts = expr.block.stmts
-            return blockStmts
-                .mapNotNull { stmt ->
+            val itemParts =
+                blockStmts.mapNotNull { stmt ->
                     if (stmt is Stmt.ItemStmt) {
                         val rendered = renderItem(stmt.item, indent, emptyMap(), isLocalItem = isLocalItem, scopeSignatures = scopeSignatures)
                         rendered.takeIf { it.isNotBlank() }
                     } else {
                         null
                     }
-                }.joinToString("\n\n")
+                }
+            val nonItemStmts = blockStmts.filter { it !is Stmt.ItemStmt }
+            val nonItemRendered =
+                if (nonItemStmts.isNotEmpty()) {
+                    val innerIndent = if (isLocalItem) indent else "$indent    "
+                    nonItemStmts.mapNotNull { stmt ->
+                        renderStmt(stmt, indent = innerIndent, selfTypeName = null, isTailReturn = false).takeIf { it.isNotBlank() }
+                    }
+                } else {
+                    emptyList()
+                }
+            val nonItemPart =
+                if (nonItemRendered.isEmpty()) {
+                    null
+                } else if (isLocalItem) {
+                    nonItemRendered.joinToString("\n")
+                } else {
+                    val start = item.ident.span().start()
+                    val checkName = disambiguateName("constCheckL${start.line}C${start.column}", scopeSignatures)
+                    val bodyLines = nonItemRendered.joinToString("\n")
+                    "${indent}private val $checkName: $renderedTy =\n$indent    run {\n$bodyLines\n$indent    }"
+                }
+            return (itemParts + listOfNotNull(nonItemPart)).joinToString("\n\n")
         }
-        return ""
+        if (unwrapParenOrGroupExpr(expr).let { it is Expr.Tuple && it.elems.isEmpty() }) {
+            return ""
+        }
+        val numKind = resolveNumericKind(renderedTy)
+        val prevParseTarget = currentExpectedParseTargetType
+        currentExpectedParseTargetType = renderedTy
+        scopeBuilder.enterDef()
+        val renderedExpr =
+            try {
+                renderTypedNumericInitializer(expr, numKind, indent, selfTypeName = null).trim()
+            } finally {
+                scopeBuilder.exitDef()
+                currentExpectedParseTargetType = prevParseTarget
+            }
+        if (renderedExpr.isBlank() || renderedExpr == "Unit") return ""
+        return if (isLocalItem) {
+            "$indent$renderedExpr"
+        } else {
+            val start = item.ident.span().start()
+            val checkName = disambiguateName("constCheckL${start.line}C${start.column}", scopeSignatures)
+            "${indent}private val $checkName: $renderedTy = $renderedExpr"
+        }
     }
     return renderConstOrStaticItem(
         leadingTrivia = renderLeadingTrivia(item, indent),
@@ -598,6 +642,95 @@ internal fun KotlinJ2KEmitter.renderItemConst(
         isLocalItem = isLocalItem,
         isConstItem = true,
     )
+}
+
+internal fun KotlinJ2KEmitter.collectUnhoistableLocalIdents(
+    localItems: Collection<Item>,
+    extraExcludedIdents: Set<String> = emptySet(),
+): Set<String> {
+    val out = linkedSetOf<String>()
+    out.addAll(activeTypeParamNames)
+    out.addAll(extraExcludedIdents)
+    for (localName in currentTypedLocals.keys) {
+        if (localName !in currentBlockStaticConstTypedLocals && localName !in inspector.declaredConstNames.values) {
+            out += localName
+        }
+    }
+    for (item in localItems) {
+        when (item) {
+            is Item.Struct -> out += rustTypeIdentToKotlin(item.ident.toString())
+            is Item.Enum -> out += rustTypeIdentToKotlin(item.ident.toString())
+            is Item.Union -> out += rustTypeIdentToKotlin(item.ident.toString())
+            is Item.ItemType -> out += rustTypeIdentToKotlin(item.ident.toString())
+            is Item.Fn -> out += rustFunctionIdentToKotlin(item.sig.ident.toString())
+            is Item.Const -> {
+                val raw = item.ident.toString().removePrefix("r#")
+                if (raw != "_") out += rustConstIdentToKotlin(raw)
+            }
+            else -> {}
+        }
+    }
+    return out
+}
+
+internal fun KotlinJ2KEmitter.tryHoistLocalStaticItem(
+    item: Item.Static,
+    unhoistableLocalIdents: Set<String>,
+): Pair<String, String>? {
+    val rawIdent = item.ident.toString()
+    val cleanRaw = rawIdent.removePrefix("r#")
+    if (cleanRaw == "_") return null
+    val renderedTy = renderType(item.ty, selfTypeName = null)
+    if (renderedTy.isBlank()) return null
+    val numKind = resolveNumericKind(renderedTy)
+    val prevParseTarget = currentExpectedParseTargetType
+    currentExpectedParseTargetType = renderedTy
+    scopeBuilder.enterDef()
+    val initExpr =
+        try {
+            renderTypedNumericInitializer(item.expr, numKind, indent = "", selfTypeName = null)
+        } finally {
+            scopeBuilder.exitDef()
+            currentExpectedParseTargetType = prevParseTarget
+        }
+    val usedIdents = KotlinTokenWalker("$renderedTy\n$initExpr").collectFilteredIdentifiers()
+    if (usedIdents.any { it in unhoistableLocalIdents }) return null
+    val baseName = rustConstIdentToKotlin(rawIdent)
+    val reservedTopLevel =
+        buildSet {
+            addAll(inspector.declaredConstNames.values)
+            addAll(inspector.declaredTypeNames)
+            addAll(synthesizedSamDeclarations.keys)
+        }
+    val ktName =
+        if (baseName !in reservedTopLevel && (topLevelSignatureCounts[baseName] ?: 0) == 0) {
+            topLevelSignatureCounts[baseName] = 1
+            baseName
+        } else {
+            val start = item.ident.span().start()
+            var candidate = "${baseName}L${start.line}C${start.column}"
+            while (candidate in reservedTopLevel || (topLevelSignatureCounts[candidate] ?: 0) > 0) {
+                candidate = disambiguateName(candidate, topLevelSignatureCounts)
+            }
+            topLevelSignatureCounts[candidate] = 1
+            candidate
+        }
+    val declKeyword = if (item.mutability is StaticMutability.Mut) "var " else "val "
+    val declText =
+        KotlinDeclarationEmitter(baseIndent = "")
+            .emitPropertyOrConst(
+                leadingHeader = renderLeadingTrivia(item, "") + renderKDocFromAttributes(item.attrs, ""),
+                visibilityPrefix = "private ",
+                declKeyword = declKeyword,
+                name = ktName,
+                typeText = renderedTy,
+                initializerExpr = initExpr,
+                multilineBatchIndent = headerContext.isBatchCrateOutput,
+                useComputedGetter = false,
+                isLazy = declKeyword == "val " && renderedTy != "Unit" && isInInitializationCycle(cleanRaw, item.expr),
+            ).render()
+    synthesizedSamDeclarations["localStatic:$ktName"] = declText
+    return ktName to renderedTy
 }
 
 internal fun KotlinJ2KEmitter.renderItemStatic(

@@ -2369,4 +2369,295 @@ class JvmGeneratedCodeCompileProbeTest {
             deleteRecursively(KmPath(root.absolutePath))
         }
     }
+
+    @Test
+    fun silentTranslatorFixesCompileAndRunOnJvm() {
+        val ns = "io.github.kotlinmania.probe.silentfixes"
+        val root = File("build/test-scratch/silent-fixes-jvm-${randomLong()}").apply { mkdirs() }
+        val repo = File(root, "demo-kotlin")
+        val sources =
+            listOf(
+                "lib.rs" to
+                    """
+                    pub mod word;
+                    pub mod custom_ops;
+                    pub mod checks;
+                    """.trimIndent(),
+                "word.rs" to "pub type Word = u64;",
+                "custom_ops.rs" to
+                    """
+                    pub fn read(x: u32) -> u32 { x + 10 }
+                    pub fn once(x: u32) -> u32 { x * 3 }
+                    """.trimIndent(),
+                "checks.rs" to
+                    """
+                    use core::ffi::c_void;
+                    use core::mem::{align_of, size_of};
+                    use core::sync::atomic::{AtomicUsize, Ordering};
+                    use crate::custom_ops::{once, read};
+                    use crate::word::Word;
+
+                    #[repr(C, align(64))]
+                    pub struct AlignedStorage<const N: usize>([u64; N]);
+
+                    #[repr(align(32))]
+                    pub struct PlainAligned(pub u64);
+
+                    #[repr(C)]
+                    pub struct DynamicUsizeFields {
+                        pub off: usize,
+                        pub delta: isize,
+                    }
+
+                    #[repr(C)]
+                    #[derive(Copy, Clone, Debug, PartialEq)]
+                    pub struct PairItem {
+                        pub left: u32,
+                        pub right: u32,
+                    }
+
+                    const _: () = assert!(align_of::<AlignedStorage<1>>() == 64);
+                    const _: () = assert!(align_of::<PlainAligned>() == 32);
+
+                    pub fn next_counter() -> usize {
+                        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+                        COUNTER.fetch_add(1, Ordering::Relaxed)
+                    }
+
+                    pub fn swap_u32(a: &mut u32, b: &mut u32) {
+                        core::mem::swap(a, b);
+                    }
+
+                    pub fn swap_word(a: &mut Word, b: &mut Word) {
+                        core::mem::swap(a, b);
+                    }
+
+                    pub fn swap_pair(mut a: u32, mut b: u32) -> (u32, u32) {
+                        core::mem::swap(&mut a, &mut b);
+                        (a, b)
+                    }
+
+                    extern "C" {
+                        fn host_fill_bytes(ptr: *mut c_void, len: usize);
+                        fn host_fill_pairs(ptr: *mut PairItem, count: usize);
+                    }
+
+                    pub fn fill_casted_bytes(buf: &mut [u8]) {
+                        unsafe { host_fill_bytes(buf.as_mut_ptr().cast(), buf.len()) }
+                    }
+
+                    pub fn fill_pairs(items: &mut [PairItem]) {
+                        unsafe { host_fill_pairs(items.as_mut_ptr(), items.len()) }
+                    }
+
+                    pub fn format_ints(pos: i32, neg: i32, hex_v: u32, u_val: usize, i_val: isize) -> String {
+                        format!(
+                            "{:05}|{:05}|{:+05}|{:<5}|{:>5}|{:^5}|{:_^5}|{:#06x}|{:#X}|{:08b}|{:o}|{:+}|{:04}",
+                            pos, neg, neg, pos, pos, pos, neg, hex_v, hex_v, 5u8, u_val, u_val, i_val
+                        )
+                    }
+
+                    pub fn ref_sizes() -> (usize, usize, usize, usize, usize) {
+                        (
+                            size_of::<&u8>(),
+                            size_of::<&AlignedStorage<1>>(),
+                            size_of::<&[u8]>(),
+                            size_of::<&str>(),
+                            align_of::<AlignedStorage<1>>(),
+                        )
+                    }
+
+                    pub fn copy_exact_slice(dst: &mut [u8], src: &[u8]) {
+                        dst.copy_from_slice(src);
+                    }
+
+                    pub fn copy_subslice_range(dst: &mut [u8], start: usize, end: usize, src: &[u8]) {
+                        dst[start..end].copy_from_slice(src);
+                    }
+
+                    pub fn call_custom_read_and_once(x: u32) -> u32 {
+                        const _: () = assert!(1 + 2 == 3);
+                        read(x) + once(x)
+                    }
+
+                    pub fn parse_usize_str(s: &str) -> bool {
+                        s.parse::<usize>().is_ok()
+                    }
+                    """.trimIndent(),
+            )
+
+        try {
+            File(repo, "gradle.properties").apply {
+                parentFile.mkdirs()
+                writeText("project.group=io.github.kotlinmania\nproject.name=demo-kotlin\nproject.namespace=$ns\nproject.features=\n")
+            }
+            for ((rel, body) in sources) {
+                File(repo, "tmp/demo/src/$rel").apply {
+                    parentFile.mkdirs()
+                    writeText(body + "\n")
+                }
+            }
+            runSingleFileCommand(args = arrayOf("-r", "--force", File(repo, "tmp/demo/src").absolutePath, "-o", repo.absolutePath), report = {})
+
+            val checksDir = File(repo, "src/jvm/jvmMain/kotlin/io/github/kotlinmania/probe/silentfixes/checks").apply { mkdirs() }
+            val hostActuals =
+                File(checksDir, "HostFfiActuals.kt").apply {
+                    writeText(
+                        """
+                        package $ns.checks
+
+                        import io.github.kotlinmania.rustlang.core.Usize
+                        import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
+                        import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+
+                        public actual fun hostFillBytes(ptr: MutPtr, len: Usize) {
+                            val count = len.toInt()
+                            for (i in 0 until count) {
+                                PrimitiveLayouts.U8.writeNative(ptr.rawAddress + i.toLong(), (0xA0 + i).toUByte())
+                            }
+                        }
+
+                        public actual fun hostFillPairs(ptr: MutPtr, count: Usize) {
+                            val layout = PairItem.TYPE_LAYOUT
+                            val n = count.toInt()
+                            for (i in 0 until n) {
+                                layout.writeNative(
+                                    ptr.rawAddress + i.toLong() * layout.strideBytes,
+                                    PairItem((10 + i).toUInt(), (20 + i).toUInt()),
+                                )
+                            }
+                        }
+                        """.trimIndent() + "\n",
+                    )
+                }
+
+            val probeFile =
+                File(repo, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package $ns.probe
+
+                        import $ns.checks.DynamicUsizeFields
+                        import $ns.checks.PairItem
+                        import $ns.checks.callCustomReadAndOnce
+                        import $ns.checks.copyExactSlice
+                        import $ns.checks.copySubsliceRange
+                        import $ns.checks.fillCastedBytes
+                        import $ns.checks.fillPairs
+                        import $ns.checks.formatInts
+                        import $ns.checks.nextCounter
+                        import $ns.checks.parseUsizeStr
+                        import $ns.checks.refSizes
+                        import $ns.checks.swapPair
+                        import $ns.checks.swapU32
+                        import $ns.checks.swapWord
+                        import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
+                        import io.github.kotlinmania.rustlang.core.mem.withStackFrame
+                        import io.github.kotlinmania.rustlang.core.ptr.MutRef
+                        import io.github.kotlinmania.rustlang.core.toIsize
+                        import io.github.kotlinmania.rustlang.core.toUsize
+
+                        object Probe {
+                            @JvmStatic
+                            fun verify() {
+                                // 1. Function-local static state persists across calls
+                                check(nextCounter() == 0u.toUsize())
+                                check(nextCounter() == 1u.toUsize())
+                                check(nextCounter() == 2u.toUsize())
+
+                                // 2. mem::swap on scalar refs, cross-module scalar alias refs, and locals
+                                withStackFrame { frame ->
+                                    val c1 = frame.alloc(PrimitiveLayouts.U32, 11u)
+                                    val c2 = frame.alloc(PrimitiveLayouts.U32, 22u)
+                                    val r1 = MutRef(c1.asMutPtr().rawAddress, PrimitiveLayouts.U32)
+                                    val r2 = MutRef(c2.asMutPtr().rawAddress, PrimitiveLayouts.U32)
+                                    swapU32(r1, r2)
+                                    check(r1.read() == 22u && r2.read() == 11u)
+
+                                    val w1 = frame.alloc(PrimitiveLayouts.U64, 101uL)
+                                    val w2 = frame.alloc(PrimitiveLayouts.U64, 202uL)
+                                    val wr1 = MutRef(w1.asMutPtr().rawAddress, PrimitiveLayouts.U64)
+                                    val wr2 = MutRef(w2.asMutPtr().rawAddress, PrimitiveLayouts.U64)
+                                    swapWord(wr1, wr2)
+                                    check(wr1.read() == 202uL && wr2.read() == 101uL)
+                                }
+                                check(swapPair(7u, 9u) == Pair(9u, 7u))
+
+                                // 3. Casted as_mut_ptr() and struct-element slice readback
+                                val buf = mutableListOf(0u.toUByte(), 0u.toUByte(), 0u.toUByte())
+                                fillCastedBytes(buf)
+                                check(buf == listOf(0xA0u.toUByte(), 0xA1u.toUByte(), 0xA2u.toUByte()))
+
+                                val pairs = mutableListOf(PairItem(0u, 0u), PairItem(0u, 0u))
+                                fillPairs(pairs)
+                                check(pairs[0] == PairItem(10u, 20u) && pairs[1] == PairItem(11u, 21u))
+
+                                // 4. Integer format specs
+                                formatInts(42, -42, 10u, 9u.toUsize(), (-7).toIsize()).use { formatted ->
+                                    val text = formatted.asStr()
+                                    check(text == "00042|-0042|-0042|42   |   42| 42  |_-42_|0x000a|0xA|00000101|11|+9|-007") {
+                                        "Unexpected format output: ${'$'}text"
+                                    }
+                                }
+
+                                // 5. size_of::<&T>() at runtime & align_of::<AlignedStorage<1>>()
+                                val (sRef, sAlignedRef, sSliceRef, sStrRef, alignedAlign) = refSizes()
+                                check(sRef == 8u.toUsize())
+                                check(sAlignedRef == 8u.toUsize())
+                                check(sSliceRef == 16u.toUsize())
+                                check(sStrRef == 16u.toUsize())
+                                check(alignedAlign == 64u.toUsize())
+
+                                // 6. copy_from_slice length equality checks
+                                val dst = mutableListOf(1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte())
+                                copyExactSlice(dst, listOf(5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte()))
+                                check(dst == listOf(5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte()))
+                                copySubsliceRange(dst, 1u.toUsize(), 3u.toUsize(), listOf(9u.toUByte(), 10u.toUByte()))
+                                check(dst == listOf(5u.toUByte(), 9u.toUByte(), 10u.toUByte(), 8u.toUByte()))
+
+                                var threwExact = false
+                                try {
+                                    copyExactSlice(dst, listOf(1u.toUByte()))
+                                } catch (_: IllegalStateException) {
+                                    threwExact = true
+                                }
+                                check(threwExact)
+
+                                var threwRange = false
+                                try {
+                                    copySubsliceRange(dst, 1u.toUsize(), 3u.toUsize(), listOf(1u.toUByte(), 2u.toUByte(), 3u.toUByte()))
+                                } catch (_: IllegalStateException) {
+                                    threwRange = true
+                                }
+                                check(threwRange)
+
+                                // 7 & 8. Crate read/once and unnamed const assertions
+                                check(callCustomReadAndOnce(5u) == 15u + 15u)
+
+                                // 9. Dynamic usize struct layout & parse::<usize>()
+                                check(DynamicUsizeFields.TYPE_LAYOUT.sizeBytes == PrimitiveLayouts.USIZE.sizeBytes + PrimitiveLayouts.ISIZE.sizeBytes)
+                                check(parseUsizeStr("42"))
+                                check(!parseUsizeStr("99999999999999999999999999"))
+                            }
+                        }
+                        """.trimIndent() + "\n",
+                    )
+                }
+
+            val commonKt =
+                File(repo, "src/common/commonMain")
+                    .walkTopDown()
+                    .filter { it.isFile && it.extension == "kt" }
+                    .toList()
+            val classesOut = File(root, "classes")
+            compileGeneratedKotlinFiles(commonKt + hostActuals + probeFile, classesOut, commonSources = commonKt)
+            URLClassLoader(arrayOf(classesOut.toURI().toURL()), this::class.java.classLoader).use { loader ->
+                val cls = loader.loadClass("$ns.probe.Probe")
+                cls.getDeclaredMethod("verify").invoke(null)
+            }
+            check(hostActuals.exists())
+        } finally {
+            deleteRecursively(KmPath(root.absolutePath))
+        }
+    }
 }

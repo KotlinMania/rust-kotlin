@@ -1177,8 +1177,13 @@ public object StructLayoutComputer {
             NumericKind.F128 -> fixed(16L, "F128_LAYOUT")
             NumericKind.I128 -> fixed(16L, "I128")
             NumericKind.U128 -> fixed(16L, "U128")
-            NumericKind.ISIZE -> fixed(ptrBytes, "ISIZE")
-            NumericKind.USIZE -> fixed(ptrBytes, "USIZE")
+            NumericKind.ISIZE, NumericKind.USIZE ->
+                if (emitter.headerContext.rawAbiMode) {
+                    fixed(ptrBytes, numKind.name)
+                } else {
+                    val layout = "$primitiveLayoutsRef.${numKind.name}"
+                    FieldLayoutSpec(null, null, "$layout.sizeBytes", "$layout.alignBytes", layout)
+                }
             NumericKind.C_CHAR, NumericKind.C_SCHAR, NumericKind.C_UCHAR -> fixed(1L, numKind.name)
             NumericKind.C_SHORT, NumericKind.C_USHORT -> fixed(2L, numKind.name)
             NumericKind.C_INT, NumericKind.C_UINT, NumericKind.C_FLOAT -> fixed(4L, numKind.name)
@@ -1725,7 +1730,11 @@ private class RequiredTypeLayoutAnalyzer(
                 }
                 penultName == "Layout" && (lastName == "new" || lastName == "array") ->
                     explicitTypeArgs.firstOrNull()?.let(::recordRequiredFromSynType)
-                lastName in KNOWN_STDLIB_FIRST_TYPE_LAYOUT_FUNCTIONS && (segs.size == 1 || penultName in MEM_OR_PTR_SEGS) -> {
+                lastName in KNOWN_STDLIB_FIRST_TYPE_LAYOUT_FUNCTIONS &&
+                    (
+                        (penultName in MEM_OR_PTR_SEGS && penultName !in emitter.inspector.localInlineModuleNames) ||
+                            (segs.size == 1 && lastName != null && emitter.isBareStdlibFunctionInScope(lastName, setOf(".mem", ".ptr", ".intrinsics")))
+                    ) -> {
                     if (explicitTypeArgs.isNotEmpty()) {
                         recordRequiredFromSynType(explicitTypeArgs.first())
                     } else if (callArgsList.isNotEmpty()) {

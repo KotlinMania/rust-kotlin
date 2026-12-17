@@ -923,8 +923,10 @@ public object CoreIntrinsicLowering {
         val isLayoutNewOrArray = penultName == "Layout" && (rawName == "new" || rawName == "array")
         val isStdlibMemOrPtrFn =
             rawName in KNOWN_STDLIB_LAYOUT_FUNCTIONS &&
-                (segCount == 1 || penultName in setOf("mem", "ptr")) &&
-                rawName !in emitter.inspector.declaredTopLevelFnRawNames
+                (
+                    (penultName in setOf("mem", "ptr") && penultName !in emitter.inspector.localInlineModuleNames) ||
+                        (segCount == 1 && emitter.isBareStdlibFunctionInScope(rawName, setOf(".mem", ".ptr", ".intrinsics")))
+                )
         if (isLayoutNewOrArray || isStdlibMemOrPtrFn) {
             if (isStdlibMemOrPtrFn &&
                 penultName != "ptr" &&
@@ -1503,6 +1505,38 @@ public object CoreIntrinsicLowering {
         val spec = resolveCoreIntrinsicCallSpec(call, emitter) ?: return null
         renderGlobalAllocOrHintCall(spec, emitter, indent, selfTypeName)?.let { return it }
 
+        if (spec.canonicalName in setOf("size_of", "align_of", "min_align_of", "pref_align_of") &&
+            spec.explicitTypes.size == 1 &&
+            (
+                spec.isIntrinsicsModuleCall ||
+                    spec.penultName == "mem" ||
+                    (segCount == 1 && emitter.isBareStdlibFunctionInScope(spec.rawName, setOf(".mem", ".intrinsics")))
+            )
+        ) {
+            val resolvedRef = emitter.resolveLayoutType(spec.explicitTypes[0], emptyMap()) as? SynType.Reference
+            if (resolvedRef != null) {
+                val coreNs = resolveCoreNamespace(emitter.headerContext)
+                registerCoreImport(emitter, "$coreNs.mem.PrimitiveLayouts")
+                val isUnsized =
+                    resolvedRef.elem.let { elem ->
+                        val unwrapped = unwrapSynType(elem)
+                        unwrapped is SynType.Slice || unwrapped is SynType.TraitObject || singleUnqualifiedPathIdent(unwrapped) == "str"
+                    }
+                val metric =
+                    when {
+                        spec.canonicalName == "size_of" && isUnsized -> "(PrimitiveLayouts.USIZE.sizeBytes * 2L)"
+                        spec.canonicalName == "size_of" -> "PrimitiveLayouts.USIZE.sizeBytes"
+                        else -> "PrimitiveLayouts.USIZE.alignBytes"
+                    }
+                return if (emitter.headerContext.rawAbiMode) {
+                    "$metric.toULong()"
+                } else {
+                    registerCoreImport(emitter, "$coreNs.toUsize")
+                    "$metric.toUsize()"
+                }
+            }
+        }
+
         val isCoreSimdCall = isCoreSimdCallSite(spec, segCount, emitter, allowsimdSubpath = true)
         if (!spec.isIntrinsicsModuleCall && !isCoreSimdCall) return null
 
@@ -1700,4 +1734,19 @@ public object CoreIntrinsicLowering {
             else -> "($countExpr).toLong()"
         }
     }
+}
+
+internal fun KotlinJ2KEmitter.isBareStdlibFunctionInScope(
+    rawName: String,
+    expectedPkgSuffixes: Set<String>,
+): Boolean {
+    if (rawName in inspector.declaredTopLevelFnRawNames) return false
+    if (activeLocalBlockItems.any { it is Item.Fn && it.sig.cleanFnName() == rawName }) return false
+    val ktName = rustFunctionIdentToKotlin(rawName)
+    val importedPkg = importedSimpleNameToPkg[ktName]
+    if (importedPkg != null) {
+        return expectedPkgSuffixes.any { importedPkg.endsWith(it) || importedPkg == it.removePrefix(".") }
+    }
+    if (resolveCrateSubpackageTargetPkg(ktName) != null) return false
+    return true
 }

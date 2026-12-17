@@ -72,7 +72,8 @@ class UsizeInPlaceTest {
 
     @Test
     fun aVecIsCopiedIntoAtAUsize() {
-        assertContains(text, "[(n) + idxTmp0.toUsize()] = srcTmp0[idxTmp0]")
+        assertContains(text, "check(copyStart0 in 0..copyLen0 && srcTmp0.size == copyLen0 - copyStart0)")
+        assertContains(text, "made[((copyStart0) + idxTmp0).toUsize()] = srcTmp0[idxTmp0]")
     }
 
     @Test

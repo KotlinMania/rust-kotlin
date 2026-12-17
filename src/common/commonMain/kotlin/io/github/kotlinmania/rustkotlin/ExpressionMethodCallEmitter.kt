@@ -157,6 +157,17 @@ private fun KotlinJ2KEmitter.tryRenderStringPrimitiveParse(
             refCellGuardPointeeType(parseRecvTy) == "String" ||
             (parseRecvTy == null && inspector.instanceMethodsByType.values.none { "parse" in it } && "parse" !in inspector.declaredTopLevelFnRawNames)
     if (!isStringLike) return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    when (targetTypeName) {
+        "Usize" -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.Usize")
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.toUsize")
+        }
+        "Isize" -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.Isize")
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.toIsize")
+        }
+    }
     val atom = atomicRecvExpr(expr.receiver, receiver)
     val strTarget = if (refCellGuardPointeeType(parseRecvTy) == "String") "$atom.value" else atom
     val res = sourceResultName()
@@ -167,7 +178,6 @@ private fun KotlinJ2KEmitter.tryRenderStringPrimitiveParse(
             ?.removeSuffix("?")
             ?.trim()
     return if (expectedErrTy == "ParseIntError" || expectedErrTy?.endsWith(".ParseIntError") == true) {
-        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         if (headerContext.packageName != "$coreNs.num.error") {
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.error.ParseIntError")
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.error.IntErrorKind")
@@ -7146,18 +7156,62 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
             (if (srcTy == null) inferredVecElement(srcExpr, selfTypeName) != null else srcTy.asKotlinRenderedType()?.simpleName == "Vec")
     val srcAtom = (if (isAtomicPostfixReceiver(srcExpr, srcRendered)) srcRendered else "($srcRendered)") + if (isVec) ".asSlice()" else ""
     val dstIsVec = "Vec" !in inspector.declaredTypeNames && dstTy?.asKotlinRenderedType()?.simpleName == "Vec"
-    val startOffset = rangeExpr?.let { it.start?.let { s -> renderTypedNumericInitializer(s, if (dstIsVec) NumericKind.USIZE else NumericKind.I32, indent, selfTypeName) } ?: "0" }
+    if (!dstIsPrimArray && !dstIsListLike && !dstIsVec && rangeExpr == null) {
+        return null
+    }
+    val dstIsPlain = dstAtom.all { it.isLetterOrDigit() || it == '_' || it == '.' }
+    val suffix = closureLabelCounter++
+    val dstRef = if (dstIsPlain) dstAtom else "dstTmp$suffix"
+    val dstInit = if (dstIsPlain) "" else "val $dstRef = $dstAtom; "
+    val srcVar = "srcTmp$suffix"
+    val dstLenExpr = if (dstIsVec) "$dstRef.len().toIndex()" else "$dstRef.size"
+    val startOffset: String?
+    val prepAndCheck: String
+    if (rangeExpr != null) {
+        val startRaw = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) } ?: "0"
+        val startIsSimple = startRaw == "0" || startRaw.all { it.isDigit() }
+        val startVar = if (startIsSimple) startRaw else "copyStart$suffix"
+        val startInit = if (startIsSimple) "" else "val $startVar = $startRaw; "
+        val endRaw =
+            rangeExpr.end?.let {
+                val renderedEnd = renderKotlinBound(it, indent, selfTypeName)
+                if (rangeExpr.limits is RangeLimits.Closed) "($renderedEnd) + 1" else renderedEnd
+            }
+        val lenVar = "copyLen$suffix"
+        val lenInit = "val $lenVar = $dstLenExpr; "
+        val endVar =
+            if (endRaw == null) {
+                lenVar
+            } else if (endRaw.all { it.isDigit() }) {
+                endRaw
+            } else {
+                "copyEnd$suffix"
+            }
+        val endInit = if (endRaw == null || endRaw.all { it.isDigit() }) "" else "val $endVar = $endRaw; "
+        val msg = "source slice length (\${$srcVar.size}) does not match destination slice length (\${$endVar - $startVar})"
+        val boundsClause = if (endRaw == null) "$startVar in 0..$endVar" else "$startVar in 0..$endVar && $endVar <= $lenVar"
+        val checkStmt = "check($boundsClause && $srcVar.size == $endVar - $startVar) { \"$msg\" }"
+        startOffset = startVar
+        prepAndCheck = "$dstInit$startInit$lenInit${endInit}val $srcVar = $srcAtom; $checkStmt"
+    } else {
+        val msg = "source slice length (\${$srcVar.size}) does not match destination slice length (\${$dstLenExpr})"
+        startOffset = null
+        prepAndCheck = "${dstInit}val $srcVar = $srcAtom; check($srcVar.size == $dstLenExpr) { \"$msg\" }"
+    }
     if (dstIsPrimArray && srcIsPrimArray) {
-        return if (startOffset != null) "$srcAtom.copyInto($dstAtom, destinationOffset = $startOffset)" else "$srcAtom.copyInto($dstAtom)"
+        val copyCall =
+            if (startOffset != null) {
+                "$srcVar.copyInto($dstRef, destinationOffset = $startOffset)"
+            } else {
+                "$srcVar.copyInto($dstRef)"
+            }
+        return "run { $prepAndCheck; $copyCall }"
     }
     if (startOffset != null || dstIsPrimArray || dstIsListLike) {
-        val suffix = closureLabelCounter++
-        val dstVar = "dstTmp$suffix"
-        val srcVar = "srcTmp$suffix"
         val idxVar = "idxTmp$suffix"
-        val at = if (dstIsVec) "$idxVar.toUsize()" else idxVar
-        val destIdx = if (startOffset == null || startOffset == "0") at else "($startOffset) + $at"
-        return "run { val $dstVar = $dstAtom; val $srcVar = $srcAtom; for ($idxVar in $srcVar.indices) $dstVar[$destIdx] = $srcVar[$idxVar] }"
+        val offsetPlusIdx = if (startOffset == null || startOffset == "0") idxVar else "($startOffset) + $idxVar"
+        val destIdx = if (dstIsVec) (if (startOffset == null || startOffset == "0") "$idxVar.toUsize()" else "($offsetPlusIdx).toUsize()") else offsetPlusIdx
+        return "run { $prepAndCheck; for ($idxVar in $srcVar.indices) $dstRef[$destIdx] = $srcVar[$idxVar] }"
     }
     return null
 }

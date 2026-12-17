@@ -334,8 +334,6 @@ internal class InferredCalls(
             written is SynType.Reference && written.elem !is SynType.Slice && written.elem !is SynType.TraitObject &&
                 !written.elem.toTokenStream().hasAnyIdent(setOf("str"))
         val isPointer = written is SynType.Ptr || isSizedReference
-        val integer = types!!.integerInMemory(type)
-        if (isChecked && (isPointer || integer == "usize" || integer == "isize")) return parseRustExpr("${TranslationSession.cfgTargetProfile.pointerWidth / 8}usize")
         val held = types!!.heldInteger(type).takeUnless { isPointer } ?: return null
         val asked = parseRustExpr("f::<$held>") as Expr.Path
         val path = folded.func as? Expr.Path ?: return null

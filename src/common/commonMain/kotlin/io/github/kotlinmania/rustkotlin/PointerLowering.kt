@@ -32,6 +32,7 @@ import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.UseTree
 import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.WherePredicate
+import io.github.kotlinmania.syn.gen.Fold
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
 import io.github.kotlinmania.syn.token.Bracket
@@ -138,6 +139,17 @@ internal fun KotlinJ2KEmitter.shouldUseAddressBackedMutableReference(
         resolvedPath?.lastIdentText()?.let {
             if (it == "Self") selfTypeName else rustTypeIdentToKotlin(it)
         }
+    if (rendered != null && rendered !in activeTypeParamNames) {
+        val aliasSyn = aliasTarget(rendered)?.let { resolveLayoutType(it, emptyMap()) }
+        if (aliasSyn != null &&
+            (fixedScalarPointerCodec(aliasSyn, ::crateHasItsOwn) != null || singleUnqualifiedPathIdent(aliasSyn) in EXTENDED_SCALAR_POINTED_PRIMITIVES)
+        ) {
+            return true
+        }
+        if ((rendered !in inspector.declaredTypeNames || rendered in inspector.typeAliasTargets) && resolveNumericKind(rendered) != null) {
+            return true
+        }
+    }
     val renderedPkg = rendered?.let { importedSimpleNameToPkg[it] }
     // A struct of the crate that keeps its field in native memory is itself the handle on that memory:
     // `&mut T` of it is `T`, in the file that declares it as in every other.
@@ -1314,6 +1326,60 @@ internal fun KotlinJ2KEmitter.sourceStorageAliasField(item: Item.ItemType, decla
     return resolveLayoutType(requireNotNull(sourceSingleField(declaration)).ty, substitutions)
 }
 
+private fun KotlinJ2KEmitter.constLayoutSubstitutions(
+    type: SynType,
+    declaration: Item.Struct,
+): Map<String, Expr> {
+    val angleArgs =
+        (
+            (type as? SynType.Path)
+                ?.path
+                ?.segments
+                ?.toList()
+                ?.lastOrNull()
+                ?.arguments as? PathArguments.AngleBracketed
+        )?.args
+            ?.toList()
+            ?.filter { it !is GenericArgument.LifetimeArg }
+            .orEmpty()
+    if (angleArgs.isEmpty()) return emptyMap()
+    val nonLifetimeParams =
+        declaration.generics.params
+            .toList()
+            .filter { it !is GenericParam.LifetimeParam }
+    val out = linkedMapOf<String, Expr>()
+    for ((idx, param) in nonLifetimeParams.withIndex()) {
+        if (param !is GenericParam.ConstParam) continue
+        val arg = angleArgs.getOrNull(idx) ?: continue
+        val expr =
+            when (arg) {
+                is GenericArgument.ConstArg -> arg.expr
+                is GenericArgument.TypeArg ->
+                    (unwrapSynType(arg.type) as? SynType.Path)
+                        ?.takeIf { it.qself == null }
+                        ?.let { Expr.Path(emptyList(), null, it.path) }
+                else -> null
+            } ?: continue
+        out[param.ident.cleanIdent()] = expr
+    }
+    return out
+}
+
+private fun substituteConstInSynType(
+    type: SynType,
+    constSubs: Map<String, Expr>,
+): SynType {
+    if (constSubs.isEmpty()) return type
+    return object : Fold() {
+        override fun foldExpr(e: Expr): Expr {
+            val path = e as? Expr.Path
+            val ident = if (path != null && path.qself == null && path.path.segments.size == 1) path.path.lastCleanIdent() else null
+            val sub = ident?.let(constSubs::get)
+            return sub?.deepCopy() ?: super.foldExpr(e)
+        }
+    }.foldType(type.deepCopy())
+}
+
 private fun KotlinJ2KEmitter.layoutSubstitutions(
     type: SynType,
     declaration: Item.Struct,
@@ -1585,7 +1651,9 @@ private class SourcePointerLayoutResolver(
         val field = emitter.sourceTransparentField(declaration, rendered)
         if (field != null) {
             val nested = emitter.layoutSubstitutions(resolved, declaration, emptyMap())
-            val singleTy = sourceSingleField(declaration)?.ty ?: return null
+            val constSubs = emitter.constLayoutSubstitutions(resolved, declaration)
+            val rawSingleTy = sourceSingleField(declaration)?.ty ?: return null
+            val singleTy = substituteConstInSynType(rawSingleTy, constSubs)
             val fieldLayout = resolve(singleTy, selfType, available, nested, visiting + rendered) ?: return null
             val wrapper =
                 importMem(
@@ -1596,19 +1664,75 @@ private class SourcePointerLayoutResolver(
                 ?: wrapper
         }
         if (!headerContext.rawAbiMode) {
-            val structLayout = StructLayoutComputer.computeStructLayout(declaration, emitter) ?: return null
+            val structLayout = StructLayoutComputer.computeStructLayout(declaration, emitter)
+            if (structLayout == null) {
+                val explicitAlign = sourceStorageAlignment(declaration) ?: return null
+                val handle = importMem("NativeHandleTypeLayout", "NativeHandleTypeLayout<$rendered>()")
+                return importMem("AlignedTypeLayout", "AlignedTypeLayout($handle, ${explicitAlign}L)")
+            }
             val ownerBase = rustTypeIdentToKotlin(declaration.ident.toString())
-            val typeArgs = (resolved as? SynType.Path)?.path?.lastAngleTypeArgs().orEmpty()
-            val declParams = declaration.generics.typeParamIdentNames().map(::rustTypeIdentToKotlin)
+            val nonLifetimeParams =
+                declaration.generics.params
+                    .toList()
+                    .filter { it !is GenericParam.LifetimeParam }
+            val rawAngleArgs =
+                (
+                    (resolved as? SynType.Path)
+                        ?.path
+                        ?.segments
+                        ?.toList()
+                        ?.lastOrNull()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    ?.filter { it !is GenericArgument.LifetimeArg }
+                    .orEmpty()
+            val typeArgByParamKt = linkedMapOf<String, SynType>()
+            val constArgByParamKt = linkedMapOf<String, GenericArgument>()
+            val kotlinTypeArgs = mutableListOf<String>()
+            for ((idx, param) in nonLifetimeParams.withIndex()) {
+                val arg = rawAngleArgs.getOrNull(idx) ?: continue
+                when (param) {
+                    is GenericParam.TypeParam -> {
+                        val tyArg = (arg as? GenericArgument.TypeArg)?.type ?: continue
+                        typeArgByParamKt[rustTypeIdentToKotlin(param.ident.cleanIdent())] = tyArg
+                        kotlinTypeArgs += emitter.renderType(tyArg, selfType)
+                    }
+                    is GenericParam.ConstParam -> {
+                        constArgByParamKt[rustValueIdentToKotlin(param.ident.cleanIdent())] = arg
+                    }
+                    else -> {}
+                }
+            }
             val argExprs =
                 structLayout.requiredTypeLayoutParams.map { spec ->
                     val paramLayoutName = spec.paramName
-                    val idx = declParams.indexOf(paramLayoutName.removePrefix("typeLayout"))
-                    val argSyn = typeArgs.getOrNull(idx) ?: return null
-                    val argLayout = resolve(argSyn, selfType, available, substitutions, visiting + rendered) ?: return null
-                    "$paramLayoutName = $argLayout"
+                    if (paramLayoutName.startsWith("typeLayout")) {
+                        val tpName = paramLayoutName.removePrefix("typeLayout")
+                        val argSyn = typeArgByParamKt[tpName] ?: return null
+                        val argLayout = resolve(argSyn, selfType, available, substitutions, visiting + rendered) ?: return null
+                        "$paramLayoutName = $argLayout"
+                    } else {
+                        val constArg = constArgByParamKt[paramLayoutName] ?: return null
+                        val numKind = emitter.resolveNumericKind(spec.paramType)
+                        val renderedConst =
+                            when (constArg) {
+                                is GenericArgument.ConstArg -> emitter.renderTypedNumericInitializer(constArg.expr, numKind, "", selfType)
+                                is GenericArgument.TypeArg -> {
+                                    val typePath = (unwrapSynType(constArg.type) as? SynType.Path)?.takeIf { it.qself == null }
+                                    if (typePath != null) {
+                                        val pathExpr = Expr.Path(emptyList(), null, typePath.path)
+                                        emitter.renderTypedNumericInitializer(pathExpr, numKind, "", selfType)
+                                    } else {
+                                        return null
+                                    }
+                                }
+                                else -> return null
+                            }
+                        "$paramLayoutName = $renderedConst"
+                    }
                 }
-            val renderedTypeArgs = if (typeArgs.isEmpty()) "" else "<${typeArgs.joinToString(", ") { emitter.renderType(it, selfType) }}>"
+            val renderedTypeArgs = if (kotlinTypeArgs.isEmpty()) "" else "<${kotlinTypeArgs.joinToString(", ")}>"
             val factory = localDeclaration?.localTypeLayoutName() ?: "$ownerBase.typeLayout"
             return "$factory$renderedTypeArgs(${argExprs.joinToString(", ")})"
         }
