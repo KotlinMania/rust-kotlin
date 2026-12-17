@@ -165,4 +165,22 @@ class ArrayWritesTest {
     private companion object {
         const val NAMESPACE = "io.github.kotlinmania.arrays"
     }
+
+    @Test
+    fun numbersThatComeInObjectsAreSetOneAtATime() {
+        val kt =
+            translate(
+                """
+                fn word(x: u8) -> u64 { x as u64 }
+                pub fn passed(f: impl Fn(u8) -> u64) -> [u64; 2] { [f(1), f(2)] }
+                pub fn listed(words: &[Vec<u64>; 1]) -> [u64; 2] { [words[0][0], words[0][1]] }
+                pub fn found(a: Option<u64>) -> [u64; 2] { [a.unwrap(), 0] }
+                pub fn plain(a: &[u64; 2]) -> [u64; 3] { [a[1], a[0], word(1)] }
+                """,
+            )
+        assertContains(kt, "= ULongArray(2).also { elems0 -> elems0[0] = f(1u.toUByte()); elems0[1] = f(2u.toUByte()) }")
+        assertContains(kt, ".also { elems1 -> elems1[0] = words[0].get(0); elems1[1] = words[0].get(1) }")
+        assertContains(kt, "= ULongArray(2).also { elems2 -> elems2[0] = a!!; elems2[1] = 0uL }")
+        assertContains(kt, "= ulongArrayOf(a[1], a[0], word(1u.toUByte()))")
+    }
 }

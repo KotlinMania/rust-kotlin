@@ -1802,7 +1802,11 @@ internal fun KotlinJ2KEmitter.renderStructPrimitiveArrayFieldInit(
                 initExpr.elems.toList().joinToString(", ") { elem ->
                     renderTypedNumericInitializer(elem, elemKind, indent, selfTypeName)
                 }
-            "$fnName($elems)"
+            if (fnName == "ulongArrayOf" && initExpr.elems.toList().any { mayComeBoxed(it, selfTypeName) }) {
+                renderArraySetByElement(arrayType, initExpr.elems.toList(), elemKind, indent, selfTypeName)
+            } else {
+                "$fnName($elems)"
+            }
         }
         is Expr.Repeat -> {
             val lenText = normalizeArrayLengthToIntExpr(renderTypedNumericInitializer(initExpr.len, NumericKind.I32, indent, selfTypeName), initExpr.len, selfTypeName)

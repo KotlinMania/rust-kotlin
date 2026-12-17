@@ -338,3 +338,44 @@ internal fun KotlinJ2KEmitter.renderArgumentOfKnownForm(callee: Expr, argIdx: In
     registerCoreMemberImport("num.wrapping", "Wrapping")
     return "Wrapping(${renderTypedNumericInitializer(literal, kind, indent, selfTypeName)})"
 }
+
+/**
+ * Whether [elem] may come as an object that holds the number: from a function that is passed, a list, or a value that could be missing.
+ * Kotlin's JS compiler leaves such an object as it is in a `ulongArrayOf`, and takes the number out of it everywhere else.
+ */
+internal fun KotlinJ2KEmitter.mayComeBoxed(elem: Expr, selfTypeName: String?): Boolean =
+    when (val value = unwrapParenOrGroupExpr(elem)) {
+        is Expr.Index -> {
+            val base = inferredRenderedType(value.expr, selfTypeName)
+            base != null && base !in PRIMITIVE_ARRAY_TYPES
+        }
+        is Expr.Call -> {
+            val name =
+                (unwrapParenOrGroupExpr(value.func) as? Expr.Path)
+                    ?.path
+                    ?.segments
+                    ?.toList()
+                    ?.singleOrNull()
+                    ?.ident
+                    ?.cleanIdent()
+            name != null && !isKnownFunctionLeafIdent(name)
+        }
+        is Expr.MethodCall -> value.method.cleanIdent().let { it == "expect" || it.startsWith("unwrap") }
+        else -> false
+    }
+
+/** An array whose elements are set one at a time, in their order. */
+internal fun KotlinJ2KEmitter.renderArraySetByElement(
+    arrayType: String,
+    elems: List<Expr>,
+    elemKind: NumericKind?,
+    indent: String,
+    selfTypeName: String?,
+): String {
+    val name = "elems${closureLabelCounter++}"
+    val sets =
+        elems.withIndex().joinToString("; ") { (at, elem) ->
+            "$name[$at] = ${renderTypedNumericInitializer(elem, elemKind, indent, selfTypeName)}"
+        }
+    return "$arrayType(${elems.size}).also { $name -> $sets }"
+}
