@@ -839,4 +839,45 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, ".toIsize()")
         assertFalse("import io.github.kotlinmania.rustlang.core.toIsize" in kt, kt)
     }
+
+    @Test
+    fun derivedCloneSkipsScalarAliasesAndSameFileUnionsOnCrossModuleCollision() {
+        val file =
+            translateCrate(
+                "clonecollision",
+                "lib.rs" to "pub mod os_a;\npub mod os_b;\npub use os_a::*;",
+                "os_a.rs" to
+                    """
+                    #[derive(Clone)]
+                    pub struct sigset_t {
+                        pub bits: u64,
+                    }
+
+                    #[derive(Clone)]
+                    pub struct sigval {
+                        pub x: i32,
+                    }
+                    """.trimIndent(),
+                "os_b.rs" to
+                    """
+                    pub type sigset_t = u32;
+
+                    pub union sigval {
+                        pub a: i32,
+                        pub b: u64,
+                    }
+
+                    #[derive(Clone)]
+                    pub struct Holder {
+                        pub mask: sigset_t,
+                        pub val_: sigval,
+                    }
+                    """.trimIndent(),
+            )
+        val osB = file("common/commonMain:osb/OsB.kt")
+        assertContains(osB, "public open fun clone(): Holder = Holder(mask, value)")
+        assertFalse("mask.clone()" in osB, osB)
+        assertFalse("value.clone()" in osB, osB)
+        assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in osB, osB)
+    }
 }

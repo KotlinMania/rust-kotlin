@@ -180,12 +180,15 @@ private fun KotlinJ2KEmitter.isClonedOnItsOwn(type: String, declared: SynType?):
     if (headerContext.rawAbiMode || headerContext.finalClasses || declared == null) return false
     val unwrappedDeclared = unwrapSynType(unwrapPaddingSynType(declared))
     if (unwrappedDeclared is SynType.Reference || unwrappedDeclared is SynType.Ptr || unwrappedDeclared is SynType.Array) return false
-    val head = type.removeSuffix("?").asKotlinRenderedType()?.simpleName
+    val nonNullType = type.removeSuffix("?")
+    val head = nonNullType.asKotlinRenderedType()?.simpleName
     if (head in OWNED_BUFFERS && head !in inspector.declaredTypeNames) return true
     if (head in CLONED_ITERATORS && !hasCrateDeclaredTrait("Iterator")) return true
     if (type.startsWith("List<") ||
         head in NON_CLONED_SCALAR_OR_PTR_HEADS ||
-        head?.let(::cNumberNamed) != null
+        head?.let(::cNumberNamed) != null ||
+        resolveNumericKind(nonNullType) != null ||
+        (head != null && file.findUnionByKotlinName(head) != null)
     ) {
         return false
     }
