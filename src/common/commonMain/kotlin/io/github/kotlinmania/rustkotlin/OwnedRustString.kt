@@ -36,6 +36,8 @@ private val RUST_INTEGER_PARSE_TYPES =
         "UInt",
         "ULong",
         "U128",
+        "Isize",
+        "Usize",
     )
 
 internal fun FileHeaderContext.rustIntParseProvider(type: String): String? {

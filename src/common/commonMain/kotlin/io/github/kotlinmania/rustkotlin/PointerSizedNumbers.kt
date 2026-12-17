@@ -1,5 +1,6 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.RangeLimits
@@ -54,7 +55,7 @@ internal fun KotlinJ2KEmitter.renderKotlinCount(expr: Expr, indent: String, self
  * as the `Int` that Kotlin indexes by, and so is a length that Kotlin counted. Every other type takes what it does in Rust.
  */
 internal fun KotlinJ2KEmitter.renderIndexOf(index: Expr, baseType: String?, indent: String, selfTypeName: String?): String {
-    val head = baseType?.headKotlinTypePath()?.simpleKotlinTypeName()
+    val head = expandValueAlias(baseType)?.headKotlinTypePath()?.simpleKotlinTypeName()
     val isLiteral = (unwrapParenOrGroupExpr(index) as? Expr.Lit)?.lit is Lit.Int
     if (headerContext.rawAbiMode || head in KEYED || (!isLiteral && !isPointerSized(index, selfTypeName))) return renderExpr(index, indent, selfTypeName)
     val isOfKotlin = head == null || head in INDEXED_BY_INT || head in PRIMITIVE_ARRAY_TYPES
@@ -149,6 +150,19 @@ internal fun KotlinJ2KEmitter.asRightOperand(expr: Expr, rendered: String, kind:
     return SHORT_LITERAL.matchEntire(rendered)?.groupValues?.get(1) ?: rendered
 }
 
+/**
+ * [function] for a Kotlin constructor that counts by `Int`: what it is given is the `usize` of the Rust.
+ * `{ i -> f(i) }` is `{ at -> val i = at.toUsize(); f(i) }`, and one that does not look at its index stays as it is.
+ */
+internal fun KotlinJ2KEmitter.countedFromInt(function: String): String {
+    val at = scopeBuilder.bindLocal("_at", "at", Span.callSite()).kotlinName
+    val closure =
+        CLOSURE_OF_ONE.matchEntire(function)
+            ?: return if (function.startsWith("{")) function else "{ $at -> ${function.removePrefix("::")}($at.toUsize()) }"
+    val (name, body) = closure.destructured
+    return if (Regex("\\b${Regex.escape(name)}\\b") in body) "{ $at ->\nval $name = $at.toUsize()\n$body }" else function
+}
+
 /** Whether [type] is one of the library's ranges of `usize` or `isize`, which are no `Iterable` of Kotlin's. */
 internal fun isPointerSizedRange(type: String?): Boolean = rangeElement(type) != null
 
@@ -208,6 +222,8 @@ internal fun KotlinJ2KEmitter.renderUntypedElement(expr: Expr, indent: String, s
     if ((type != "Byte" && type != "Short") || rendered.endsWith(".to$type()")) return rendered
     return if (rendered.startsWith("-")) "($rendered).to$type()" else "$rendered.to$type()"
 }
+
+private val CLOSURE_OF_ONE = Regex("(?s)\\{\\s*(\\w+)\\s*->(.*)\\}")
 
 private const val TO_INDEX = ".toIndex()"
 

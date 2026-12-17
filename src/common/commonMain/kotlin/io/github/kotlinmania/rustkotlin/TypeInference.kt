@@ -971,6 +971,7 @@ internal class TypeInference(
         }
         e.qself?.let { return traitFunction(e, it) ?: unknown() }
         constructor(path, e)?.let { return it }
+        variantOf(path)?.takeIf { (_, declared) -> declared.first is Fields.Unit }?.let { (own, _) -> return own }
         if (segments.size > 1) associatedFunction(e, emptyList())?.let { return it }
         val item = itemAt(segments, scope.module)
         when (val declared = item?.item) {
@@ -1334,12 +1335,19 @@ internal class TypeInference(
 
     /** The struct or variant with named fields that [path] names, with the type of each field. */
     private fun structure(path: Path, e: Expr?): Pair<RustType, Map<String, RustType>>? {
-        val (own, fields) = declaredFields(path, e) ?: return null
+        val (own, fields) = declaredFields(path, e) ?: return range(path)
         return own to
             fields.first
                 .toList()
                 .withIndex()
                 .associate { (at, field) -> field.nameAt(at) to typeOf(field.ty, fields.second) }
+    }
+
+    /** One of core's ranges, which is written `Range { start: 7, end: 12 }` where a constant names its type. */
+    private fun range(path: Path): Pair<RustType, Map<String, RustType>>? {
+        val name = path.lastCleanIdent()?.takeIf { it in RANGES } ?: return null
+        val element = unknown()
+        return named(name, element) to mapOf("start" to element, "end" to element)
     }
 
     private fun declaredFields(path: Path, e: Expr?): Pair<RustType.Named, Pair<Fields, TypeScope>>? {

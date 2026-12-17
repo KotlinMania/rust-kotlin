@@ -364,6 +364,7 @@ internal class CompiledCrate(
             is Item.Enum -> "enum ${item.ident}"
             is Item.Trait -> "trait ${item.ident}"
             is Item.Const -> "const ${item.ident} ${item.ty.toTokenStream()}"
+            is Item.Static -> "static ${item.ident} ${item.ty.toTokenStream()}"
             is Item.Impl ->
                 "impl ${item.traitPath?.path?.toTokenStream()} for ${item.selfType.toTokenStream()} " +
                     item.items.filterIsInstance<ImplItem.Fn>().joinToString(" ") { it.sig.ident.toString() }

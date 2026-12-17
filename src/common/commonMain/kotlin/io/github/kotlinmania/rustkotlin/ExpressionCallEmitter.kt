@@ -6301,8 +6301,7 @@ private fun KotlinJ2KEmitter.renderArrayFromFunction(call: Expr.Call, indent: St
     val type = expressionTypes?.typeOf(call) as? SynType.Array ?: return null
     val length = normalizeArrayLengthToIntExpr(renderTypedNumericInitializer(type.len, NumericKind.I32, indent, selfTypeName), type.len, selfTypeName)
     val constructor = renderType(type, selfTypeName).substringBefore('<')
-    val function = renderExpr(element, indent, selfTypeName)
-    return if (function.startsWith("{")) "$constructor($length) $function" else "$constructor($length, $function)"
+    return "$constructor($length) ${countedFromInt(renderExpr(element, indent, selfTypeName))}"
 }
 
 internal fun KotlinJ2KEmitter.renderExprCall(expr: Expr.Call, indent: String, selfTypeName: String?): String {

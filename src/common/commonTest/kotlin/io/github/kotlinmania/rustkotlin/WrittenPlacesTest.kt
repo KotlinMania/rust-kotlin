@@ -110,8 +110,8 @@ class WrittenPlacesTest {
     fun aNewtypeTakenApartInItsParameterIsPutBackWhereItIsWritten() {
         val cell = parts("common/commonMain:cell/Cell.kt").replace(Regex("\\s+"), " ")
         assertContains(cell, "high[7] = ends[0] destructuredArg0.value = xi }")
-        assertContains(cell, "return xi[0u.toUsize()] } finally { destructuredArg0.value = xi }")
-        assertContains(cell, "public fun readOnly(destructuredArg0: Xi): UByte { val xi = destructuredArg0.value return xi[0u.toUsize()] }")
+        assertContains(cell, "return xi[0] } finally { destructuredArg0.value = xi }")
+        assertContains(cell, "public fun readOnly(destructuredArg0: Xi): UByte { val xi = destructuredArg0.value return xi[0] }")
     }
 
     @Test

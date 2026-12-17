@@ -596,10 +596,15 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                 } else {
                     val idxRenderedTy = inferExprRenderedType(indexExpr, selfTypeName)?.removeSuffix("?")?.trim()
                     val baseTyForIdx = asRefInnerBaseTy ?: rawBaseTy
-                    if (idxRenderedTy == "IntRange" || idxRenderedTy == "UsizeRange") {
+                    val isHeldRange = idxRenderedTy.asKotlinRenderedType()?.singleArgOf("Range") == "Usize"
+                    if (idxRenderedTy == "IntRange" || idxRenderedTy == "UsizeRange" || isHeldRange) {
                         val range = renderExpr(indexExpr, indent, selfTypeName)
                         val idx =
-                            if (idxRenderedTy == "IntRange") range else "${atomicRecvExpr(indexExpr, range)}.let { it.start.toIndex()..it.endInclusive.toIndex() }"
+                            when {
+                                idxRenderedTy == "IntRange" -> range
+                                isHeldRange -> "${atomicRecvExpr(indexExpr, range)}.let { it.start.toIndex() until it.end.toIndex() }"
+                                else -> "${atomicRecvExpr(indexExpr, range)}.let { it.start.toIndex()..it.endInclusive.toIndex() }"
+                            }
                         val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
                         when {
                             isVecBase -> "$baseAtom.asSlice().slice($idx)"

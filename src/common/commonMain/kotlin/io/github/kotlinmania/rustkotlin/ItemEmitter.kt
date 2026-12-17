@@ -2559,6 +2559,8 @@ private val ENUM_SCALAR_CONVERSION_SPECS =
         "toUInt" to "UInt",
         "toLong" to "Long",
         "toULong" to "ULong",
+        "toIsize" to "Isize",
+        "toUsize" to "Usize",
     )
 
 internal fun KotlinJ2KEmitter.applyCrossFileTraitImpls(
@@ -3037,6 +3039,7 @@ private fun KotlinJ2KEmitter.appendDiscriminantConversionMethods(
 ) {
     val memberWalker = KotlinTokenWalker(attachedMembers)
     for ((fnName, retType) in ENUM_SCALAR_CONVERSION_SPECS) {
+        if (headerContext.rawAbiMode && retType.endsWith("size")) continue
         if (!memberWalker.declaresFunctionNamed(fnName)) {
             val renderedRet = kotlinBuiltinTypeName(retType)
             val bodyExpr = if (renderedRet == directType) sourceExpr else "$sourceExpr.$fnName()"
