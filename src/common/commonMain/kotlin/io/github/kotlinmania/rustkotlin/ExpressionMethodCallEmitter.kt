@@ -7125,7 +7125,8 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
         "Vec" !in inspector.declaredTypeNames &&
             (if (srcTy == null) inferredVecElement(srcExpr, selfTypeName) != null else srcTy.asKotlinRenderedType()?.simpleName == "Vec")
     val srcAtom = (if (isAtomicPostfixReceiver(srcExpr, srcRendered)) srcRendered else "($srcRendered)") + if (isVec) ".asSlice()" else ""
-    val startOffset = rangeExpr?.let { it.start?.let { s -> renderTypedNumericInitializer(s, NumericKind.I32, indent, selfTypeName) } ?: "0" }
+    val dstIsVec = "Vec" !in inspector.declaredTypeNames && dstTy?.asKotlinRenderedType()?.simpleName == "Vec"
+    val startOffset = rangeExpr?.let { it.start?.let { s -> renderTypedNumericInitializer(s, if (dstIsVec) NumericKind.USIZE else NumericKind.I32, indent, selfTypeName) } ?: "0" }
     if (dstIsPrimArray && srcIsPrimArray) {
         return if (startOffset != null) "$srcAtom.copyInto($dstAtom, destinationOffset = $startOffset)" else "$srcAtom.copyInto($dstAtom)"
     }
@@ -7134,7 +7135,8 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
         val dstVar = "dstTmp$suffix"
         val srcVar = "srcTmp$suffix"
         val idxVar = "idxTmp$suffix"
-        val destIdx = if (startOffset == null || startOffset == "0") idxVar else "($startOffset) + $idxVar"
+        val at = if (dstIsVec) "$idxVar.toUsize()" else idxVar
+        val destIdx = if (startOffset == null || startOffset == "0") at else "($startOffset) + $at"
         return "run { val $dstVar = $dstAtom; val $srcVar = $srcAtom; for ($idxVar in $srcVar.indices) $dstVar[$destIdx] = $srcVar[$idxVar] }"
     }
     return null

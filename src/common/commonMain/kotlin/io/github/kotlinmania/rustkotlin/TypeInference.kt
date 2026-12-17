@@ -979,7 +979,7 @@ internal class TypeInference(
         e.qself?.let { return traitFunction(e, it) ?: unknown() }
         constructor(path, e)?.let { return it }
         variantOf(path)?.takeIf { (_, declared) -> declared.first is Fields.Unit }?.let { (own, _) -> return own }
-        if (segments.size > 1) associatedFunction(e, emptyList())?.let { return it }
+        if (segments.size > 1) (associatedFunction(e, emptyList()) ?: associatedConstant(path))?.let { return it }
         val item = itemAt(segments, scope.module)
         when (val declared = item?.item) {
             is Item.Fn -> return function(e, declared.sig, instantiate(declared.sig.generics, argumentsOf(path.segments.last()?.arguments), scope, item.module), TypeScope(item.module))
@@ -1117,6 +1117,34 @@ internal class TypeInference(
         }
     }
 
+    /** The function that is one of [overloads], which the port of a dependency has by one name, where they all give one type. */
+    private fun sameResult(overloads: List<Pair<CrateImpl, Signature>>, type: RustType.Named, given: List<RustType>): RustType.Named? {
+        val (impl, sig) = overloads.first()
+        val results = overloads.map { (_, sig) -> extractReturnSynType(sig.output)?.toTokenStream()?.toString() }
+        if (results.distinct().size > 1 || sig.generics.parameterNames().isNotEmpty()) return null
+        val (self, names) = selfOf(impl)
+        unify(self, type)
+        return RustType.Named(RustType.FN, given.map { unknown() } + typeOf(sig.output, implScope(impl, self, names)))
+    }
+
+    /** The type of `N0::LIMBS_USED`, a constant that the type has from one `impl` of its own. */
+    private fun associatedConstant(path: Path): RustType? {
+        val type = typeAt(path.withoutLast(), scope) as? RustType.Named ?: return null
+        val name = path.lastCleanIdent()
+        val (impl, constant) =
+            crate
+                .implsOf(type.item ?: return null)
+                .flatMap { impl ->
+                    impl.item.items
+                        .filterIsInstance<ImplItem.Const>()
+                        .filter { it.ident.cleanIdent() == name }
+                        .map { impl to it }
+                }.singleOrNull() ?: return null
+        val (self, names) = selfOf(impl)
+        unify(self, type)
+        return typeOf(constant.ty, implScope(impl, self, names))
+    }
+
     /** The function that `AsChunks::from` names, of the implementation that takes [given]. */
     private fun associatedFunction(e: Expr.Path, given: List<RustType>): RustType.Named? {
         val segments = e.path.segments.toList()
@@ -1133,10 +1161,9 @@ internal class TypeInference(
                     .map { impl to it.sig }
             }
         val called = if (candidates.size == 1) candidates else candidates.filter { (impl, sig) -> isCalled(impl, sig, type, given, type) }
-        if (called.size > 1) {
-            declaredFunction(e, type, called)?.let { return it }
-            if (item.module.firstOrNull()?.startsWith(DEPENDENCY) == true) return null
-        }
+        val isOfDependency = item.module.firstOrNull()?.startsWith(DEPENDENCY) == true
+        if (called.size > 1) declaredFunction(e, type, called)?.let { return it }
+        if (isOfDependency && called.size != 1 && candidates.isNotEmpty()) return sameResult(called.ifEmpty { candidates }, type, given)
         val (impl, sig) = called.firstOrNull() ?: return null
         if (impl.item.traitPath != null) implemented[e] = ImplementedCall(type, given, called.take(1))
         val (self, names) = selfOf(impl)

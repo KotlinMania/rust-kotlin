@@ -66,6 +66,21 @@ class UsizeInPlaceTest {
     }
 
     @Test
+    fun aConstantOfATypeIsComparedInItsOwnType() {
+        assertContains(text, "LIMBS_USED == 2u.toUsize()")
+    }
+
+    @Test
+    fun aVecIsCopiedIntoAtAUsize() {
+        assertContains(text, "[(n) + idxTmp0.toUsize()] = srcTmp0[idxTmp0]")
+    }
+
+    @Test
+    fun aSumOfBytesIsAByte() {
+        assertContains(text, "sum = (sum + a).toUByte()")
+    }
+
+    @Test
     fun whatIsTakenInsteadOfNoneIsOfTheTypeThatIsHeld() {
         assertContains(text, "x?.let(NonZeroUsize::get) ?: 0u.toUsize()")
     }
@@ -104,6 +119,19 @@ pub fn is_whole(at: usize, rest: &[u8], len: usize) -> bool {
     assert_eq!((at, rest.len()), (len, 0));
     true
 }
+pub fn padded(n: usize) -> Vec<u8> {
+    let mut made = vec![0u8; n + 2];
+    made[n..].copy_from_slice(&[1u8, 2]);
+    made
+}
+pub fn total(parts: &[(u8, u8)]) -> u8 {
+    let mut sum = 0;
+    for &(a, _) in parts { sum += a; }
+    sum
+}
+pub struct N0(u64);
+impl N0 { const LIMBS_USED: usize = 64 / 32; }
+pub fn takes_two() -> bool { N0::LIMBS_USED == 2 }
 pub fn held(x: Option<core::num::NonZeroUsize>) -> usize { x.map(core::num::NonZeroUsize::get).unwrap_or(0) }
 pub fn head(data: &[u8]) -> u8 { data[0] }
 pub fn head_of_two() -> u8 {

@@ -3208,6 +3208,8 @@ private fun executeTranslate(
                             val test = CargoTestOfLibrary(harness.libraryCrateAlias).rewrite(file)
                             val source = testModule.joinToString("/", postfix = ".rs") to test.toTokenStream().toString()
                             val metadata = libraryMetadata(libraryInput, harness.librarySourceRoot, mapOf(source))
+                            val ownModules = libraryAliases.map { listOf(DEPENDENCY + it) }
+                            metadata.crateInference.dependencies = targetAbi.declarations.filter { it.module !in ownModules }
                             metadata.inSession {
                                 renderCargoIntegrationTestVariant(
                                     variant.copy(profile = libraryProfile, recognized = unit.copy(file = test)),

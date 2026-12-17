@@ -150,7 +150,8 @@ private fun KotlinJ2KEmitter.narrowed(text: String, operand: Expr, kind: Numeric
 /** `bytes[0] = (bytes[0] - 1u.toUByte()).toUByte()` for `bytes[0] -= 1`: Kotlin's arithmetic makes an `Int` or a `UInt` of what is narrower. */
 private fun KotlinJ2KEmitter.narrowedAssignment(op: BinOp, place: Expr, left: String, right: String, kind: NumericKind?): String? {
     val (_, narrow) = narrowWidenAndNarrowMethods(kind, allowUnsigned = true) ?: return null
-    if (!isCompoundAssignOp(op) || compoundBitwiseKotlinOp(op) != null || unwrapParenOrGroupExpr(place) !is Expr.Index) return null
+    if (!isCompoundAssignOp(op) || compoundBitwiseKotlinOp(op) != null) return null
+    if (unwrapParenOrGroupExpr(place).let { it !is Expr.Index && it !is Expr.Path && it !is Expr.Field }) return null
     return "$left = ($left ${renderBinOp(op).removeSuffix("=")} $right).$narrow"
 }
 

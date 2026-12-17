@@ -82,6 +82,20 @@ class CargoTestOfLibraryTest {
         assertFalse("import io.github.kotlinmania.demo.sample\n" in test, test)
     }
 
+    /** A test is compiled with the crates that the library depends on, and knows what their Kotlin declares. */
+    @Test
+    fun whatTheLibraryDependsOnIsKnown() {
+        writeFile(KmPath(root, "reading-kotlin/rustkotlin.properties"), "project.namespace=io.github.kotlinmania.reading\n")
+        writeFile(KmPath(root, "reading-kotlin/src/common/commonMain/kotlin/Input.kt"), READING.trimIndent() + "\n")
+        val text =
+            translate(
+                "Cargo.toml" to "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nreading = \"1\"",
+                "src/lib.rs" to "pub const BYTES: [u8; 2] = [1, 2];",
+                "tests/reads.rs" to READS,
+            )("commonTest:tests/reads/ReadsTests.kt")
+        assertContains(text, "listOf(Pair(1u.toUByte(), 2u.toUsize()), Pair(2u.toUByte(), 3u.toUsize()))")
+    }
+
     @Test
     fun aMacroOfTheTestsAloneEmbedsItsFile() {
         val tests =
@@ -101,6 +115,33 @@ class CargoTestOfLibraryTest {
     }
 
     private companion object {
+        const val READING = """
+            package io.github.kotlinmania.reading
+
+            public class Input private constructor(private val bytes: List<UByte>) {
+                public fun <R> readAll(read: (Input) -> R): R = read(this)
+
+                public companion object {
+                    public fun from(bytes: List<UByte>): Input = Input(bytes)
+
+                    public fun from(of: Input): Input = of
+                }
+            }
+        """
+
+        const val READS = """
+            use demo::BYTES;
+
+            #[test]
+            fn lengths() {
+                let found = reading::Input::from(&BYTES).read_all(|_| 3usize);
+                let least = &[(1u8, 2), (2u8, 3)];
+                for &(_, n) in least {
+                    assert!(found >= n);
+                }
+            }
+        """
+
         const val LIB = "pub mod seal;"
         const val SEAL = """
             pub const TAG_LEN: usize = 16;
