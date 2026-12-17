@@ -880,4 +880,31 @@ class TranslatorSemanticsFixesTest {
         assertFalse("value.clone()" in osB, osB)
         assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in osB, osB)
     }
+
+    @Test
+    fun coercedCNumberReturnAndArgumentOmitMemberConversionImports() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                use core::ffi::{c_int, c_long, c_uint, c_ulong};
+
+                extern "C" {
+                    fn raw_call() -> c_long;
+                    fn take_ulong(v: c_ulong);
+                }
+
+                pub unsafe fn wrap_return() -> c_int {
+                    raw_call()
+                }
+
+                pub fn forward_speed(speed: c_uint) {
+                    unsafe { take_ulong(speed) };
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(kt, ".toCInt()")
+        assertContains(kt, ".toCUlong()")
+        assertFalse("import io.github.kotlinmania.rustlang.core.ffi.primitives.toCInt" in kt, kt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ffi.primitives.toCUlong" in kt, kt)
+    }
 }

@@ -3562,7 +3562,13 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
             NumericKind.I128, NumericKind.U128 -> rendered
             else -> {
                 val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(kind)
-                if (rendered.endsWith(suffix)) rendered else "$recv$suffix"
+                if (rendered.endsWith(suffix)) {
+                    rendered
+                } else {
+                    val emitted = "$recv$suffix"
+                    recordNumericConversionCall(suffix.removePrefix(".").removeSuffix("()"), emitted, inferred)
+                    emitted
+                }
             }
         }
     }
@@ -3585,7 +3591,13 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
         val inferred = inferExprNumericKind(core, selfTypeName)
         if (inferred != null && inferred != kind) {
             val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(kind)
-            return if (!hasTopLevelOperatorOutsidePostfix(rendered) && rendered.endsWith(suffix)) rendered else "$recv$suffix"
+            return if (!hasTopLevelOperatorOutsidePostfix(rendered) && rendered.endsWith(suffix)) {
+                rendered
+            } else {
+                val emitted = "$recv$suffix"
+                recordNumericConversionCall(suffix.removePrefix(".").removeSuffix("()"), emitted, inferred)
+                emitted
+            }
         }
     }
     return rendered
