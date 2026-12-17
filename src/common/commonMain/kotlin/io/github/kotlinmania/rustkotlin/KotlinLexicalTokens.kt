@@ -1504,6 +1504,7 @@ internal class KotlinCodeTokenIndex(
     val unqualifiedCallNames: Set<String>
     val dotCallMemberNames: Set<String>
     val dotCallMemberCounts: Map<String, Int>
+    private val dotCallOffsets: Map<String, List<Int>>
     val nonThisDotCallMemberNames: Set<String>
     val maxTupleDestructuringArity: Int
     val hasZeroArgDotInvCall: Boolean
@@ -1515,6 +1516,7 @@ internal class KotlinCodeTokenIndex(
         val unqualifiedCalls = HashSet<String>()
         val dotCalls = HashSet<String>()
         val dotCallCounts = HashMap<String, Int>()
+        val dotOffsets = HashMap<String, MutableList<Int>>()
         val nonThisDotCalls = HashSet<String>()
         var maxTuple = 0
         var sawDotInv = false
@@ -1551,6 +1553,7 @@ internal class KotlinCodeTokenIndex(
                     if (openCh == '(' || openCh == '{' || openCh == '<') {
                         dotCalls += member
                         dotCallCounts[member] = (dotCallCounts[member] ?: 0) + 1
+                        dotOffsets.getOrPut(member) { mutableListOf() }.add(tok.start)
                         if (anyIdentAt(lastNonTriviaIdx) != "this") {
                             nonThisDotCalls += member
                         }
@@ -1583,6 +1586,7 @@ internal class KotlinCodeTokenIndex(
         unqualifiedCallNames = unqualifiedCalls
         dotCallMemberNames = dotCalls
         dotCallMemberCounts = dotCallCounts
+        dotCallOffsets = dotOffsets
         nonThisDotCallMemberNames = nonThisDotCalls
         maxTupleDestructuringArity = maxTuple
         hasZeroArgDotInvCall = sawDotInv
@@ -1600,6 +1604,30 @@ internal class KotlinCodeTokenIndex(
     fun hasMemberCall(memberName: String): Boolean = memberName in dotCallMemberNames
 
     fun memberCallCount(memberName: String): Int = dotCallMemberCounts[memberName] ?: 0
+
+    fun allZeroArgMemberCallsMatch(memberName: String, knownCallSnippets: Set<String>): Boolean {
+        val offsets = dotCallOffsets[memberName] ?: return false
+        if (offsets.isEmpty() || knownCallSnippets.isEmpty()) return false
+        val suffix = ".$memberName()"
+        for (dotStart in offsets) {
+            val callEnd = dotStart + suffix.length
+            if (callEnd > source.length || !source.regionMatches(dotStart, suffix, 0, suffix.length)) {
+                return false
+            }
+            val matched =
+                knownCallSnippets.any { snippet ->
+                    val start = callEnd - snippet.length
+                    start >= 0 &&
+                        source.regionMatches(start, snippet, 0, snippet.length) &&
+                        (start == 0 || (source[start - 1] != '.' && !isKotlinIdentChar(source[start - 1])))
+                }
+            if (!matched) return false
+        }
+        return true
+    }
+
+    private fun isKotlinIdentChar(ch: Char): Boolean =
+        ch.isLetterOrDigit() || ch == '_' || ch == '$' || ch == '`'
 
     private fun findMatchingParenAnyDepth(openIdx: Int): Int {
         val baseInterp = tokens[openIdx].interpolationDepth

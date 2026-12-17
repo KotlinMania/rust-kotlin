@@ -771,4 +771,72 @@ class TranslatorSemanticsFixesTest {
         assertContains(jvmActuals, ".toCDouble()")
         assertContains(jvmActuals, ".toCFloat()")
     }
+
+    @Test
+    fun derivedCloneStructWithNestedCloneStructOmitsCoreCloneImport() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                #[derive(Clone)]
+                pub struct Inner {
+                    pub x: u32,
+                }
+
+                #[derive(Clone)]
+                pub struct Outer {
+                    pub inner: Inner,
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(kt, "public open fun clone(): Outer = Outer(inner.clone())")
+        assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in kt, kt)
+    }
+
+    @Test
+    fun numericConversionExtensionImportsOmittedWhenAllCallsAreMemberMethods() {
+        val onlyMemberKt =
+            renderSingleKotlinFile(
+                """
+                use core::ffi::c_int;
+
+                pub fn c_as_usize(v: c_int) -> usize {
+                    v as usize
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(onlyMemberKt, "return v.toUsize()")
+        assertFalse("import io.github.kotlinmania.rustlang.core.toUsize" in onlyMemberKt, onlyMemberKt)
+
+        val mixedKt =
+            renderSingleKotlinFile(
+                """
+                use core::ffi::c_int;
+
+                pub fn both_as_usize(a: c_int, b: i32) -> usize {
+                    (a as usize) + (b as usize)
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(mixedKt, "b.toUsize()")
+        assertContains(mixedKt, "import io.github.kotlinmania.rustlang.core.toUsize")
+    }
+
+    @Test
+    fun sizeOfCastToIsizeOmitsTopLevelToIsizeImport() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                #[repr(C)]
+                pub struct Foo {
+                    pub a: u32,
+                }
+
+                pub fn foo_size_signed() -> isize {
+                    core::mem::size_of::<Foo>() as isize
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(kt, ".toIsize()")
+        assertFalse("import io.github.kotlinmania.rustlang.core.toIsize" in kt, kt)
+    }
 }

@@ -720,8 +720,12 @@ internal fun KotlinJ2KEmitter.convertNumericReceiver(
         "Byte", "kotlin.Byte", "Short", "kotlin.Short", "Int", "kotlin.Int", "Long", "kotlin.Long",
         "UByte", "kotlin.UByte", "UShort", "kotlin.UShort", "UInt", "kotlin.UInt", "ULong", "kotlin.ULong",
         "Isize", "Usize", "Double", "kotlin.Double",
-        ->
-            "$recv${NUMERIC_SUFFIX_BY_KIND.getValue(requireNotNull(targetKind))}"
+        -> {
+            val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(requireNotNull(targetKind))
+            val emitted = "$recv$suffix"
+            recordNumericConversionCall(suffix.removePrefix(".").removeSuffix("()"), emitted, sourceKind)
+            emitted
+        }
         "Float", "kotlin.Float" -> "$recv.toFloat()"
         "U128" ->
             convertTo128BitBoxedNumeric(
@@ -760,7 +764,11 @@ internal fun KotlinJ2KEmitter.convertNumericReceiver(
                     } else {
                         ""
                     }
-                "$recv$viaRust${NUMERIC_SUFFIX_BY_KIND.getValue(targetKind)}"
+                val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(targetKind)
+                val emitted = "$recv$viaRust$suffix"
+                val effectiveSourceKind = if (viaRust.isEmpty()) sourceKind else sourceKind?.inRust(activeCfgProfile)
+                recordNumericConversionCall(suffix.removePrefix(".").removeSuffix("()"), emitted, effectiveSourceKind)
+                emitted
             } else {
                 recv
             }

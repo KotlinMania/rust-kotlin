@@ -46,7 +46,10 @@ internal fun KotlinJ2KEmitter.copyReadValue(
     return when {
         type in PRIMITIVE_ARRAY_TYPES -> "$atom.copyOf()"
         isWritten && place is Expr.Unary && type.startsWith("List<") && isArrayPlace(place) -> "$atom.toMutableList()"
-        isClonedCopyType(type) -> "$atom.clone()"
+        isClonedCopyType(type) -> {
+            memberResolvedCloneCallCount++
+            "$atom.clone()"
+        }
         else -> rendered
     }
 }
@@ -74,7 +77,10 @@ internal fun KotlinJ2KEmitter.copyBoundValue(
     return when {
         !isShared || type == null -> rendered
         type in PRIMITIVE_ARRAY_TYPES -> "($rendered).copyOf()"
-        isClonedCopyType(type) -> "($rendered).clone()"
+        isClonedCopyType(type) -> {
+            memberResolvedCloneCallCount++
+            "($rendered).clone()"
+        }
         else -> rendered
     }
 }
@@ -161,7 +167,10 @@ internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String,
     return when {
         type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
         type.startsWith("MutableList<") -> "$name.toMutableList()"
-        isClonedOnItsOwn(type, declared) -> if (type.endsWith("?")) "$name?.clone()" else "$name.clone()"
+        isClonedOnItsOwn(type, declared) -> {
+            memberResolvedCloneCallCount++
+            if (type.endsWith("?")) "$name?.clone()" else "$name.clone()"
+        }
         else -> name
     }
 }
@@ -212,7 +221,10 @@ internal fun KotlinJ2KEmitter.copyRepeatedValue(value: Expr, name: String): Stri
     val type = inferExprRenderedType(value, null)?.trim() ?: return name
     return when {
         type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
-        isClonedCopyType(type) -> "$name.clone()"
+        isClonedCopyType(type) -> {
+            memberResolvedCloneCallCount++
+            "$name.clone()"
+        }
         else -> name
     }
 }

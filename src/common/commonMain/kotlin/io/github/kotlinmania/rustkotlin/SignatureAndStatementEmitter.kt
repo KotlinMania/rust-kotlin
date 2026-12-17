@@ -7264,7 +7264,10 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
                 val binding =
                     when {
                         hasWritableSliceReceiver -> "by this"
-                        needsByValueClone -> "= this.clone()"
+                        needsByValueClone -> {
+                            memberResolvedCloneCallCount++
+                            "= this.clone()"
+                        }
                         else -> "= this"
                     }
                 shadows += "${innerIndent}$kw $shadowSelf $binding"

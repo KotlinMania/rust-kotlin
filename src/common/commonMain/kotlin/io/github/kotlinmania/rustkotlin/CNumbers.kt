@@ -66,6 +66,45 @@ private val C_NUMBERS: List<CNumber> =
 /** The functions that make one of C's numbers of another number: `toCInt` and the rest. */
 internal val C_CONVERSIONS: List<String> = C_NUMBERS.map { "to${it.kotlinName}" }
 
+private val MEMBER_C_CONVERSIONS_BY_KIND: Map<NumericKind, Set<String>> =
+    mapOf(
+        NumericKind.C_CHAR to C_CONVERSIONS.toSet(),
+        NumericKind.C_SCHAR to setOf("toCChar", "toCSchar", "toCUchar", "toCInt"),
+        NumericKind.C_UCHAR to setOf("toCChar", "toCSchar", "toCUchar", "toCInt"),
+        NumericKind.C_SHORT to setOf("toCShort", "toCUshort", "toCInt"),
+        NumericKind.C_USHORT to setOf("toCShort", "toCUshort", "toCInt"),
+        NumericKind.C_INT to setOf("toCInt", "toCUint", "toCLong", "toCUlong", "toCLonglong", "toCUlonglong"),
+        NumericKind.C_UINT to setOf("toCInt", "toCUint", "toCLong", "toCUlong", "toCLonglong", "toCUlonglong"),
+        NumericKind.C_LONG to setOf("toCInt", "toCLong", "toCUlong", "toCLonglong"),
+        NumericKind.C_ULONG to setOf("toCUint", "toCLong", "toCUlong", "toCUlonglong"),
+        NumericKind.C_LONGLONG to setOf("toCLong", "toCLonglong", "toCUlonglong"),
+        NumericKind.C_ULONGLONG to setOf("toCUlong", "toCLonglong", "toCUlonglong"),
+        NumericKind.C_FLOAT to setOf("toCFloat", "toCDouble"),
+        NumericKind.C_DOUBLE to setOf("toCFloat", "toCDouble"),
+    )
+
+internal fun hasMemberNumericConversion(sourceKind: NumericKind?, methodName: String): Boolean {
+    if (sourceKind == null) return false
+    return when (methodName) {
+        "toUsize", "toIsize" ->
+            sourceKind == NumericKind.USIZE || sourceKind == NumericKind.ISIZE || sourceKind.isOfC
+        else -> methodName in MEMBER_C_CONVERSIONS_BY_KIND[sourceKind].orEmpty()
+    }
+}
+
+internal fun KotlinJ2KEmitter.recordNumericConversionCall(
+    methodName: String,
+    emittedCall: String,
+    sourceKind: NumericKind?,
+) {
+    if (methodName != "toUsize" && methodName != "toIsize" && methodName !in C_CONVERSIONS) return
+    if (hasMemberNumericConversion(sourceKind, methodName)) {
+        memberResolvedConversionCalls.getOrPut(methodName) { hashSetOf() }.add(emittedCall)
+    } else {
+        extensionResolvedConversionMethods += methodName
+    }
+}
+
 private val C_NUMBERS_BY_KIND: Map<NumericKind, CNumber> = C_NUMBERS.associateBy(CNumber::kind)
 
 private val C_NUMBERS_BY_NAME: Map<String, CNumber> = C_NUMBERS.associateBy(CNumber::rustName) + C_NUMBERS.associateBy(CNumber::kotlinName)

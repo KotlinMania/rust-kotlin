@@ -348,6 +348,8 @@ internal class KotlinJ2KEmitter(
     internal var usesRustChar: Boolean = false
     internal var memberResolvedCloneCallCount: Int = 0
     internal var memberResolvedLenCallCount: Int = 0
+    internal val memberResolvedConversionCalls: MutableMap<String, MutableSet<String>> = hashMapOf()
+    internal val extensionResolvedConversionMethods: MutableSet<String> = hashSetOf()
     internal var inWrappingMethodChain: Boolean = false
     internal var inInlineComparatorClosure: Boolean = false
     internal var usesSourceOption: Boolean = false
@@ -1422,9 +1424,20 @@ private class KotlinFileImportSynthesizer(
                         ) &&
                         emitter.memberResolvedLenCallCount > 0 &&
                         emitter.memberResolvedLenCallCount == bodyTokens.memberCallCount("len")
+                val isOnlyLocalMemberConversionCall =
+                    (
+                        (extPkg == activeCoreNs && extName in setOf("toUsize", "toIsize")) ||
+                            (extPkg == "$activeCoreNs.ffi.primitives" && extName in C_CONVERSIONS)
+                    ) &&
+                        extName !in emitter.extensionResolvedConversionMethods &&
+                        bodyTokens.allZeroArgMemberCallsMatch(
+                            extName,
+                            emitter.memberResolvedConversionCalls[extName].orEmpty(),
+                        )
                 if (!isOnlyThisFmtCall &&
                     !isOnlyLocalMemberCloneCall &&
                     !isOnlyLocalMemberLenCall &&
+                    !isOnlyLocalMemberConversionCall &&
                     canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone") &&
                     bodyTokens.hasMemberCall(extName)
                 ) {

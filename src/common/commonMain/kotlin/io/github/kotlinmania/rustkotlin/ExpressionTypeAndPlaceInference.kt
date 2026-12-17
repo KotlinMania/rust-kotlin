@@ -4065,7 +4065,10 @@ internal fun KotlinJ2KEmitter.coerceRenderedNarrowLiteral(sourceExpr: Expr, rend
     val recv = if (isAtomicPostfixReceiver(sourceExpr, rendered)) rendered else "($rendered)"
     if (kind != NumericKind.U8 && kind != NumericKind.U16 && kind != NumericKind.I8 && kind != NumericKind.I16) return rendered
     val suffix = NUMERIC_COERCE_SUFFIX_BY_KIND[kind] ?: return rendered
-    return if (rendered.endsWith(".$suffix")) rendered else "$recv.$suffix"
+    if (rendered.endsWith(".$suffix")) return rendered
+    val emitted = "$recv.$suffix"
+    recordNumericConversionCall(suffix.removeSuffix("()"), emitted, inferExprNumericKind(sourceExpr, selfTypeName = null))
+    return emitted
 }
 
 internal fun KotlinJ2KEmitter.isUnsignedKind(kind: NumericKind): Boolean =
@@ -4079,7 +4082,10 @@ internal fun KotlinJ2KEmitter.coerceRenderedNumericExpr(sourceExpr: Expr, render
         return convertNumericReceiver(recv, numericKindToPureTypeName(kind), inferExprNumericKind(sourceExpr, selfTypeName = null))
     }
     val suffix = NUMERIC_COERCE_SUFFIX_BY_KIND[kind] ?: return rendered
-    return if (rendered.endsWith(".$suffix")) rendered else "$recv.$suffix"
+    if (rendered.endsWith(".$suffix")) return rendered
+    val emitted = "$recv.$suffix"
+    recordNumericConversionCall(suffix.removeSuffix("()"), emitted, inferExprNumericKind(sourceExpr, selfTypeName = null))
+    return emitted
 }
 
 internal fun KotlinJ2KEmitter.numericKindToPureTypeName(kind: NumericKind): String =
