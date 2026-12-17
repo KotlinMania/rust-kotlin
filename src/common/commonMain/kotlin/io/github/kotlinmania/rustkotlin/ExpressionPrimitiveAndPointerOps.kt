@@ -138,7 +138,7 @@ internal object PrimitiveNumericOpCatalog {
         return when {
             rawMethod.startsWith("checked_") -> "$primTy?"
             rawMethod.startsWith("overflowing_") -> "Pair<$primTy, Boolean>"
-            rawMethod in integerBitCountMethods -> "UInt"
+            rawMethod in integerBitCountMethods -> emitter.kotlinBuiltinTypeName("UInt")
             else -> primTy
         }
     }

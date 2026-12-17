@@ -486,6 +486,16 @@ class TranslatorSemanticsFixesTest {
                     ma
                 }
 
+                pub enum Interrupt {
+                    Gpio = 4,
+                    Interrupt = 30,
+                }
+
+                #[repr(u32)]
+                pub enum SubInterrupt {
+                    Gpio = Interrupt::Gpio as u32,
+                }
+
                 pub struct CpuSet {
                     bits: [u64; 4],
                 }
@@ -500,6 +510,9 @@ class TranslatorSemanticsFixesTest {
                 """.trimIndent(),
             ).text
         assertContains(kt, "i.countOnes()")
+        assertFalse("countOnes().toUInt()" in kt, kt)
+        assertContains(kt, "Interrupt.Gpio.value")
+        assertFalse("Interrupt.Gpio.value.toUInt()" in kt, kt)
         assertContains(kt, "ma.toUInt()")
         assertFalse("ma.toCUint()" in kt, kt)
         assertFalse("toCUlong().toULong()" in kt, kt)

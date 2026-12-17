@@ -4,6 +4,7 @@ import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
@@ -395,8 +396,9 @@ internal class CastExpressionLowering(
                 }
             return emitter.convertNumericReceiver(clampedRecv, canonicalNumericTarget, effectiveFloatSourceKind)
         }
-        if ((sourceKind != null && emitter.numericKindToPureTypeName(sourceKind) == canonicalNumericTarget) ||
-            emitter.isAlreadyRenderedAsNumericKind(inner, emitter.canonicalNumericTargetKind(canonicalNumericTarget))
+        val targetCastKind = emitter.canonicalNumericTargetKind(canonicalNumericTarget)
+        if ((sourceKind != null && (sourceKind == targetCastKind || emitter.numericKindToPureTypeName(sourceKind) == canonicalNumericTarget)) ||
+            emitter.isAlreadyRenderedAsNumericKind(inner, targetCastKind)
         ) {
             return inner
         }
@@ -441,11 +443,33 @@ internal class CastExpressionLowering(
                             return emitter.convertNumericReceiver(variantIndex.toString(), canonicalNumericTarget, NumericKind.I32)
                         }
                     }
+                    val sameFileEnumKind =
+                        sameFileNestedItems(emitter.file.items)
+                            .filterIsInstance<Item.Enum>()
+                            .firstOrNull { !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == prevKtType }
+                            ?.let { enumDecl ->
+                                val variants = enumDecl.variants.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                                val isSimpleEnum = variants.isNotEmpty() && variants.all { it.fields is Fields.Unit }
+                                val hasVariantCollidingWithTypeName =
+                                    isSimpleEnum && variants.any { rustTypeIdentToKotlin(it.ident.toString()) == prevKtType }
+                                emitter.extractEnumReprKotlinType(enumDecl.attrs)?.let(emitter::canonicalNumericTargetKind)
+                                    ?: if (isSimpleEnum &&
+                                        enumDecl.generics.params.isEmpty() &&
+                                        (emitter.headerContext.rawAbiMode || emitter.headerContext.finalClasses || hasVariantCollidingWithTypeName)
+                                    ) {
+                                        NumericKind.U32
+                                    } else if (isSimpleEnum && variants.any { it.discriminant != null }) {
+                                        NumericKind.I32
+                                    } else {
+                                        null
+                                    }
+                            }
                     val enumKind =
-                        emitter.scopedAbiKeysForRenderedType(prevKtType).firstNotNullOfOrNull { k ->
-                            emitter.numericKindFromScannerCode(emitter.headerContext.crateNumericTypeKinds[k])
-                                ?: emitter.headerContext.crateSimpleEnumReprs[k]?.let(emitter::resolveNumericKind)
-                        } ?: if (emitter.headerContext.rawAbiMode || emitter.headerContext.finalClasses) NumericKind.U32 else NumericKind.I32
+                        sameFileEnumKind
+                            ?: emitter.scopedAbiKeysForRenderedType(prevKtType).firstNotNullOfOrNull { k ->
+                                emitter.numericKindFromScannerCode(emitter.headerContext.crateNumericTypeKinds[k])
+                                    ?: emitter.headerContext.crateSimpleEnumReprs[k]?.let(emitter::canonicalNumericTargetKind)
+                            } ?: if (emitter.headerContext.rawAbiMode || emitter.headerContext.finalClasses) NumericKind.U32 else NumericKind.I32
                     return emitter.convertNumericReceiver("$atomicRecv.value", canonicalNumericTarget, enumKind)
                 }
             }
@@ -687,7 +711,7 @@ internal fun KotlinJ2KEmitter.convertNumericReceiver(
     sourceKind: NumericKind? = null,
 ): String {
     val targetKind = canonicalNumericTargetKind(canonicalNumericTarget)
-    if ((sourceKind != null && numericKindToPureTypeName(sourceKind) == canonicalNumericTarget) ||
+    if ((sourceKind != null && (sourceKind == targetKind || numericKindToPureTypeName(sourceKind) == canonicalNumericTarget)) ||
         isAlreadyRenderedAsNumericKind(recv, targetKind)
     ) {
         return recv
