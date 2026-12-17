@@ -3078,17 +3078,28 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
         }
         val loopHeader =
             when {
-                bindings.isEmpty() -> scopeBuilder.bindLocal("_unused", "unused", expr.pat.span()).kotlinName
+                bindings.isEmpty() -> scopeBuilder.bindLocal("_ignored", "ignored", expr.pat.span()).kotlinName
                 bindings.size == 1 -> bindings[0]
                 else -> "(${bindings.joinToString(", ")})"
             }
         val bodyText = renderBlock(expr.body, indent, selfTypeName)
+        val effectiveLoopHeader =
+            if (bindings.size > 1) {
+                val bodyWalker = KotlinTokenWalker(bodyText)
+                val sanitized =
+                    bindings.map { binding ->
+                        if (binding != "_" && binding != "ignored" && !bodyWalker.containsIdentifier(binding)) "_" else binding
+                    }
+                "(${sanitized.joinToString(", ")})"
+            } else {
+                loopHeader
+            }
         val narrowed = narrowedRangeItem(this, effectiveIterExpr, iterElemTy)?.removePrefix("it")
-        if (narrowed != null && bindings.size == 1 && Regex("\\b${Regex.escape(loopHeader)}\\b") in bodyText) {
+        if (narrowed != null && bindings.size == 1 && Regex("\\b${Regex.escape(effectiveLoopHeader)}\\b") in bodyText) {
             val at = scopeBuilder.bindLocal("_at", "at", expr.pat.span()).kotlinName
-            "for ($at in $iterText) ${bodyText.replaceFirst("{", "{\n$indent    val $loopHeader = $at$narrowed")}"
+            "for ($at in $iterText) ${bodyText.replaceFirst("{", "{\n$indent    val $effectiveLoopHeader = $at$narrowed")}"
         } else {
-            "for ($loopHeader in $iterText) $bodyText"
+            "for ($effectiveLoopHeader in $iterText) $bodyText"
         }
     } finally {
         scopeBuilder.exitCompr()

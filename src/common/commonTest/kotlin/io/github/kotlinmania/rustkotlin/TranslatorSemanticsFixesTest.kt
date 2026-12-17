@@ -950,4 +950,113 @@ class TranslatorSemanticsFixesTest {
             )
         assertContains(kt, "rc != 0.toCInt()")
     }
+
+    @Test
+    fun prunesUnusedUseAndExtensionImportsForGenericFunAndReceiverTypes() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                use some_mod::{UnusedType, UnusedHelper};
+
+                pub struct Wrapper<T> {
+                    pub inner: T,
+                }
+
+                impl<T> Wrapper<T> {
+                    pub fn from_ref(v: &T) -> &T {
+                        v
+                    }
+                }
+
+                impl Wrapper<[u8; 4]> {
+                    pub fn fmt(&self, _f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        Ok(())
+                    }
+                }
+
+                pub fn slice_len_only(xs: &[u8]) -> usize {
+                    xs.len()
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.sample",
+                    projectNamespace = "io.github.kotlinmania.sample",
+                    isBatchCrateOutput = true,
+                ),
+            ).text
+        assertFalse("UnusedType" in kt, kt)
+        assertFalse("UnusedHelper" in kt, kt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.fromRef" in kt, kt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.fmt.fmt" in kt, kt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in kt, kt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in kt, kt)
+        assertContains(kt, "xs.size.toUsize()")
+    }
+
+    @Test
+    fun detektCleanupForLoopDestructureStackFrameAndShadowing() {
+        val file =
+            translateCrate(
+                "detektfixes",
+                "lib.rs" to "pub mod demo;",
+                "demo.rs" to
+                    """
+                    extern "C" {
+                        fn fill_buf(p: *mut u8) -> i32;
+                    }
+
+                    pub fn stack_frame_tail(cond: bool) -> i32 {
+                        let mut buf = [0u8; 4];
+                        let p = buf.as_mut_ptr();
+                        unsafe { fill_buf(p) };
+                        if cond {
+                            return 1;
+                        } else {
+                            return 2;
+                        }
+                    }
+
+                    pub fn check_loops_and_tuples(items: &[(usize, u32)], slice: &[u8]) -> usize {
+                        /* comment before unused assert */
+                        let _checked: () = assert!(slice.len() >= 2);
+                        let (head, _unused) = slice.split_at(1);
+                        let mut acc = 0usize;
+                        for _ in 0..3 {
+                            acc += 1;
+                        }
+                        for (idx, val_) in items.iter().enumerate() {
+                            acc += val_.0;
+                            let _ = idx;
+                        }
+                        let closure = |v: &mut u32| {
+                            let mut unchanged = *v;
+                            unchanged
+                        };
+                        acc + head.len() + (closure(&mut 1) as usize)
+                    }
+                    """.trimIndent(),
+            )
+        val demo = file("common/commonMain:demo/Demo.kt")
+        assertContains(demo, "return withStackFrame { stackFrame ->")
+        assertFalse(Regex("""\breturn if \(cond\)""").containsMatchIn(demo), demo)
+        assertContains(demo, "val (head, _) =")
+        assertContains(demo, "for (ignored in 0 until 3)")
+        assertContains(demo, "check(slice.size.toUsize() >= 2u)")
+        assertFalse("_checked" in demo, demo)
+        assertContains(demo, "val unchanged")
+    }
+
+    @Test
+    fun elidesIdentityMapOnArrayAndIter() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                pub fn sum_limbs() -> [u64; 2] {
+                    let limbs: [u64; 2] = [1, 2];
+                    limbs.map(u64::from)
+                }
+                """.trimIndent(),
+            ).text
+        assertFalse(".map(" in kt, kt)
+    }
 }

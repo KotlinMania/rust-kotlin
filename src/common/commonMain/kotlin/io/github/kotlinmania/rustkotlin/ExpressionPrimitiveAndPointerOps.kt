@@ -684,7 +684,10 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     if (isStdVec) {
         val toIdx =
             when {
-                end == null -> "$baseAtom.len().toIndex()"
+                end == null -> {
+                    recordMemberResolvedCoreExt("len")
+                    "$baseAtom.len().toIndex()"
+                }
                 rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
                 else -> end
             }

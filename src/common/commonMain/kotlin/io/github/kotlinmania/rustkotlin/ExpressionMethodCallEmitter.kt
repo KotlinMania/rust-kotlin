@@ -418,8 +418,11 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
                 renderZippedWriteForEach(expr, indent, selfTypeName)?.let { return it }
             }
             if ((cleanMethod == "as_ptr" || cleanMethod == "as_mut_ptr") && expr.args.isEmpty()) {
-                sourceArrayLocal(expr.receiver)?.let { (storage, _) ->
-                    return if (cleanMethod == "as_mut_ptr") "$storage.asMutPtr()" else "$storage.asPtr()"
+                val isLocal = sourceArrayLocal(expr.receiver)
+                isLocal?.let { (storage, _) ->
+                    val extMethod = if (cleanMethod == "as_mut_ptr") "asMutPtr" else "asPtr"
+                    recordMemberResolvedCoreExt(extMethod)
+                    return "$storage.$extMethod()"
                 }
             }
             val writtenPart = if (cleanMethod in WRITING_SLICE_METHODS) renderWrittenPart(effectiveReceiverExpr, indent, selfTypeName) else null
@@ -652,7 +655,10 @@ private class MethodCallLoweringContext(
     var receiver: String =
         when {
             ownedStringGuardPointee != null -> "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.value"
-            asRefForwardingTargetTy != null -> "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.asRef()"
+            asRefForwardingTargetTy != null -> {
+                emitter.recordMemberResolvedCoreExt("asRef")
+                "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.asRef()"
+            }
             else -> emitter.iteratedRange(effectiveReceiverExpr, initialRecvTyForAsRef, rawMethod, dereferencedReceiver)
         }
 
@@ -2629,10 +2635,15 @@ private object TaggedOptionMethodRule : MethodLoweringRule() {
                 "$recvAtom.$rawMethod(${renderArgWithTarget(args[0], recvTy)})"
             rawMethod == "or_else" && args.size == 1 -> "$recvAtom.orElse(${renderArgWithTarget(args[0], recvTy)})"
             rawMethod == "filter" && args.size == 1 -> "$recvAtom.filter(${renderClosureWithPayloadBinding(args[0], "Boolean")})"
-            rawMethod == "as_ref" && args.isEmpty() -> "$recvAtom.asRef()"
+            rawMethod == "as_ref" && args.isEmpty() -> {
+                emitter.recordMemberResolvedCoreExt("asRef")
+                "$recvAtom.asRef()"
+            }
             rawMethod == "as_mut" && args.isEmpty() -> "$recvAtom.asMut()"
-            (rawMethod == "cloned" || rawMethod == "clone") && args.isEmpty() && emitter.isRenderedRustOwnedString(payloadTy) ->
+            (rawMethod == "cloned" || rawMethod == "clone") && args.isEmpty() && emitter.isRenderedRustOwnedString(payloadTy) -> {
+                emitter.recordMemberResolvedCoreExt("clone")
                 "$recvAtom.map { it.clone() }"
+            }
             (rawMethod == "copied" || rawMethod == "cloned" || rawMethod == "clone") && args.isEmpty() -> recvAtom
             rawMethod == "take" && args.isEmpty() -> {
                 val noneTypeArg = if (payloadTy != null && isUsableExplicitResultTypeArg(payloadTy)) "<$payloadTy>" else ""
@@ -2790,10 +2801,12 @@ private object StringProviderMethodRule : MethodLoweringRule() {
         return when (recvTy) {
             "String" -> {
                 ctx.registerCoreSubpkgImport("mem", "asPtr")
+                ctx.emitter.recordCoreExtTargetPkg("asPtr", "${ctx.coreNs}.mem")
                 "${ctx.recvAtom}.encodeToByteArray().asPtr()"
             }
             "ByteArray", "UByteArray" -> {
                 ctx.registerCoreSubpkgImport("mem", "asPtr")
+                ctx.emitter.recordCoreExtTargetPkg("asPtr", "${ctx.coreNs}.mem")
                 "${ctx.recvAtom}.asPtr()"
             }
             else -> null
@@ -3237,7 +3250,10 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 val isClosed = arg0Unwrapped.limits is io.github.kotlinmania.syn.RangeLimits.Closed
                 return when {
                     startStr == null && endStr == null -> "${ctx.recvAtom}.asSlice()"
-                    startStr != null && endStr == null -> "${ctx.recvAtom}.asSlice().subList($startStr, ${ctx.recvAtom}.len().toIndex())"
+                    startStr != null && endStr == null -> {
+                        emitter.recordMemberResolvedCoreExt("len")
+                        "${ctx.recvAtom}.asSlice().subList($startStr, ${ctx.recvAtom}.len().toIndex())"
+                    }
                     startStr == null && endStr != null -> {
                         val endExpr = if (isClosed) "($endStr) + 1" else endStr
                         "${ctx.recvAtom}.asSlice().subList(0, $endExpr)"
@@ -3868,10 +3884,21 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             if (emitter.isTransparentWrapperOrIdentityMapArg(ctx.allMethodArgs[0])) return receiver
             if (noTypeArgs && emitter.expressionTypes?.typeOf(ctx.expr.receiver) is SynType.Array) {
                 val array = (emitter.expressionTypes?.typeOf(ctx.expr) as? SynType.Array)?.let { emitter.renderType(it, ctx.selfTypeName) }
-                if (array in PRIMITIVE_ARRAY_TYPES) return "${ctx.recvAtom}.map(${args[0]}).to$array()"
+                if (array in PRIMITIVE_ARRAY_TYPES) {
+                    return if (isIdentityLambdaText(args[0])) {
+                        "${ctx.recvAtom}.to$array()"
+                    } else {
+                        "${ctx.recvAtom}.map(${args[0]}).to$array()"
+                    }
+                }
             }
             if (noTypeArgs && (receiver.startsWith("ArrayDeque(") || ctx.isDequeIterReceiver)) {
-                return "ArrayDeque(($receiver).map(${emitter.wrapMapCallbackArg(ctx.allMethodArgs[0], args[0])}))"
+                val wrappedCb = emitter.wrapMapCallbackArg(ctx.allMethodArgs[0], args[0])
+                return if (isIdentityLambdaText(wrappedCb)) {
+                    if (receiver.startsWith("ArrayDeque(")) receiver else "ArrayDeque($receiver)"
+                } else {
+                    "ArrayDeque(($receiver).map($wrappedCb))"
+                }
             }
         }
         val isArrayDequeRecv =
@@ -4502,6 +4529,7 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                 if (needsRawPtrFromRef) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                     CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.nonnull.NonNull")
+                    emitter.recordMemberResolvedCoreExt("asPtr")
                     val toPtrSuffix = if (wantsConstPtr) ".asPtr().asConstPtr()" else ".asPtr()"
                     fun wrapSome(recvTmp: String): String =
                         if (isIdentity) {
@@ -4846,6 +4874,7 @@ private object AddressableLocalGetMethodRule : MethodLoweringRule() {
         if (ctx.rawMethod != "get" || ctx.renderedValueArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         val recvTy = ctx.inferredRecvTy?.removeSuffix("?")?.trim() ?: return null
         if (recvTy.headKotlinTypePath() != "AddressableLocal") return null
+        ctx.emitter.recordMemberResolvedCoreExt("asMutPtr")
         return "${ctx.recvAtom}.asMutPtr()"
     }
 }
@@ -5945,7 +5974,10 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 rawMethod == "push" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.push($args)"
                                 rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.clear()"
                                 rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.pop()"
-                                rawMethod == "len" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.len()"
+                                rawMethod == "len" && valueArgs.isEmpty() -> {
+                                    emitter.recordMemberResolvedCoreExt("len")
+                                    "$receiver$defaultSingleDerefAccessor.len()"
+                                }
                                 rawMethod == "is_empty" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.isEmpty()"
                                 rawMethod == "extend" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.extend($args)"
                                 rawMethod == "extend_from_slice" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.extendFromSlice($args)"
@@ -6298,30 +6330,88 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                         .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
                             "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$effectiveTypeArgs($args)"
                         } else {
-                            if (args.isEmpty() && effectiveTypeArgs.isEmpty() && (method == "clone" || method == "len")) {
+                            if (effectiveTypeArgs.isEmpty() && method in TRACKED_METHOD_CALL_CORE_EXTS) {
+                                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                                 val ownerRaw =
                                     (if (recvTrimmed == "this") selfTypeName else recvCleanTy)
                                         ?.removeSuffix("?")
                                         ?.trim()
                                 val ownerSimple = ownerRaw?.simpleKotlinTypeName()
-                                if (ownerRaw != null && ownerSimple != null) {
+                                val isClassified =
+                                    when {
+                                        ownerSimple == "ConstPtr" && method in CONST_PTR_EXT_METHODS -> {
+                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.ptr.constptr")
+                                            true
+                                        }
+                                        ownerSimple == "MutPtr" && method in MUT_PTR_EXT_METHODS -> {
+                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.ptr.mutptr")
+                                            true
+                                        }
+                                        ownerSimple == "String" && method in STR_EXT_METHODS -> {
+                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.str")
+                                            true
+                                        }
+                                        ownerSimple in SLICE_OR_ARRAY_EXT_RECEIVER_NAMES && method in SLICE_EXT_METHODS -> {
+                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.slice")
+                                            true
+                                        }
+                                        ownerSimple in SLICE_OR_ARRAY_EXT_RECEIVER_NAMES && method == "clone" -> {
+                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.clone")
+                                            true
+                                        }
+                                        ownerSimple == "String" && method == "clone" -> {
+                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.clone")
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                if (!isClassified) {
                                     val cloneTraitRequested = method == "clone"
-                                    val isDeclaredOwner =
-                                        ownerSimple in emitter.inspector.declaredTypeNames ||
-                                            emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$ownerSimple.$method") } ||
-                                            "$ownerSimple.$method" in emitter.headerContext.crateInstanceMethodKeys ||
-                                            emitter.scopedAbiKeysForRenderedType(ownerRaw).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
+                                    val hasTypeParamMemberBound =
+                                        ownerSimple != null &&
+                                            ownerSimple in emitter.activeTypeParamNames &&
+                                            emitter.currentTypeParamBoundTraitPaths[ownerSimple].orEmpty().any { boundPath ->
+                                                val boundSimple = boundPath.lastKotlinTypeName()
+                                                when (method) {
+                                                    "len" -> boundSimple in setOf("ExactSizeIterator", "DoubleEndedIterator")
+                                                    "clone" -> boundSimple == "Clone"
+                                                    "asRef" -> boundSimple == "AsRef"
+                                                    else -> false
+                                                }
+                                            }
+                                    val hasKnownExternalMember =
+                                        ownerRaw != null &&
+                                            ownerSimple != null &&
+                                            ownerSimple !in NON_MEMBER_CORE_OR_PRIM_SIMPLE_NAMES &&
                                             (
-                                                cloneTraitRequested &&
+                                                "$ownerSimple.$method" in emitter.headerContext.externalCrateFnReturnTypes ||
+                                                    emitter.scopedAbiKeysForRenderedType(ownerRaw).any {
+                                                        "$it.$method" in emitter.headerContext.externalCrateFnReturnTypes
+                                                    } ||
+                                                    ownerSimple in STDLIB_KNOWN_MEMBER_OWNERS_BY_METHOD[method].orEmpty()
+                                            )
+                                    val isDeclaredOwner =
+                                        ownerRaw != null &&
+                                            ownerSimple != null &&
+                                            (
+                                                ownerSimple in emitter.inspector.declaredTypeNames ||
+                                                    emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$ownerSimple.$method") } ||
+                                                    "$ownerSimple.$method" in emitter.headerContext.crateInstanceMethodKeys ||
+                                                    emitter.scopedAbiKeysForRenderedType(ownerRaw).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
                                                     (
-                                                        "Clone" in emitter.headerContext.crateOwnerImplementedTraits[ownerSimple].orEmpty() ||
-                                                            emitter.scopedAbiKeysForRenderedType(ownerRaw).any {
-                                                                "Clone" in emitter.headerContext.crateOwnerImplementedTraits[it].orEmpty()
-                                                            }
+                                                        cloneTraitRequested &&
+                                                            (
+                                                                "Clone" in emitter.headerContext.crateOwnerImplementedTraits[ownerSimple].orEmpty() ||
+                                                                    emitter.scopedAbiKeysForRenderedType(ownerRaw).any {
+                                                                        "Clone" in emitter.headerContext.crateOwnerImplementedTraits[it].orEmpty()
+                                                                    }
+                                                            )
                                                     )
                                             )
-                                    val hasMember =
-                                        isDeclaredOwner &&
+                                    val hasDeclaredMember =
+                                        ownerRaw != null &&
+                                            ownerSimple != null &&
+                                            isDeclaredOwner &&
                                             (
                                                 method in emitter.inspector.instanceMethodsByType[ownerSimple].orEmpty() ||
                                                     "$ownerSimple.$method" in emitter.headerContext.crateInstanceMethodKeys ||
@@ -6341,12 +6431,26 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                                             )
                                                     )
                                             )
-                                    if (hasMember) {
-                                        if (cloneTraitRequested) {
-                                            emitter.memberResolvedCloneCallCount++
-                                        } else {
-                                            emitter.memberResolvedLenCallCount++
+                                    if (hasDeclaredMember || hasKnownExternalMember || hasTypeParamMemberBound) {
+                                        emitter.recordMemberResolvedCoreExt(method)
+                                        if (args.isEmpty()) {
+                                            if (cloneTraitRequested) {
+                                                emitter.memberResolvedCloneCallCount++
+                                            } else if (method == "len") {
+                                                emitter.memberResolvedLenCallCount++
+                                            }
                                         }
+                                    } else if (cloneTraitRequested &&
+                                        ownerSimple != null &&
+                                        (
+                                            emitter.aliasedPrimitiveKind(ownerSimple) != null ||
+                                                emitter.resolveNumericKind(ownerSimple) != null ||
+                                                ownerSimple in PRIMITIVE_CLONE_SIMPLE_NAMES
+                                        )
+                                    ) {
+                                        emitter.recordCoreExtTargetPkg("clone", "$coreNs.clone")
+                                    } else {
+                                        emitter.recordUnclassifiedCoreExt(method)
                                     }
                                 }
                             }
@@ -7197,7 +7301,13 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
     val dstRef = if (dstIsPlain) dstAtom else "dstTmp$suffix"
     val dstInit = if (dstIsPlain) "" else "val $dstRef = $dstAtom; "
     val srcVar = "srcTmp$suffix"
-    val dstLenExpr = if (dstIsVec) "$dstRef.len().toIndex()" else "$dstRef.size"
+    val dstLenExpr =
+        if (dstIsVec) {
+            recordMemberResolvedCoreExt("len")
+            "$dstRef.len().toIndex()"
+        } else {
+            "$dstRef.size"
+        }
     val startOffset: String?
     val prepAndCheck: String
     if (rangeExpr != null) {
@@ -7489,3 +7599,90 @@ internal fun KotlinJ2KEmitter.extractClosureExpectedParamAndReturnTypes(
     }
     return paramTypes to retType
 }
+
+internal fun isIdentityLambdaText(rendered: String): Boolean {
+    val trimmed = rendered.trim()
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+    val inner = trimmed.substring(1, trimmed.length - 1).trim()
+    if (inner == "it") return true
+    val arrowIdx = inner.lastIndexOf("->")
+    if (arrowIdx < 0) return false
+    val lhs = inner.substring(0, arrowIdx).trim()
+    val rhs = inner.substring(arrowIdx + 2).trim()
+    val paramName = lhs.substringBefore(':').trim()
+    return paramName.isNotEmpty() &&
+        paramName.all { it.isLetterOrDigit() || it == '_' } &&
+        rhs == paramName
+}
+
+private val TRACKED_METHOD_CALL_CORE_EXTS =
+    setOf("clone", "len", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
+
+private val CONST_PTR_EXT_METHODS =
+    setOf("len", "asRef", "asPtr")
+
+private val MUT_PTR_EXT_METHODS =
+    setOf("len", "asRef", "asMutPtr", "splitAtMut")
+
+private val STR_EXT_METHODS =
+    setOf("len")
+
+private val SLICE_EXT_METHODS =
+    setOf("len", "splitAt", "splitAtMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "chunksMut", "asPtr", "asMutPtr")
+
+private val SLICE_OR_ARRAY_EXT_RECEIVER_NAMES =
+    setOf(
+        "List",
+        "MutableList",
+        "Collection",
+        "MutableCollection",
+        "Array",
+        "ByteArray",
+        "UByteArray",
+        "ShortArray",
+        "UShortArray",
+        "IntArray",
+        "UIntArray",
+        "LongArray",
+        "ULongArray",
+        "FloatArray",
+        "DoubleArray",
+        "BooleanArray",
+        "CharArray",
+    )
+
+private val PRIMITIVE_CLONE_SIMPLE_NAMES =
+    setOf(
+        "Boolean",
+        "Char",
+        "RustChar",
+        "Byte",
+        "UByte",
+        "Short",
+        "UShort",
+        "Int",
+        "UInt",
+        "Long",
+        "ULong",
+        "U128",
+        "I128",
+        "Usize",
+        "Isize",
+        "Float",
+        "Double",
+        "F16",
+        "F128",
+        "Unit",
+    )
+
+private val NON_MEMBER_CORE_OR_PRIM_SIMPLE_NAMES =
+    SLICE_OR_ARRAY_EXT_RECEIVER_NAMES + PRIMITIVE_CLONE_SIMPLE_NAMES + setOf("String", "ConstPtr", "MutPtr", "Any", "*")
+
+private val STDLIB_KNOWN_MEMBER_OWNERS_BY_METHOD =
+    mapOf(
+        "len" to setOf("Vec", "VecDeque", "BTreeMap", "BTreeSet", "SliceRef", "SliceMut", "ExactSizeIterator", "DoubleEndedIterator", "Iter", "IterMut", "Chunks", "ChunksExact", "ChunksMut", "ChunksExactMut", "Windows"),
+        "clone" to setOf("Vec", "VecDeque", "BTreeMap", "BTreeSet", "Range", "RangeFrom", "RangeInclusive", "RangeTo", "RangeFull", "NonNull", "SliceRef", "SliceMut", "LocalStorage"),
+        "asPtr" to setOf("Vec", "VecDeque", "SliceRef", "SliceMut", "NonNull", "LocalStorage", "NativeCell", "NativeSliceAllocation", "NativeAllocation"),
+        "asMutPtr" to setOf("Vec", "VecDeque", "SliceMut", "NonNull", "LocalStorage", "NativeCell", "NativeSliceAllocation", "NativeAllocation", "AddressableLocal"),
+        "asRef" to setOf("Vec", "SliceRef", "SliceMut", "NonNull", "Option"),
+    )

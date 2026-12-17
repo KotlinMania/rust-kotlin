@@ -114,7 +114,7 @@ class PassedFunctionsTest {
         assertContains(helpers, "it.next()")
         assertContains(helpers, "it.len()")
         val callers = crate("common/commonTest:polyfill/arrayflatmap/ArrayFlatMapInlineTests.kt")
-        assertContains(callers, "it.clone()")
+        assertContains(callers, "value.clone()")
     }
 
     @Test

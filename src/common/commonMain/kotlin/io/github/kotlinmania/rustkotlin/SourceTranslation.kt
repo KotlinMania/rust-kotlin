@@ -348,6 +348,26 @@ internal class KotlinJ2KEmitter(
     internal var usesRustChar: Boolean = false
     internal var memberResolvedCloneCallCount: Int = 0
     internal var memberResolvedLenCallCount: Int = 0
+    internal val memberResolvedCoreExtCounts: MutableMap<String, Int> = hashMapOf()
+    internal val observedCoreExtTargetPkgs: MutableMap<String, MutableSet<String>> = hashMapOf()
+    internal val observedCoreExtCallCounts: MutableMap<String, Int> = hashMapOf()
+    internal val unclassifiedCoreExtCalls: MutableSet<String> = hashSetOf()
+
+    internal fun recordMemberResolvedCoreExt(method: String) {
+        memberResolvedCoreExtCounts[method] = (memberResolvedCoreExtCounts[method] ?: 0) + 1
+    }
+
+    internal fun recordCoreExtTargetPkg(
+        method: String,
+        pkg: String,
+    ) {
+        observedCoreExtTargetPkgs.getOrPut(method) { hashSetOf() }.add(pkg)
+        observedCoreExtCallCounts[method] = (observedCoreExtCallCounts[method] ?: 0) + 1
+    }
+
+    internal fun recordUnclassifiedCoreExt(method: String) {
+        unclassifiedCoreExtCalls += method
+    }
     internal val memberResolvedConversionCalls: MutableMap<String, MutableSet<String>> = hashMapOf()
     internal val extensionResolvedConversionMethods: MutableSet<String> = hashSetOf()
     internal var inWrappingMethodChain: Boolean = false
@@ -1404,6 +1424,21 @@ private class KotlinFileImportSynthesizer(
                     }.toSet()
             for ((extName, extPkg) in buildCoreExtensionSymbols(activeCoreNs, bodyTokens, hasAtomicOrderingImport)) {
                 if (extName in explicitlyRegisteredCoreExtNames) continue
+                val memberResolvedCount = emitter.memberResolvedCoreExtCounts[extName] ?: 0
+                val targetPkgCallCount = emitter.observedCoreExtCallCounts[extName] ?: 0
+                val targetPkgs = emitter.observedCoreExtTargetPkgs[extName].orEmpty()
+                val fullyClassified =
+                    extName in TRACKED_CORE_EXT_METHODS &&
+                        extName !in emitter.unclassifiedCoreExtCalls &&
+                        (memberResolvedCount + targetPkgCallCount) >= bodyTokens.memberCallCount(extName)
+                if (fullyClassified) {
+                    if (extPkg in targetPkgs && canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone")) {
+                        val imp = "import $extPkg.$extName"
+                        stdlibOverloadExtImports += imp
+                        combinedExtraTypeImports += imp
+                    }
+                    continue
+                }
                 val isOnlyThisFmtCall =
                     extName == "fmt" &&
                         extPkg == "$activeCoreNs.fmt" &&
@@ -1457,10 +1492,40 @@ private class KotlinFileImportSynthesizer(
         )
         synthesizeSpecialFallbackImports(extraImports, bodyTokens)
 
+        val rawUseImports =
+            (useImportLines + emitter.hoistedLocalUseImports)
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+                .distinct()
+        val usedUseImportLines =
+            if (headerContext.isBatchCrateOutput) {
+                val hoistedSet = emitter.hoistedLocalUseImports.mapTo(hashSetOf()) { it.trim() }
+                rawUseImports.filter { line ->
+                    if (line in hoistedSet || line.endsWith(".*") || line in emitter.operatorImports) return@filter true
+                    val afterImport = line.removePrefix("import ").trim()
+                    val impPath = afterImport.substringBefore(" as ").trim()
+                    val boundName =
+                        if (" as " in afterImport) {
+                            afterImport.substringAfterLast(" as ").trim()
+                        } else {
+                            impPath.substringAfterLast('.').trim()
+                        }
+                    if (boundName in KOTLIN_IMPLICIT_OPERATOR_NAMES) return@filter true
+                    if (boundName.firstOrNull()?.isUpperCase() == true) {
+                        val camelMember = boundName.replaceFirstChar { it.lowercaseChar() }
+                        bodyTokens.hasUnqualifiedIdent(boundName) || bodyTokens.hasMemberCall(camelMember)
+                    } else {
+                        bodyTokens.hasIdent(boundName)
+                    }
+                }
+            } else {
+                rawUseImports
+            }
+
         val seenImportedSimpleNames = hashSetOf<String>()
         val primitiveImports = shadowedPrimitivesOf(emitter.file).filter(bodyTokens::hasUnqualifiedIdent).map { "import $activeCoreNs.$it" }
         val importLines =
-            (primitiveImports + useImportLines + emitter.hoistedLocalUseImports + extraImports)
+            (primitiveImports + usedUseImportLines + extraImports)
                 .map(String::trim)
                 .filter(String::isNotEmpty)
                 .distinct()
@@ -1637,6 +1702,9 @@ private class KotlinFileImportSynthesizer(
                 }
             }
             val camelFn = symSimple.replaceFirstChar { it.lowercaseChar() }
+            if (camelFn == "flatMap" && symPkg.endsWith(".iter.adapters.flatten")) {
+                continue
+            }
             if (!canSynthesizeSymbolImport(camelFn, symPkg) || !bodyTokens.hasNonThisMemberCall(camelFn)) {
                 continue
             }
@@ -1728,6 +1796,36 @@ private class KotlinFileImportSynthesizer(
     private companion object {
         val OVERLOADABLE_CORE_SUBPKGS =
             setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone", "hash")
+
+        val TRACKED_CORE_EXT_METHODS =
+            setOf("clone", "len", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
+
+        val KOTLIN_IMPLICIT_OPERATOR_NAMES =
+            setOf(
+                "get",
+                "set",
+                "plus",
+                "minus",
+                "times",
+                "div",
+                "rem",
+                "unaryPlus",
+                "unaryMinus",
+                "not",
+                "inc",
+                "dec",
+                "invoke",
+                "iterator",
+                "next",
+                "hasNext",
+                "contains",
+                "rangeTo",
+                "rangeUntil",
+                "compareTo",
+                "getValue",
+                "setValue",
+                "provideDelegate",
+            ) + (1..20).map { "component$it" }
     }
 }
 

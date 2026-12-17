@@ -44,7 +44,12 @@ internal class ArrayRange(
 
 /** The indices of [list], the Kotlin text of [expr], by the type that it is indexed by: a `Vec` takes a `usize`. */
 internal fun KotlinJ2KEmitter.indicesOf(expr: Expr, list: String, selfTypeName: String?): String =
-    if (isLibraryVec(inferExprRenderedType(expr, selfTypeName))) "0u.toUsize() until $list.len()" else "$list.indices"
+    if (isLibraryVec(inferExprRenderedType(expr, selfTypeName))) {
+        recordMemberResolvedCoreExt("len")
+        "0u.toUsize() until $list.len()"
+    } else {
+        "$list.indices"
+    }
 
 /** Whether [type] is the library's `Vec` where its functions take a `usize` as they do in Rust. */
 internal fun KotlinJ2KEmitter.isLibraryVec(type: String?): Boolean =
@@ -69,7 +74,13 @@ internal fun KotlinJ2KEmitter.arrayRange(
     val start = range.start?.let { renderKotlinBound(it, indent, selfTypeName) } ?: "0"
     val lastIndex =
         when {
-            end == null -> if (isVec) "$array.len().toIndex()" else "$array.size"
+            end == null ->
+                if (isVec) {
+                    recordMemberResolvedCoreExt("len")
+                    "$array.len().toIndex()"
+                } else {
+                    "$array.size"
+                }
             isClosed -> "($end) + 1"
             else -> end
         }
@@ -83,7 +94,12 @@ internal fun KotlinJ2KEmitter.arrayRange(
         first = first,
         indices =
             if (isVec) {
-                "$first ${if (isClosed) ".." else "until"} ${range.end?.let { renderUsize(it, indent, selfTypeName) } ?: "$array.len()"}"
+                val endUsize =
+                    range.end?.let { renderUsize(it, indent, selfTypeName) } ?: run {
+                        recordMemberResolvedCoreExt("len")
+                        "$array.len()"
+                    }
+                "$first ${if (isClosed) ".." else "until"} $endUsize"
             } else {
                 "$start until $lastIndex"
             },

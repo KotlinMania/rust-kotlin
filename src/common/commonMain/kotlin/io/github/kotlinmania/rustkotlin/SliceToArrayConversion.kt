@@ -343,8 +343,10 @@ internal fun KotlinJ2KEmitter.renderSliceConversion(conversion: Expr.MethodCall,
     val error = sliceConversionErrorType()
     val types = "<${target.renderedType}, $error>"
     val (slice, value) = renderConvertedSlice(conversion.receiver, target, indent, selfTypeName)
-    return "run { val slice = $slice; " +
-        "if (slice.size == ${target.length}) $result.Ok$types($value) else $result.Err$types($error(Unit)) }"
+    val localName = allocateNonShadowingSliceLocal()
+    val replacedValue = value.replaceSlicePlaceholder(localName)
+    return "run { val $localName = $slice; " +
+        "if ($localName.size == ${target.length}) $result.Ok$types($replacedValue) else $result.Err$types($error(Unit)) }"
 }
 
 /** `slice.try_into().unwrap()` for an array type, which Rust panics on where the length differs. */
@@ -356,8 +358,20 @@ internal fun KotlinJ2KEmitter.renderUnwrappedSliceConversion(
     val target = targetOfSliceConversion(conversion) ?: return null
     val (slice, value) = renderConvertedSlice(conversion.receiver, target, indent, selfTypeName)
     if (isRangeOfLength(conversion.receiver, target.length, selfTypeName)) return value.replaceFirst("slice", slice)
-    return "run { val slice = $slice; check(slice.size == ${target.length}); $value }"
+    val localName = allocateNonShadowingSliceLocal()
+    val replacedValue = value.replaceSlicePlaceholder(localName)
+    return "run { val $localName = $slice; check($localName.size == ${target.length}); $replacedValue }"
 }
+
+private fun KotlinJ2KEmitter.allocateNonShadowingSliceLocal(): String {
+    if (scopeBuilder.resolveLocalKotlinName("slice") == null && "slice" !in currentTypedLocals) return "slice"
+    return generateSequence(0) { it + 1 }
+        .map { if (it == 0) "sliceValue" else "sliceValue$it" }
+        .first { candidate -> scopeBuilder.resolveLocalKotlinName(candidate) == null && candidate !in currentTypedLocals }
+}
+
+private fun String.replaceSlicePlaceholder(localName: String): String =
+    replace(Regex("""\bslice\b"""), localName)
 
 /**
  * What [conversion] makes: what a place beside it says, or else what rustc infers. The inference does not tell an array

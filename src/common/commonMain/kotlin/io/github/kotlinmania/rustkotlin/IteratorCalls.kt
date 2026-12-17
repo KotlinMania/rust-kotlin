@@ -20,7 +20,14 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
         }
         "map" -> {
             val array = mappedArrayType(expr) ?: return null
-            "${receiverText(expr, indent, selfTypeName)}.map(${renderUnexpected(argument ?: return null, indent, selfTypeName)}).to$array()"
+            val callback = renderUnexpected(argument ?: return null, indent, selfTypeName)
+            val recv = receiverText(expr, indent, selfTypeName)
+            if (isIdentityLambdaText(callback)) {
+                val recvTy = inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+                if (recvTy == array) "$recv.copyOf()" else "$recv.to$array()"
+            } else {
+                "$recv.map($callback).to$array()"
+            }
         }
         "size_hint" -> {
             if (argument != null) return null

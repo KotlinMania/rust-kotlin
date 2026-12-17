@@ -91,7 +91,7 @@ internal class PassedFunctions(
     private fun takerOf(sig: Signature, asked: Set<String>): Taker {
         val at = iteratorOf(sig)!!
         val self = typeParameterAt(sig, at) ?: freeName(sig)
-        val passed = listOf(Passed("clone", "impl Fn(&$self) -> $self", "|it| it.clone()"))
+        val passed = listOf(Passed("clone", "impl Fn(&$self) -> $self", "|value| value.clone()"))
         return Taker(passed.filter { it.name in asked }, iterator = at)
     }
 

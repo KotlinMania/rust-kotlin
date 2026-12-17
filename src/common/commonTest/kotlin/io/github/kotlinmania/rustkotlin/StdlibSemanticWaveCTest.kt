@@ -1532,7 +1532,7 @@ class StdlibSemanticWaveCTest {
                     ),
             )
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(out, "WaveC9Sample.kt")
-        assertContains(out, "import io.github.kotlinmania.rustlang.core.clone.clone")
+        assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in out, out)
         assertContains(out, "import io.github.kotlinmania.rustlang.core.ffi.primitives.CInt")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.slice.len")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.str.len")

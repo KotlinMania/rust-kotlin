@@ -269,6 +269,7 @@ internal class CastExpressionLowering(
             return "$ptrCtor$ptrArgs($atomicRecv.$exprOpaqueChain.rawAddress)"
         }
         if (mutableReferencePointeeType(sourceType) != null) {
+            emitter.recordMemberResolvedCoreExt("asMutPtr")
             return "$ptrCtor$ptrArgs($atomicRecv.asMutPtr().rawAddress)"
         }
         val sourceAliasPtr =

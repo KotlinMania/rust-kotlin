@@ -130,7 +130,7 @@ class CargoIntegrationTestHarnessTest {
                                 let _ = EMPTY_HEADER;
                                 let _ = Request::new();
                                 let _ = Status::Complete(1usize);
-                                let _ = Error::Token;
+                                assert!(matches!(Error::Token, Error::Token));
                             }
                         );
                     }

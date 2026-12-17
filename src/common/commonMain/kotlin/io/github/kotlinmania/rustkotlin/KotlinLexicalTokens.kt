@@ -1535,7 +1535,7 @@ internal class KotlinCodeTokenIndex(
                 val isQualified = tok !is KotlinLexToken.StringIdentTemplate && lastNonTriviaIdx >= 0 && anyPunctAt(lastNonTriviaIdx) == '.'
                 if (!isQualified) {
                     unqualifiedIdents += identName
-                    if (tok !is KotlinLexToken.StringIdentTemplate && anyIdentAt(lastNonTriviaIdx) != "fun") {
+                    if (tok !is KotlinLexToken.StringIdentTemplate && !isFunDeclarationName(lastNonTriviaIdx)) {
                         val afterIdent = nextNonTriviaIndex(idx + 1)
                         val openCh = anyPunctAt(afterIdent)
                         if (openCh == '(' || openCh == '{' || openCh == '<') {
@@ -1544,7 +1544,7 @@ internal class KotlinCodeTokenIndex(
                     }
                 }
             }
-            if (anyPunctAt(idx) == '.') {
+            if (anyPunctAt(idx) == '.' && !isExtensionFunDeclarationDot(lastNonTriviaIdx)) {
                 val memberIdx = nextNonTriviaIndex(idx + 1)
                 val member = anyIdentAt(memberIdx)
                 if (member != null) {
@@ -1624,6 +1624,61 @@ internal class KotlinCodeTokenIndex(
             if (!matched) return false
         }
         return true
+    }
+
+    private fun isFunDeclarationName(beforeNameIdx: Int): Boolean {
+        if (beforeNameIdx < 0) return false
+        if (anyIdentAt(beforeNameIdx) == "fun") return true
+        if (anyPunctAt(beforeNameIdx) == '>') {
+            val beforeAngles = skipBalancedAnglesBackward(beforeNameIdx)
+            if (beforeAngles >= 0 && anyIdentAt(beforeAngles) == "fun") return true
+        }
+        return false
+    }
+
+    private fun isExtensionFunDeclarationDot(beforeDotIdx: Int): Boolean {
+        var cursor = beforeDotIdx
+        if (cursor < 0) return false
+        if (anyPunctAt(cursor) == '?') {
+            cursor = previousNonTriviaIndex(cursor)
+        }
+        while (cursor >= 0) {
+            if (anyPunctAt(cursor) == '>') {
+                cursor = skipBalancedAnglesBackward(cursor)
+                if (cursor < 0) return false
+            }
+            if (anyIdentAt(cursor) != null) {
+                cursor = previousNonTriviaIndex(cursor)
+                if (cursor >= 0 && anyPunctAt(cursor) == '.') {
+                    cursor = previousNonTriviaIndex(cursor)
+                    continue
+                }
+                break
+            }
+            return false
+        }
+        if (cursor >= 0 && anyPunctAt(cursor) == '>') {
+            cursor = skipBalancedAnglesBackward(cursor)
+        }
+        return cursor >= 0 && anyIdentAt(cursor) == "fun"
+    }
+
+    private fun skipBalancedAnglesBackward(closeAngleIdx: Int): Int {
+        val baseInterp = tokens[closeAngleIdx].interpolationDepth
+        var depth = 0
+        for (k in closeAngleIdx downTo 0) {
+            val tok = tokens[k]
+            if (tok.interpolationDepth == baseInterp && tok is KotlinLexToken.Punct) {
+                when (tok.ch) {
+                    '>' -> depth++
+                    '<' -> {
+                        depth--
+                        if (depth == 0) return previousNonTriviaIndex(k)
+                    }
+                }
+            }
+        }
+        return -1
     }
 
     private fun isKotlinIdentChar(ch: Char): Boolean =

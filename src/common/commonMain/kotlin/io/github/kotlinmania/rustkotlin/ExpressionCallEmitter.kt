@@ -1216,7 +1216,23 @@ internal class CallLoweringContext(
             matchedPrimParts.second in setOf("from", "tryFrom") &&
             emitter.headerContext.packageName != "$coreNs.convert.num"
         ) {
-            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.convert.num.${matchedPrimParts.second}")
+            val skipNonPrimitiveFrom =
+                matchedPrimParts.second == "from" &&
+                    run {
+                        val argSimple =
+                            nonUnitArgs
+                                .singleOrNull()
+                                ?.let { emitter.inferExprRenderedType(it, selfTypeName) }
+                                ?.trim()
+                                ?.removeSuffix("?")
+                                ?.simpleKotlinTypeName()
+                        argSimple != null &&
+                            argSimple !in PRIMITIVE_CONVERT_ARG_SIMPLE_TYPES &&
+                            !argSimple.startsWith("NonZero")
+                    }
+            if (!skipNonPrimitiveFrom) {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.convert.num.${matchedPrimParts.second}")
+            }
         }
     }
 
@@ -7363,3 +7379,41 @@ private fun KotlinJ2KEmitter.coercePrimitiveArrayToList(
 
 private val LIST_VIEW_SUFFIXES = listOf(".asList()", ".toList()", ".toMutableList()", ".intoRemainder()")
 private val LIST_FACTORIES = listOf("List(", "listOf(", "MutableList(", "mutableListOf(", "run ")
+private val PRIMITIVE_CONVERT_ARG_SIMPLE_TYPES =
+    setOf(
+        "Boolean",
+        "Char",
+        "RustChar",
+        "Byte",
+        "UByte",
+        "Short",
+        "UShort",
+        "Int",
+        "UInt",
+        "Long",
+        "ULong",
+        "U128",
+        "I128",
+        "Usize",
+        "Isize",
+        "Float",
+        "Double",
+        "F16",
+        "F128",
+        "CChar",
+        "CSchar",
+        "CUchar",
+        "CShort",
+        "CUshort",
+        "CInt",
+        "CUint",
+        "CLong",
+        "CUlong",
+        "CLonglong",
+        "CUlonglong",
+        "CFloat",
+        "CDouble",
+        "CSizeT",
+        "CPtrdiffT",
+        "CSsizeT",
+    )

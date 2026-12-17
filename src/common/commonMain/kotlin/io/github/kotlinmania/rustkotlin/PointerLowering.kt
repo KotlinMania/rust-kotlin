@@ -187,8 +187,14 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
         val storage = local?.let { currentAddressableLocals[it] }
         if (storage != null) {
             return when {
-                ptrKind != "CONST_PTR" -> "$storage.asMutPtr()"
-                local in currentAddressableArrayElementTypes -> "$storage.asPtr()"
+                ptrKind != "CONST_PTR" -> {
+                    recordMemberResolvedCoreExt("asMutPtr")
+                    "$storage.asMutPtr()"
+                }
+                local in currentAddressableArrayElementTypes -> {
+                    recordMemberResolvedCoreExt("asPtr")
+                    "$storage.asPtr()"
+                }
                 else -> "$storage.asConstPtr()"
             }
         }
@@ -209,6 +215,7 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
     val inferredArgTy = aliasTargetTy ?: rawInferredArgTy
     if (mutableReferencePointeeType(inferredArgTy) != null) {
         val recvAtom = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
+        recordMemberResolvedCoreExt("asMutPtr")
         return if (ptrKind == "CONST_PTR") "$recvAtom.asMutPtr().asConstPtr()" else "$recvAtom.asMutPtr()"
     }
     val opaqueChain = resolveOpaqueStorageFieldChain(inferredArgTy)
@@ -278,6 +285,7 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
                     ?.firstOrNull()
                     ?: "$coreNs.ptr.nonnull"
             CoreIntrinsicLowering.registerCoreImport(this, "$nonNullPkg.NonNull")
+            recordMemberResolvedCoreExt("asPtr")
             return if (ptrKind == "CONST_PTR") {
                 "NonNull.from($trimmed).asPtr().asConstPtr()"
             } else {

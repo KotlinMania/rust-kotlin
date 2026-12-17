@@ -310,7 +310,8 @@ class ArchitectureItemsTest {
                 #[test]
                 fn on_arm() {
                     use crate::cpu::arm::Neon;
-                    let _cpu = Neon;
+                    fn take_neon(_: Neon) {}
+                    take_neon(Neon);
                     check_neon(one, 2);
                 }
             }

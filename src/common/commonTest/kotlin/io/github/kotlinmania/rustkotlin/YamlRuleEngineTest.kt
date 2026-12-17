@@ -212,7 +212,8 @@ class YamlRuleEngineTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.MutPtr")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts")
         assertContains(kt, "stackFrame.alloc(PrimitiveLayouts.I32, 12)")
-        assertContains(kt, "return rawLen.toLong()")
+        assertContains(kt, "return withStackFrame { stackFrame ->")
+        assertContains(kt, "rawLen.toLong()")
     }
 
     @Test

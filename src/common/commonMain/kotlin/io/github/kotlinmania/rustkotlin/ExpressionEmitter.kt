@@ -522,6 +522,7 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                     }
                 val base =
                     if (asRefInnerBaseTy != null) {
+                        recordMemberResolvedCoreExt("asRef")
                         "${atomicRecvExpr(expr.expr, rawBase)}.asRef()"
                     } else {
                         rawBase
@@ -542,7 +543,10 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                             val startIdx = start ?: "0"
                             val endExcl =
                                 when {
-                                    end == null -> if (headerContext.rawAbiMode) "($base).len()" else "($base).len().toIndex()"
+                                    end == null -> {
+                                        recordMemberResolvedCoreExt("len")
+                                        if (headerContext.rawAbiMode) "($base).len()" else "($base).len().toIndex()"
+                                    }
                                     indexExpr.limits is RangeLimits.Closed -> "(($end) + 1)"
                                     else -> end
                                 }
@@ -2117,7 +2121,13 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                                     currentExpectedParseTargetType = null
                                 }
                             }
-                        val allLines = hoistedDestructurings.map { "$innerIndent$it" } + renderedStmts
+                        val sanitizedStmts =
+                            renderedStmts.toMutableList().also { stmtsList ->
+                                if (headerContext.isBatchCrateOutput || headerContext.testClassName != null) {
+                                    sanitizeBatchBlockLocals(stmtsList)
+                                }
+                            }
+                        val allLines = hoistedDestructurings.map { "$innerIndent$it" } + sanitizedStmts
                         "\n" + allLines.joinToString("\n") + "\n$indent"
                     }
                 } finally {

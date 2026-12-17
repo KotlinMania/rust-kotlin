@@ -644,9 +644,25 @@ private class BlockEmissionScope(
             if (emitter.currentBlockUsesStackFrame && lines.size > bodyStartIndex) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.withStackFrame")
-                val bodyLines = lines.subList(bodyStartIndex, lines.size).toList()
+                val bodyLines = lines.subList(bodyStartIndex, lines.size).toMutableList()
                 while (lines.size > bodyStartIndex) {
                     lines.removeAt(lines.lastIndex)
+                }
+                if (returnsValue) {
+                    val lastBodyIdx = bodyLines.indexOfLast { it.isNotBlank() }
+                    if (lastBodyIdx >= 0) {
+                        val lastParts = bodyLines[lastBodyIdx].split('\n').toMutableList()
+                        val codePartIdx = findFirstNonCommentLineIndex(lastParts)
+                        if (codePartIdx >= 0) {
+                            val codeLine = lastParts[codePartIdx]
+                            val ws = codeLine.takeWhile { it == ' ' || it == '\t' }
+                            val trimmedCode = codeLine.substring(ws.length)
+                            if (trimmedCode.startsWith("return ") && trimmedCode.length > "return ".length) {
+                                lastParts[codePartIdx] = "$ws${trimmedCode.removePrefix("return ")}"
+                                bodyLines[lastBodyIdx] = lastParts.joinToString("\n")
+                            }
+                        }
+                    }
                 }
                 val returnPrefix = if (returnsValue) "return " else ""
                 lines += "${innerIndent}${returnPrefix}withStackFrame { stackFrame ->"
@@ -1167,15 +1183,23 @@ private fun KotlinJ2KEmitter.exprAlwaysDiverges(expr: Expr): Boolean =
 internal fun KotlinJ2KEmitter.sanitizeBatchBlockLocals(lines: MutableList<String>) {
     for (i in lines.indices.reversed()) {
         val entryLines = lines[i].split('\n')
-        val firstCodeIdx = entryLines.indexOfFirst { !it.trimStart().startsWith("//") }
+        val firstCodeIdx = findFirstNonCommentLineIndex(entryLines)
         if (firstCodeIdx < 0) continue
         val triviaPart = if (firstCodeIdx > 0) entryLines.subList(0, firstCodeIdx).joinToString("\n") else ""
-        val decl = KotlinTokenWalker(entryLines[firstCodeIdx]).parseSingleLineLocalDeclaration() ?: continue
-        val tailLines = entryLines.subList(firstCodeIdx + 1, entryLines.size)
-        if (tailLines.isNotEmpty() && !KotlinTokenWalker(decl.rhs).hasUnclosedDelimiters()) continue
-        val fullRhs = if (tailLines.isEmpty()) decl.rhs else (listOf(decl.rhs).filter { it.isNotEmpty() } + tailLines).joinToString("\n")
         val afterText = if (i + 1 < lines.size) lines.subList(i + 1, lines.size).joinToString("\n") else ""
         val afterWalker = KotlinTokenWalker(afterText)
+        val tailLines = entryLines.subList(firstCodeIdx + 1, entryLines.size)
+        val decl = KotlinTokenWalker(entryLines[firstCodeIdx]).parseSingleLineLocalDeclaration()
+        if (decl == null) {
+            val destructuringUpdated = replaceUnusedDestructuredBindings(entryLines[firstCodeIdx], afterWalker)
+            if (destructuringUpdated != null) {
+                val updatedCode = (listOf(destructuringUpdated) + tailLines).joinToString("\n")
+                lines[i] = if (triviaPart.isNotEmpty()) "$triviaPart\n$updatedCode" else updatedCode
+            }
+            continue
+        }
+        if (tailLines.isNotEmpty() && !KotlinTokenWalker(decl.rhs).hasUnclosedDelimiters()) continue
+        val fullRhs = if (tailLines.isEmpty()) decl.rhs else (listOf(decl.rhs).filter { it.isNotEmpty() } + tailLines).joinToString("\n")
         if (!afterWalker.containsIdentifier(decl.ident)) {
             val keptLine =
                 if (isSideEffectFreeRenderedKotlinRhs(fullRhs)) {
@@ -1194,6 +1218,65 @@ internal fun KotlinJ2KEmitter.sanitizeBatchBlockLocals(lines: MutableList<String
             lines[i] = if (triviaPart.isNotEmpty()) "$triviaPart\n$updatedCode" else updatedCode
         }
     }
+}
+
+private fun findFirstNonCommentLineIndex(entryLines: List<String>): Int {
+    var inBlockComment = false
+    return entryLines.indexOfFirst { raw ->
+        val t = raw.trim()
+        when {
+            inBlockComment -> {
+                if ("*/" in t) inBlockComment = false
+                false
+            }
+            t.isEmpty() || t.startsWith("//") -> false
+            t.startsWith("/*") -> {
+                if ("*/" !in t) inBlockComment = true
+                false
+            }
+            else -> true
+        }
+    }
+}
+
+private fun replaceUnusedDestructuredBindings(
+    codeLine: String,
+    afterWalker: KotlinTokenWalker,
+): String? {
+    val ws = codeLine.takeWhile { it == ' ' || it == '\t' }
+    val trimmed = codeLine.substring(ws.length)
+    val kw =
+        when {
+            trimmed.startsWith("val (") -> "val"
+            trimmed.startsWith("var (") -> "var"
+            else -> return null
+        }
+    val openIdx = trimmed.indexOf('(')
+    val closeIdx = trimmed.indexOf(')', startIndex = openIdx + 1)
+    if (openIdx < 0 || closeIdx <= openIdx) return null
+    val afterClose = trimmed.substring(closeIdx + 1).trimStart()
+    if (!afterClose.startsWith("=")) return null
+    val inside = trimmed.substring(openIdx + 1, closeIdx)
+    val parts = inside.split(',')
+    var changed = false
+    val updatedParts =
+        parts.map { rawPart ->
+            val pTrim = rawPart.trim()
+            val identPart = pTrim.substringBefore(':').trim()
+            if (identPart.isNotEmpty() &&
+                identPart != "_" &&
+                identPart != "ignored" &&
+                identPart.all { it.isLetterOrDigit() || it == '_' } &&
+                !afterWalker.containsIdentifier(identPart)
+            ) {
+                changed = true
+                "_"
+            } else {
+                pTrim
+            }
+        }
+    if (!changed) return null
+    return "$ws$kw (${updatedParts.joinToString(", ")})${trimmed.substring(closeIdx + 1)}"
 }
 
 internal fun KotlinJ2KEmitter.extractDelimitedMacroParts(
@@ -2973,6 +3056,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val arrayPointee = arrayBehindPointer(initExpr, indent, selfTypeName) ?: arrayBehindPointerLocal(initExpr)
     if (diverge == null && arrayPointee != null && arrayPointee.needsStackFrameAlloc && arrayPointee.layout != null && rhs.endsWith(".asMutPtr()")) {
         currentBlockUsesStackFrame = true
+        recordMemberResolvedCoreExt("asMutPtr")
         rhs = "stackFrame.allocSlice(${arrayPointee.layout}, ${arrayPointee.text}.size) { ${arrayPointee.text}[it] }.asMutPtr()"
     }
     val arrayPart = if (diverge == null) mutableArrayPart(initExpr, indent, selfTypeName) else null
