@@ -309,6 +309,24 @@ internal class KotlinJ2KEmitter(
     internal var currentCopiedRead: CopiedRead? = null
     internal var currentStackMutRefLocals: Map<String, String> = emptyMap()
     internal var currentBlockUsesStackFrame: Boolean = false
+    internal var currentBlockStackFrameVar: String = "stackFrame"
+    internal var activeBlockStackFrameVars: Set<String> = emptySet()
+    internal var activeCallStackFrameVars: Set<String> = emptySet()
+
+    internal fun allocateBlockStackFrameVarName(): String =
+        nextAvailableStackFrameName("stackFrame", activeBlockStackFrameVars)
+
+    internal fun allocateCallStackFrameVarName(): String =
+        nextAvailableStackFrameName("callFrame", activeCallStackFrameVars)
+
+    private fun nextAvailableStackFrameName(prefix: String, active: Set<String>): String {
+        if (prefix !in active) return prefix
+        var idx = 1
+        while ("$prefix$idx" in active) {
+            idx++
+        }
+        return "$prefix$idx"
+    }
     internal var currentAddressableArrayElementTypes: Map<String, SynType> = emptyMap()
     internal var currentWitnessedTraitBounds: Map<String, Set<String>> = emptyMap()
     internal var currentTypeParamTraitBounds: Map<String, Set<String>> = emptyMap()
@@ -1549,6 +1567,13 @@ private class KotlinFileImportSynthesizer(
                                 afterImport.substringAfterLast('.').trim()
                             }
                         seenImportedSimpleNames.add(boundName) || line in stdlibOverloadExtImports
+                    }
+                }.filter { line ->
+                    val trimmed = line.removePrefix("import ").trim()
+                    when (trimmed) {
+                        "$activeCoreNs.mem.asPtr", "$activeCoreNs.slice.asPtr" -> bodyTokens.hasIdent("asPtr")
+                        "$activeCoreNs.mem.asMutPtr", "$activeCoreNs.slice.asMutPtr" -> bodyTokens.hasIdent("asMutPtr")
+                        else -> true
                     }
                 }.let { filtered ->
                     if (headerContext.isBatchCrateOutput || headerContext.testClassName != null || TranslationSession.finalStructs) {

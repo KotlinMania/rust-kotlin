@@ -694,6 +694,7 @@ private class MethodCallLoweringContext(
     val explicitMethodConstArgs: MutableList<String> = mutableListOf()
     val methodSubslicePre: MutableList<String> = mutableListOf()
     val methodSubslicePost: MutableList<String> = mutableListOf()
+    var usedMethodCallFrameVar: String? = null
     var recvNumericKindForMethod: NumericKind? = null
     var renderedValueArgs: List<String> = emptyList()
 
@@ -1079,6 +1080,12 @@ private class MethodCallLoweringContext(
             }
         val prevWrappingMethodChain = emitter.inWrappingMethodChain
         emitter.inWrappingMethodChain = false
+        val reservedMethodCallFrameVar = emitter.allocateCallStackFrameVarName()
+        val prevActiveCallStackFrameVars = emitter.activeCallStackFrameVars
+        emitter.activeCallStackFrameVars = prevActiveCallStackFrameVars + reservedMethodCallFrameVar
+        val allowMethodConstArrayPtr =
+            !emitter.shouldSkipConstArrayPtrStackWrapping(expr, cleanMethod.replace('_', ' ').let { rustMethodIdentToKotlin(cleanMethod) }, selfTypeName) &&
+                !emitter.shouldSkipConstArrayPtrStackWrapping(expr, method, selfTypeName)
         renderedValueArgs =
             try {
                 val hasSourceResultCallback =
@@ -1123,6 +1130,11 @@ private class MethodCallLoweringContext(
                             },
                             indent = indent,
                             selfTypeName = selfTypeName,
+                            acquireCallFrameVar = {
+                                usedMethodCallFrameVar = reservedMethodCallFrameVar
+                                reservedMethodCallFrameVar
+                            },
+                            allowConstArrayPtr = allowMethodConstArrayPtr,
                         )
                             ?: emitter.tryExtractMutableSliceAsArrayArg(
                                 argExpr = argExpr,
@@ -1629,6 +1641,7 @@ private class MethodCallLoweringContext(
                     }
                 }
             } finally {
+                emitter.activeCallStackFrameVars = prevActiveCallStackFrameVars
                 emitter.currentExpectedNumericKind = savedKind
                 emitter.currentExpectedParseTargetType = methodEntryParseTarget
                 emitter.currentClosureTupleElemType = savedTupleElemType
@@ -6478,11 +6491,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             }
         }
     val finalMethodCall = if (method == "zip") "($callRendered)" else callRendered
-    return if (methodSubslicePre.isEmpty()) {
-        finalMethodCall
-    } else {
-        "run { ${methodSubslicePre.joinToString("; ")}; try { $finalMethodCall } finally { ${methodSubslicePost.joinToString("; ")} } }"
-    }
+    return emitter.wrapCallWithSubsliceStmts(finalMethodCall, methodSubslicePre, methodSubslicePost, usedMethodCallFrameVar)
 }
 
 private fun KotlinJ2KEmitter.resolveCollidingNullableStandaloneTraitMethod(

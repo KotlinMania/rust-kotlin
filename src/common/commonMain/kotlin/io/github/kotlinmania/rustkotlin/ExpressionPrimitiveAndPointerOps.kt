@@ -657,9 +657,14 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     expectMutableList: () -> Boolean,
     indent: String,
     selfTypeName: String?,
+    acquireCallFrameVar: () -> String,
+    allowConstArrayPtr: Boolean = true,
 ): Triple<String, String, String>? {
     if (headerContext.rawAbiMode) return null
-    tryExtractArrayPointerArg(argExpr, argIndex, indent, selfTypeName)?.let { return it }
+    tryExtractArrayPointerArg(argExpr, argIndex, indent, selfTypeName, acquireCallFrameVar)?.let { return it }
+    if (allowConstArrayPtr) {
+        tryExtractConstArrayPointerArg(argExpr, argIndex, indent, selfTypeName, acquireCallFrameVar)?.let { return it }
+    }
     if (!expectMutableList()) tryExtractHeldArrayArg(argExpr, argIndex, indent, selfTypeName)?.let { return it }
     tryExtractWholeArrayWriteback(argExpr, argIndex, expectMutableList, indent, selfTypeName)?.let { return it }
     val refExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Reference ?: return null
@@ -787,7 +792,7 @@ internal fun KotlinJ2KEmitter.tryExtractMutableReferenceWritebackArg(
     currentBlockUsesStackFrame = true
     val refVar = "mutRef$argIndex"
     return Triple(
-        "val $refVar = stackFrame.alloc($layout, $renderedPlace)",
+        "val $refVar = $currentBlockStackFrameVar.alloc($layout, $renderedPlace)",
         refVar,
         "$renderedPlace = $refVar.read()",
     )

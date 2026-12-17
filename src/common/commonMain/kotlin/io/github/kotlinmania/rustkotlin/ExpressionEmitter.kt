@@ -2033,6 +2033,13 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                 val prevActiveLocalBlockItems = activeLocalBlockItems
                 val prevFnParamNumericKinds = currentFunctionParamNumericKinds
                 val prevFnParamPointerKinds = currentFunctionParamPointerKinds
+                val prevBlockUsesStackFrame = currentBlockUsesStackFrame
+                val prevBlockStackFrameVar = currentBlockStackFrameVar
+                val prevActiveBlockStackFrameVars = activeBlockStackFrameVars
+                val closureFrameVar = allocateBlockStackFrameVarName()
+                currentBlockUsesStackFrame = false
+                currentBlockStackFrameVar = closureFrameVar
+                activeBlockStackFrameVars = prevActiveBlockStackFrameVars + closureFrameVar
                 val savedClosureLocalFnRaws = mutableListOf<String>()
                 val closureLocalBlockItems = mutableListOf<Item>()
                 val hoistedClosureStatics = linkedSetOf<Item.Static>()
@@ -2128,9 +2135,26 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                                 }
                             }
                         val allLines = hoistedDestructurings.map { "$innerIndent$it" } + sanitizedStmts
-                        "\n" + allLines.joinToString("\n") + "\n$indent"
+                        val wrappedLines =
+                            if (currentBlockUsesStackFrame && allLines.isNotEmpty()) {
+                                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.withStackFrame")
+                                listOf("${innerIndent}withStackFrame { $closureFrameVar ->") +
+                                    allLines.map { bLine ->
+                                        bLine
+                                            .split('\n')
+                                            .joinToString("\n") { sub -> if (sub.isEmpty()) sub else "    $sub" }
+                                    } +
+                                    listOf("$innerIndent}")
+                            } else {
+                                allLines
+                            }
+                        "\n" + wrappedLines.joinToString("\n") + "\n$indent"
                     }
                 } finally {
+                    currentBlockUsesStackFrame = prevBlockUsesStackFrame
+                    currentBlockStackFrameVar = prevBlockStackFrameVar
+                    activeBlockStackFrameVars = prevActiveBlockStackFrameVars
                     inspector.declaredTopLevelFnRawNames.removeAll(savedClosureLocalFnRaws.toSet())
                     currentBlockStaticConstTypedLocals = prevBlockStaticConstTypedLocals
                     activeLocalBlockItems = prevActiveLocalBlockItems

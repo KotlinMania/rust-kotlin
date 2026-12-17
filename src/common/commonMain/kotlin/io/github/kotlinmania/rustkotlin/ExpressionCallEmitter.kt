@@ -226,7 +226,13 @@ internal class CallLoweringContext(
                                 Triple(traitKt, matchedSelfDesc, fnKt) in emitter.headerContext.crateStandaloneTraitImplReceiverMethods
                         )
                     ) {
-                        val renderedReceiverArgs = renderCallArguments(calleeShape.basePath, null, mutableListOf(), mutableListOf())
+                        val traitPreStmts = mutableListOf<String>()
+                        val traitPostStmts = mutableListOf<String>()
+                        val prevUsedCallFrameVar = usedCallFrameVar
+                        usedCallFrameVar = null
+                        val renderedReceiverArgs = renderCallArguments(calleeShape.basePath, null, traitPreStmts, traitPostStmts)
+                        val traitCallFrameVar = usedCallFrameVar
+                        usedCallFrameVar = prevUsedCallFrameVar
                         if (renderedReceiverArgs.isNotEmpty()) {
                             if (!hasSameFileSelfTraitReceiver && targetSubpkg != null) {
                                 val nsPrefix = emitter.currentNamespacePrefix()
@@ -240,7 +246,7 @@ internal class CallLoweringContext(
                             val recvRendered = renderedReceiverArgs[0].trim()
                             val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], recvRendered)) recvRendered else "($recvRendered)"
                             val rest = renderedReceiverArgs.drop(1).joinToString(", ")
-                            return "$recvAtom.$fnKt($rest)"
+                            return emitter.wrapCallWithSubsliceStmts("$recvAtom.$fnKt($rest)", traitPreStmts, traitPostStmts, traitCallFrameVar)
                         }
                     }
                 }
@@ -255,6 +261,7 @@ internal class CallLoweringContext(
         val subslicePreStmts = mutableListOf<String>()
         val subslicePostStmts = mutableListOf<String>()
         val savedParseTarget = emitter.currentExpectedParseTargetType
+        usedCallFrameVar = null
         val rawArgList =
             renderCallArguments(plainCalleeBase, calleeParamNumericKinds, subslicePreStmts, subslicePostStmts).mapIndexed { idx, rendered ->
                 if (resolvedStandaloneStatic != null &&
@@ -271,7 +278,9 @@ internal class CallLoweringContext(
                 }
             }
 
-        tryRenderSelfOrUfcsTraitCall(plainCalleeBase, rawArgList)?.let { return it }
+        tryRenderSelfOrUfcsTraitCall(plainCalleeBase, rawArgList)?.let {
+            return emitter.wrapCallWithSubsliceStmts(it, subslicePreStmts, subslicePostStmts, usedCallFrameVar)
+        }
 
         plainFuncPath?.let { fp ->
             emitter.resolveLocalDeriveDefaultStructCall(fp, rawArgs.size)?.let { (ownerKt, structItem) ->
@@ -1842,6 +1851,20 @@ internal class CallLoweringContext(
         emitter.currentExpectedNumericKind = null
         emitter.currentExpectedParseTargetType = null
         emitter.callArgumentNestingDepth++
+        val reservedCallFrameVar = emitter.allocateCallStackFrameVarName()
+        val prevActiveCallStackFrameVars = emitter.activeCallStackFrameVars
+        emitter.activeCallStackFrameVars = prevActiveCallStackFrameVars + reservedCallFrameVar
+        val allowConstArrayPtr =
+            !emitter.shouldSkipConstArrayPtrStackWrapping(
+                expr,
+                plainCalleeBase.split('.').takeLast(2).joinToString("."),
+                selfTypeName,
+            ) &&
+                !emitter.shouldSkipConstArrayPtrStackWrapping(
+                    expr,
+                    plainCalleeBase.substringAfterLast('.'),
+                    selfTypeName,
+                )
         val unwrappedFuncPath = (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)?.takeIf { it.qself == null }
         val rawCallSegs =
             run {
@@ -1919,6 +1942,11 @@ internal class CallLoweringContext(
                         },
                         indent = indent,
                         selfTypeName = selfTypeName,
+                        acquireCallFrameVar = {
+                            usedCallFrameVar = reservedCallFrameVar
+                            reservedCallFrameVar
+                        },
+                        allowConstArrayPtr = allowConstArrayPtr,
                     )
                         ?: emitter.tryExtractMutableSliceAsArrayArg(
                             argExpr = argExpr,
@@ -2071,6 +2099,7 @@ internal class CallLoweringContext(
                 }
             }
         } finally {
+            emitter.activeCallStackFrameVars = prevActiveCallStackFrameVars
             emitter.callArgumentNestingDepth--
             emitter.currentExpectedNumericKind = savedKind
             emitter.currentExpectedParseTargetType = savedParseTarget
@@ -4215,11 +4244,10 @@ internal class CallLoweringContext(
             } else {
                 finalCallExpr
             }
-        if (subslicePreStmts.isEmpty()) return pairWrappedCallExpr
-        val preJoined = subslicePreStmts.joinToString("; ")
-        val postJoined = subslicePostStmts.joinToString("; ")
-        return "run { $preJoined; try { $pairWrappedCallExpr } finally { $postJoined } }"
+        return emitter.wrapCallWithSubsliceStmts(pairWrappedCallExpr, subslicePreStmts, subslicePostStmts, usedCallFrameVar)
     }
+
+    private var usedCallFrameVar: String? = null
 
     private fun resolveLocalStructStaticCall(): String? {
         val base = calleeShape.basePath

@@ -488,8 +488,11 @@ class CandleSiblingTranspilerFixesTest {
                 ),
             )
         assertContains(productKt, "import io.github.kotlinmania.rustlang.core.mem.sizeOf")
-        assertContains(productKt, "import io.github.kotlinmania.rustlang.core.slice.asPtr")
-        assertContains(productKt, "import io.github.kotlinmania.rustlang.core.slice.asMutPtr")
+        assertContains(productKt, "import io.github.kotlinmania.rustlang.core.mem.withStackFrame")
+        assertContains(productKt, "localStorageL5C4.asMutPtr()")
+        assertContains(productKt, "localStorageL5C4.asPtr()")
+        assertContains(productKt, "allocMutPtr(dst)")
+        assertContains(productKt, "allocPtr(dst)")
         assertContains(productKt, "toRawBits().toUInt()")
         assertFalse(productKt.contains("var scratch by "), "Unused delegated scratch local must be omitted:\n$productKt")
         assertFalse(productKt.contains("var bits by "), "Unused delegated bits local must be omitted:\n$productKt")

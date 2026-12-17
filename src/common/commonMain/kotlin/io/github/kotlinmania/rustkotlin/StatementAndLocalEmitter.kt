@@ -600,6 +600,8 @@ private class BlockEmissionScope(
         val prevArrayPointerLocals = emitter.currentArrayPointerLocals
         val prevStackMutRefLocals = emitter.currentStackMutRefLocals
         val prevBlockUsesStackFrame = emitter.currentBlockUsesStackFrame
+        val prevBlockStackFrameVar = emitter.currentBlockStackFrameVar
+        val prevActiveBlockStackFrameVars = emitter.activeBlockStackFrameVars
         val prevTypedLocals = emitter.currentTypedLocals
         val prevRefTypedLocals = emitter.currentRefTypedLocals
         val prevDefaultPrimitiveLitLocals = emitter.currentDefaultPrimitiveLitLocals
@@ -619,7 +621,10 @@ private class BlockEmissionScope(
         emitter.currentExpectedNumericKind = null
         emitter.currentTailExpectsUnitResultOk = false
         emitter.currentExpectedParseTargetType = null
+        val blockFrameVar = emitter.allocateBlockStackFrameVarName()
         emitter.currentBlockUsesStackFrame = false
+        emitter.currentBlockStackFrameVar = blockFrameVar
+        emitter.activeBlockStackFrameVars = prevActiveBlockStackFrameVars + blockFrameVar
         emitter.activeLocalBlockItems = localScopeItems + prevLocalBlockItems
         emitter.scopeBuilder.enterCompr()
         try {
@@ -665,7 +670,7 @@ private class BlockEmissionScope(
                     }
                 }
                 val returnPrefix = if (returnsValue) "return " else ""
-                lines += "${innerIndent}${returnPrefix}withStackFrame { stackFrame ->"
+                lines += "${innerIndent}${returnPrefix}withStackFrame { $blockFrameVar ->"
                 for (bLine in bodyLines) {
                     val indented =
                         bLine
@@ -696,6 +701,8 @@ private class BlockEmissionScope(
             emitter.currentArrayPointerLocals = prevArrayPointerLocals
             emitter.currentStackMutRefLocals = prevStackMutRefLocals
             emitter.currentBlockUsesStackFrame = prevBlockUsesStackFrame
+            emitter.currentBlockStackFrameVar = prevBlockStackFrameVar
+            emitter.activeBlockStackFrameVars = prevActiveBlockStackFrameVars
             emitter.currentTypedLocals = prevTypedLocals
             emitter.currentRefTypedLocals = prevRefTypedLocals
             emitter.currentDefaultPrimitiveLitLocals = prevDefaultPrimitiveLitLocals
@@ -3054,10 +3061,27 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         }
     if (diverge == null) rhs = copyBoundValue(initExpr, rhs, isMutablePattern(pat), remainingStmts, selfTypeName)
     val arrayPointee = arrayBehindPointer(initExpr, indent, selfTypeName) ?: arrayBehindPointerLocal(initExpr)
-    if (diverge == null && arrayPointee != null && arrayPointee.needsStackFrameAlloc && arrayPointee.layout != null && rhs.endsWith(".asMutPtr()")) {
+    val enclosesRawPointerReturn = enclosingFunctionReturnsRawPointer()
+    if (diverge == null && !enclosesRawPointerReturn && arrayPointee != null && rhs.endsWith(".asMutPtr()")) {
+        if (arrayPointee.needsStackFrameAlloc && arrayPointee.layout != null) {
+            currentBlockUsesStackFrame = true
+            recordMemberResolvedCoreExt("asMutPtr")
+            rhs = "$currentBlockStackFrameVar.allocSlice(${arrayPointee.layout}, ${arrayPointee.text}.size) { ${arrayPointee.text}[it] }.asMutPtr()"
+        } else if ((unwrapMutPointerCasts(initExpr) as? Expr.MethodCall)?.let { it.method.cleanIdent() == "as_mut_ptr" && it.args.isEmpty() } == true) {
+            currentBlockUsesStackFrame = true
+            rhs = "$currentBlockStackFrameVar.allocMutPtr(${arrayPointee.text})"
+        }
+    } else if (diverge == null && arrayPointee != null && arrayPointee.needsStackFrameAlloc && arrayPointee.layout != null && rhs.endsWith(".asMutPtr()")) {
         currentBlockUsesStackFrame = true
         recordMemberResolvedCoreExt("asMutPtr")
-        rhs = "stackFrame.allocSlice(${arrayPointee.layout}, ${arrayPointee.text}.size) { ${arrayPointee.text}[it] }.asMutPtr()"
+        rhs = "$currentBlockStackFrameVar.allocSlice(${arrayPointee.layout}, ${arrayPointee.text}.size) { ${arrayPointee.text}[it] }.asMutPtr()"
+    } else if (diverge == null && !enclosesRawPointerReturn && (rhs.endsWith(".asPtr()") || extractStackAllocatableAsPtrReceiver(initExpr, selfTypeName) != null)) {
+        val constRecv = extractStackAllocatableAsPtrReceiver(initExpr, selfTypeName)
+        if (constRecv != null) {
+            currentBlockUsesStackFrame = true
+            val renderedConstRecv = renderExpr(constRecv, indent, selfTypeName)
+            rhs = "$currentBlockStackFrameVar.allocPtr($renderedConstRecv)"
+        }
     }
     val arrayPart = if (diverge == null) mutableArrayPart(initExpr, indent, selfTypeName) else null
     if (arrayPart != null) rhs = arrayPart.value
@@ -4850,11 +4874,11 @@ private object AddressableLocalLowering : LocalBindingLowering() {
                         ?: emitter.sourcePointerLayout(sourceType.elem, selfTypeName)
                         ?: emitter.resolveRenderedTypeLayoutExpr(elemRendered)
                 val storageInit =
-                    "($rhs).let { initSlice -> stackFrame.allocSlice($elemLayout, initSlice.size) { initSlice[it] } }"
+                    "($rhs).let { initSlice -> ${emitter.currentBlockStackFrameVar}.allocSlice($elemLayout, initSlice.size) { initSlice[it] } }"
                 "${indent}val $storage = $storageInit"
             } else {
                 emitter.currentStackMutRefLocals = emitter.currentStackMutRefLocals + (boundName to storage)
-                "${indent}val $storage = stackFrame.alloc($codec, $rhs)"
+                "${indent}val $storage = ${emitter.currentBlockStackFrameVar}.alloc($codec, $rhs)"
             }
         return if (boundVarUsed && sourceType is SynType.Array) {
             val viewExpr =

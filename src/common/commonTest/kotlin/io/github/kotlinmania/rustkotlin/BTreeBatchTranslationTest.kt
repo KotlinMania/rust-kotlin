@@ -6586,7 +6586,7 @@ class BTreeBatchTranslationTest {
         assertContains(flattenKt, "object : SourceIter<Source>, TrustedFused { public override fun asInner(): Source = ")
 
         val copiedKt = renderCore(12, "iter.adapters.copied")
-        assertContains(copiedKt, "this.toList().asPtr()")
+        assertContains(copiedKt, "callFrame.allocPtr(this.toList())")
         assertContains(copiedKt, "repeat(minOf(len.toCount(), this.size)) { this.removeFirst() }")
         assertContains(copiedKt, "IntoIter.newUnchecked(rawArray.toMutableList(),")
     }
@@ -6801,7 +6801,7 @@ class BTreeBatchTranslationTest {
 
         val vecDequeKt = renderAlloc(2, "collections.vecdeque")
         assertContains(vecDequeKt, "where R : Try<R, B, Residual>")
-        assertContains(vecDequeKt, "copyNonoverlapping(head.asPtr(), dst, n")
+        assertContains(vecDequeKt, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocPtr(head); copyNonoverlapping(subSlice0, dst, n, typeLayoutT = NativeHandleTypeLayout<T>()) }")
 
         val coreFiles =
             listOf(
@@ -7056,7 +7056,7 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(cmpKt, "kmCompareBytes(")
         assertFalse("compareBytes(" in cmpKt, cmpKt)
-        assertContains(cmpKt, "slicePartialEqEqualSameLengthA<T, U>(a.asPtr(), b.asPtr(), a.size.toUsize())")
+        assertContains(cmpKt, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocPtr(a); val subSlice1 = callFrame.allocPtr(b); slicePartialEqEqualSameLengthA<T, U>(subSlice0, subSlice1, a.size.toUsize()) }")
         assertContains(cmpKt, "{ a: A, b: A ->")
         assertContains(cmpKt, "{ a: Usize, b: Usize ->")
         assertFalse("Int.partialCmp(" in cmpKt, cmpKt)

@@ -6,8 +6,67 @@ import io.github.kotlinmania.syn.SynType
 
 private const val ARRAY_POINTER_CALL: String = ".asMutPtr()"
 
+internal fun isStackAllocatableArrayOrListType(renderedType: String?): Boolean {
+    val raw = renderedType?.trim()?.removeSuffix("?")?.trim() ?: return false
+    if (raw in PRIMITIVE_ARRAY_TYPES || raw == "CharArray" || raw == "String") return true
+    val head = raw.headKotlinTypePath()
+    return head in setOf("Array", "List", "MutableList")
+}
+
+internal fun KotlinJ2KEmitter.isStackAllocatablePointerReceiver(
+    recv: Expr,
+    selfTypeName: String?,
+): Boolean {
+    val localName = extractSingleSegmentLocalKotlinName(unwrapParenOrGroupExpr(recv))
+    if (localName != null && (localName in currentAddressableLocals || localName in currentAddressableArrayElementTypes)) {
+        return false
+    }
+    val inferred = inferExprRenderedType(recv, selfTypeName)?.trim()?.removeSuffix("?")?.trim()
+    if (isStackAllocatableArrayOrListType(inferred)) return true
+    if (inferred != null) return false
+    val pointee = expressionTypes?.pointeeOf(recv) ?: return false
+    if (pointee.fields.isNotEmpty()) return false
+    return true
+}
+
+internal fun KotlinJ2KEmitter.extractStackAllocatableAsPtrReceiver(
+    expr: Expr,
+    selfTypeName: String?,
+    allowExplicitConstCastFromAsMutPtr: Boolean = false,
+): Expr? {
+    var cur = unwrapParenOrGroupExpr(expr)
+    var sawExplicitConstCast = false
+    while (true) {
+        when {
+            cur is Expr.Cast && (unwrapSynType(cur.ty) as? SynType.Ptr)?.mutability is PointerMutability.Const -> {
+                sawExplicitConstCast = true
+                cur = unwrapParenOrGroupExpr(cur.expr)
+            }
+            cur is Expr.MethodCall && cur.args.isEmpty() && cur.method.cleanIdent() == "cast" -> {
+                cur = unwrapParenOrGroupExpr(cur.receiver)
+            }
+            cur is Expr.MethodCall && cur.args.isEmpty() && cur.method.cleanIdent() == "cast_const" -> {
+                sawExplicitConstCast = true
+                cur = unwrapParenOrGroupExpr(cur.receiver)
+            }
+            else -> break
+        }
+    }
+    val call = cur as? Expr.MethodCall ?: return null
+    if (!call.args.isEmpty()) return null
+    val methodName = call.method.cleanIdent()
+    val validMethod =
+        methodName == "as_ptr" ||
+            (allowExplicitConstCastFromAsMutPtr && sawExplicitConstCast && methodName == "as_mut_ptr")
+    if (!validMethod) return null
+    val localName = extractSingleSegmentLocalKotlinName(unwrapParenOrGroupExpr(call.receiver))
+    if (localName != null && localName in currentArrayPointerLocals) return null
+    if (!isStackAllocatablePointerReceiver(call.receiver, selfTypeName)) return null
+    return call.receiver
+}
+
 /** Peels mutable-preserving pointer casts (`.cast()`, `.cast_mut()`, `as *mut ...`). */
-private fun KotlinJ2KEmitter.unwrapMutPointerCasts(expr: Expr): Expr {
+internal fun KotlinJ2KEmitter.unwrapMutPointerCasts(expr: Expr): Expr {
     var cur = unwrapParenOrGroupExpr(expr)
     while (true) {
         when {
@@ -64,44 +123,62 @@ internal fun KotlinJ2KEmitter.tryExtractArrayPointerArg(
     argIndex: Int,
     indent: String,
     selfTypeName: String?,
+    acquireCallFrameVar: () -> String,
 ): Triple<String, String, String>? {
     if (headerContext.rawAbiMode) return null
+    val nestSuffix = if (callArgumentNestingDepth > 1) "Nested${callArgumentNestingDepth - 1}" else ""
     val source = unwrapMutPointerCasts(argExpr)
     extractSingleSegmentLocalKotlinName(source)?.let { local ->
-        tryLendWrappedArray(source, local, argIndex, selfTypeName)?.let { return it }
+        tryLendWrappedArray(source, local, argIndex, selfTypeName, acquireCallFrameVar)?.let { return it }
         val pointee = currentArrayPointerLocals[local]?.takeUnless { it.isOnlyRead } ?: return null
         val reads = (expressionTypes?.expectedOf(source) as? SynType.Ptr)?.mutability is PointerMutability.Const
         if (reads) return null
-        val pointer = "subSlice$argIndex"
-        return Triple("val $pointer = $local", pointer, readBack(pointee, pointer, argIndex))
+        val pointer = "subSlice$nestSuffix$argIndex"
+        return Triple("val $pointer = $local", pointer, readBack(pointee, pointer, argIndex, nestSuffix))
     }
     val array = arrayBehindPointer(source, indent, selfTypeName) ?: return null
-    val pointer = "subSlice$argIndex"
+    val pointer = "subSlice$nestSuffix$argIndex"
+    val frameVar = acquireCallFrameVar()
     if (array.needsStackFrameAlloc && array.layout != null) {
-        currentBlockUsesStackFrame = true
         if (array.text.isPlainPlace()) {
             return Triple(
-                "val $pointer = stackFrame.allocSlice(${array.layout}, ${array.text}.size) { ${array.text}[it] }.asMutPtr()",
+                "val $pointer = $frameVar.allocSlice(${array.layout}, ${array.text}.size) { ${array.text}[it] }.asMutPtr()",
                 pointer,
-                readBack(array, pointer, argIndex),
+                readBack(array, pointer, argIndex, nestSuffix),
             )
         }
-        val place = "subPlace$argIndex"
+        val place = "subPlace$nestSuffix$argIndex"
         return Triple(
-            "val $place = ${array.text}; val $pointer = stackFrame.allocSlice(${array.layout}, $place.size) { $place[it] }.asMutPtr()",
+            "val $place = ${array.text}; val $pointer = $frameVar.allocSlice(${array.layout}, $place.size) { $place[it] }.asMutPtr()",
             pointer,
-            readBack(ArrayPointee(place, array.layout, needsStackFrameAlloc = true), pointer, argIndex),
+            readBack(ArrayPointee(place, array.layout, needsStackFrameAlloc = true), pointer, argIndex, nestSuffix),
         )
     }
     if (array.text.isPlainPlace()) {
-        return Triple("val $pointer = ${array.text}$ARRAY_POINTER_CALL", pointer, readBack(array, pointer, argIndex))
+        return Triple("val $pointer = $frameVar.allocMutPtr(${array.text})", pointer, readBack(array, pointer, argIndex, nestSuffix))
     }
-    val place = "subPlace$argIndex"
+    val place = "subPlace$nestSuffix$argIndex"
     return Triple(
-        "val $place = ${array.text}; val $pointer = $place$ARRAY_POINTER_CALL",
+        "val $place = ${array.text}; val $pointer = $frameVar.allocMutPtr($place)",
         pointer,
-        readBack(ArrayPointee(place, array.layout), pointer, argIndex),
+        readBack(ArrayPointee(place, array.layout), pointer, argIndex, nestSuffix),
     )
+}
+
+internal fun KotlinJ2KEmitter.tryExtractConstArrayPointerArg(
+    argExpr: Expr,
+    argIndex: Int,
+    indent: String,
+    selfTypeName: String?,
+    acquireCallFrameVar: () -> String,
+): Triple<String, String, String>? {
+    if (headerContext.rawAbiMode) return null
+    val recv = extractStackAllocatableAsPtrReceiver(argExpr, selfTypeName, allowExplicitConstCastFromAsMutPtr = true) ?: return null
+    val renderedRecv = renderExpr(recv, indent, selfTypeName)
+    val frameVar = acquireCallFrameVar()
+    val nestSuffix = if (callArgumentNestingDepth > 1) "Nested${callArgumentNestingDepth - 1}" else ""
+    val pointer = "subSlice$nestSuffix$argIndex"
+    return Triple("val $pointer = $frameVar.allocPtr($renderedRecv)", pointer, "")
 }
 
 /**
@@ -113,21 +190,23 @@ private fun KotlinJ2KEmitter.tryLendWrappedArray(
     local: String,
     argIndex: Int,
     selfTypeName: String?,
+    acquireCallFrameVar: () -> String,
 ): Triple<String, String, String>? {
     val parameter = expressionTypes?.expectedOf(source) as? SynType.Ptr ?: return null
     if (parameter.mutability !is PointerMutability.Mut || unwrapSynType(parameter.elem) !is SynType.Array) return null
     val wrapped = inferExprRenderedType(source, selfTypeName)?.asKotlinRenderedType()?.singleArgOf("MutableList") ?: return null
     val integer = wrapped.asKotlinRenderedType()?.singleArgOf("Wrapping") ?: return null
     val core = CoreIntrinsicLowering.resolveCoreNamespace(this.headerContext)
-    CoreIntrinsicLowering.registerCoreImport(this, "$core.slice.asMutPtr")
     CoreIntrinsicLowering.registerCoreImport(this, "$core.num.wrapping.Wrapping")
-    val place = "subPlace$argIndex"
-    val pointer = "subSlice$argIndex"
-    val readBack = readBack(ArrayPointee(place, primitiveTypeLayoutExpression(integer)), pointer, argIndex)
+    val nestSuffix = if (callArgumentNestingDepth > 1) "Nested${callArgumentNestingDepth - 1}" else ""
+    val place = "subPlace$nestSuffix$argIndex"
+    val pointer = "subSlice$nestSuffix$argIndex"
+    val frameVar = acquireCallFrameVar()
+    val readBack = readBack(ArrayPointee(place, primitiveTypeLayoutExpression(integer)), pointer, argIndex, nestSuffix)
     return Triple(
-        "val $place = $local.map { it.value }.toMutableList(); val $pointer = $place$ARRAY_POINTER_CALL",
+        "val $place = $local.map { it.value }.toMutableList(); val $pointer = $frameVar.allocMutPtr($place)",
         pointer,
-        "$readBack; for (subAt$argIndex in $place.indices) $local[subAt$argIndex] = Wrapping($place[subAt$argIndex])",
+        "$readBack; for (subAt$nestSuffix$argIndex in $place.indices) $local[subAt$nestSuffix$argIndex] = Wrapping($place[subAt$nestSuffix$argIndex])",
     )
 }
 
@@ -167,6 +246,10 @@ internal fun KotlinJ2KEmitter.elementLayoutBehindPointer(pointer: Expr, element:
 internal fun KotlinJ2KEmitter.arrayBehindPointer(expr: Expr, indent: String, selfTypeName: String?): ArrayPointee? {
     val pointer = unwrapMutPointerCasts(expr) as? Expr.MethodCall ?: return null
     if (pointer.method.cleanIdent() != "as_mut_ptr" || !pointer.args.isEmpty()) return null
+    val recvLocal = extractSingleSegmentLocalKotlinName(unwrapParenOrGroupExpr(pointer.receiver))
+    if (recvLocal != null && (recvLocal in currentAddressableLocals || recvLocal in currentAddressableArrayElementTypes)) {
+        return null
+    }
     val rendered = renderExpr(pointer, indent, selfTypeName)
     if (!rendered.endsWith(ARRAY_POINTER_CALL)) return null
     expressionTypes?.pointeeOf(pointer.receiver)?.let { pointee ->
@@ -204,12 +287,17 @@ internal fun KotlinJ2KEmitter.arrayBehindPointer(expr: Expr, indent: String, sel
     return ArrayPointee(rendered.removeSuffix(ARRAY_POINTER_CALL), layout, needsStackFrameAlloc = needsStackAlloc)
 }
 
-private fun KotlinJ2KEmitter.readBack(array: ArrayPointee, pointer: String, argIndex: Int): String {
+private fun KotlinJ2KEmitter.readBack(
+    array: ArrayPointee,
+    pointer: String,
+    argIndex: Int,
+    nestSuffix: String = "",
+): String {
     if (array.layout == null) {
         readsBackByValue = true
         return "${array.text}.readBack($pointer)"
     }
-    val index = "subIdx$argIndex"
+    val index = "subIdx$nestSuffix$argIndex"
     return "for ($index in ${array.text}.indices) " +
         "${array.text}[$index] = ${array.layout}.readNative($pointer.rawAddress + $index * ${array.layout}.strideBytes)"
 }
@@ -243,6 +331,62 @@ private fun <T> MutableList<T>.readBack(pointer: MutPtr) {
     for (index in this.indices) this[index] = layout.readNative(pointer.rawAddress + index * layout.strideBytes)
 }
         """.trim()
+}
+
+private val RAW_POINTER_RETURN_REGEX: Regex = Regex("\\b(ConstPtr|MutPtr|NonNull|SliceRef|SliceMut)\\b")
+
+internal fun KotlinJ2KEmitter.enclosingFunctionReturnsRawPointer(): Boolean {
+    val ret = currentEnclosingReturnRenderedType?.trim()?.removeSuffix("?")?.trim() ?: return false
+    return RAW_POINTER_RETURN_REGEX.containsMatchIn(ret)
+}
+
+internal fun KotlinJ2KEmitter.wrapCallWithSubsliceStmts(
+    callExpr: String,
+    preStmts: List<String>,
+    postStmts: List<String>,
+    usedCallFrameVar: String?,
+): String {
+    if (preStmts.isEmpty()) return callExpr
+    val preJoined = preStmts.joinToString("; ")
+    val nonEmptyPost = postStmts.filter { it.isNotBlank() }
+    val body =
+        if (nonEmptyPost.isEmpty()) {
+            "$preJoined; $callExpr"
+        } else {
+            "$preJoined; try { $callExpr } finally { ${nonEmptyPost.joinToString("; ")} }"
+        }
+    if (usedCallFrameVar != null) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.withStackFrame")
+        return "withStackFrame { $usedCallFrameVar -> $body }"
+    }
+    return "run { $body }"
+}
+
+internal fun KotlinJ2KEmitter.shouldSkipConstArrayPtrStackWrapping(
+    callExpr: Expr,
+    calleeLeafOrTail: String,
+    selfTypeName: String?,
+): Boolean {
+    if (calleeLeafOrTail in
+        setOf(
+            "fromRawParts",
+            "fromRawPartsMut",
+            "sliceFromRawParts",
+            "sliceFromRawPartsMut",
+            "NonNull.new",
+            "NonNull.newUnchecked",
+        )
+    ) {
+        return true
+    }
+    val retHead =
+        inferExprRenderedType(callExpr, selfTypeName)
+            ?.trim()
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.headKotlinTypePath()
+    return retHead in setOf("ConstPtr", "MutPtr", "NonNull", "SliceRef", "SliceMut")
 }
 
 private val READ_BACK_LAYOUTS: Map<String, String> =

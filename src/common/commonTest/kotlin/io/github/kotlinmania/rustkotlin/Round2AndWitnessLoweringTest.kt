@@ -697,7 +697,7 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
-        assertContains(kt, ".encodeToByteArray().asPtr()")
+        assertContains(kt, "val p = stackFrame.allocPtr(s)")
         assertContains(kt, "val found = run loopBlock")
         assertContains(kt, "return@loopBlock0 true")
         assertContains(kt, "val items = Vec.new<Int>(PrimitiveLayouts.I32)")

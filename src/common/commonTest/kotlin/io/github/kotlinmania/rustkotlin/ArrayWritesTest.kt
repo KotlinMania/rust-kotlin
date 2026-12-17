@@ -28,7 +28,7 @@ class ArrayWritesTest {
                 }
                 """,
             )
-        assertContains(kt, "val subSlice0 = r.limbs.asMutPtr(); try { f(subSlice0, a.limbs.asPtr()) } finally {")
+        assertContains(kt, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocMutPtr(r.limbs); val subSlice1 = callFrame.allocPtr(a.limbs); try { f(subSlice0, subSlice1) } finally {")
         assertContains(
             kt,
             "for (subIdx0 in r.limbs.indices) r.limbs[subIdx0] = " +

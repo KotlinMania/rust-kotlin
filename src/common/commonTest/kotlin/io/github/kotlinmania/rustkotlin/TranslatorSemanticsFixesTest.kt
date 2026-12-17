@@ -136,10 +136,10 @@ class TranslatorSemanticsFixesTest {
                 }
                 """.trimIndent(),
             ).text
-        assertContains(kt, "val subSlice0 = buf.asMutPtr()")
+        assertContains(kt, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocMutPtr(buf)")
         assertContains(kt, "PrimitiveLayouts.U8.readNative(subSlice0.rawAddress + subIdx0 * PrimitiveLayouts.U8.strideBytes)")
         assertContains(kt, "PairItem.typeLayout()")
-        assertContains(kt, "val subSlice0 = stackFrame.allocSlice(PairItem.typeLayout(), items.size) { items[it] }.asMutPtr()")
+        assertContains(kt, "val subSlice0 = callFrame.allocSlice(PairItem.typeLayout(), items.size) { items[it] }.asMutPtr()")
         assertContains(kt, "PairItem.typeLayout().readNative(subSlice0.rawAddress + subIdx0 * PairItem.typeLayout().strideBytes)")
     }
 
@@ -1058,5 +1058,55 @@ class TranslatorSemanticsFixesTest {
                 """.trimIndent(),
             ).text
         assertFalse(".map(" in kt, kt)
+    }
+
+    @Test
+    fun arrayAndSlicePointersUseScopedStackFramesWithoutLeakingOrShadowing() {
+        val file =
+            translateCrate(
+                "stackframeptr",
+                "lib.rs" to
+                    """
+                    pub mod helper;
+                    """.trimIndent(),
+                "helper.rs" to
+                    """
+                    extern "C" {
+                        fn c_xor(dst: *mut u64, a: *const u64, b: *const u64, len: usize);
+                    }
+
+                    pub fn call_args_and_locals(dst: &mut [u64], a: &[u64], b: &[u64], nested_arg: &[u64]) {
+                        unsafe {
+                            c_xor(dst.as_mut_ptr(), a.as_ptr(), b.as_ptr(), dst.len());
+                            c_xor(dst.as_mut_ptr(), b.as_ptr(), {
+                                let inner = nested_arg.as_ptr();
+                                c_xor(dst.as_mut_ptr(), inner, b.as_ptr(), dst.len());
+                                inner
+                            }, dst.len());
+                        }
+                        let run_closure = |x: &[u64]| {
+                            let local_ptr = x.as_ptr();
+                            unsafe { c_xor(dst.as_mut_ptr(), local_ptr, a.as_ptr(), dst.len()); }
+                        };
+                        run_closure(a);
+                    }
+
+                    pub fn returning_ptr_keeps_heap_alloc(s: &[u8]) -> *const u8 {
+                        s.as_ptr()
+                    }
+
+                    pub fn from_raw_parts_does_not_stack_wrap(s: &[u8]) -> &[u8] {
+                        unsafe { core::slice::from_raw_parts(s.as_ptr(), s.len()) }
+                    }
+                    """.trimIndent(),
+            )
+        val helper = file("common/commonMain:helper/Helper.kt")
+        assertContains(helper, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocMutPtr(dst); val subSlice1 = callFrame.allocPtr(a); val subSlice2 = callFrame.allocPtr(b)")
+        assertContains(helper, "callFrame1 -> val subSliceNested10 = callFrame1.allocMutPtr(dst)")
+        assertContains(helper, "withStackFrame { stackFrame2 ->")
+        assertContains(helper, "val inner = stackFrame2.allocPtr(nestedArg)")
+        assertContains(helper, "val localPtr = stackFrame1.allocPtr(x)")
+        assertContains(helper, "fun returningPtrKeepsHeapAlloc(s: List<UByte>): ConstPtr = s.asPtr()")
+        assertContains(helper, "linearSliceView(s.asPtr()")
     }
 }
