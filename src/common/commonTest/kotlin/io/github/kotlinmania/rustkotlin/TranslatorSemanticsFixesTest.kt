@@ -1109,4 +1109,95 @@ class TranslatorSemanticsFixesTest {
         assertContains(helper, "fun returningPtrKeepsHeapAlloc(s: List<UByte>): ConstPtr = s.asPtr()")
         assertContains(helper, "linearSliceView(s.asPtr()")
     }
+
+    @Test
+    fun prunesHoistedUnusedImportsGenericTAndStdlibMemberExtImports() {
+        val file =
+            translateCrate(
+                "importprune",
+                "lib.rs" to "pub mod defs;\npub mod ops;\npub mod user;",
+                "defs.rs" to
+                    """
+                    pub const UNUSED_CONST: usize = 16;
+                    pub struct Tag;
+                    """,
+                "ops.rs" to
+                    """
+                    pub struct T;
+                    """,
+                "user.rs" to
+                    """
+                    use core::mem::MaybeUninit;
+                    use alloc::vec::Vec;
+                    use alloc::string::String;
+
+                    extern "C" {
+                        fn c_use(p: *mut u8);
+                    }
+
+                    pub fn local_hoist_and_members(mut s: String, mut v: Vec<u8>, b: u8) -> usize {
+                        {
+                            use crate::defs::UNUSED_CONST;
+                            let mut uninit = MaybeUninit::<u8>::uninit();
+                            unsafe { c_use(uninit.as_mut_ptr()) };
+                        }
+                        let take_mut: &mut [u8] = &mut v;
+                        let _copy = s.clone();
+                        let _ = take_mut.len();
+                        usize::from(b)
+                    }
+
+                    pub fn generic_t_does_not_import_ops_t<T>() -> usize {
+                        0
+                    }
+
+                    pub fn qualified_synthesized_tag_stays_pruned() -> crate::defs::Tag {
+                        crate::defs::Tag
+                    }
+                    """.trimIndent(),
+            )
+        val user = file("common/commonMain:user/User.kt")
+        assertFalse("UNUSED_CONST" in user, user)
+        assertFalse("import io.github.kotlinmania.rustlang.core.slice.asMutPtr" in user, user)
+        assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in user, user)
+        assertFalse("import io.github.kotlinmania.rustlang.core.slice.len" in user, user)
+        assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in user, user)
+        assertFalse("import io.github.kotlinmania.rustlang.core.convert.num.from" in user, user)
+        assertFalse("ops.T" in user, user)
+        assertContains(user, "b.toUsize()")
+    }
+
+    @Test
+    fun externalSymbolWalkerRecordsUsizeAndIsizeReturnTypes() {
+        val fnReturnTypes = linkedMapOf<String, String>()
+        ExternalKotlinSymbolWalker(
+            sourceText =
+                """
+                package io.github.kotlinmania.untrusted.input
+
+                import io.github.kotlinmania.rustlang.core.Isize
+                import io.github.kotlinmania.rustlang.core.Usize
+
+                public open class Input {
+                    public open fun len(): Usize = 0u.toUsize()
+                    public open fun offset(): Isize = 0.toIsize()
+                }
+                """.trimIndent(),
+            expectedCrateNs = "io.github.kotlinmania.untrusted",
+            pkgMapBySym = linkedMapOf(),
+            twoFieldResultFns = linkedSetOf(),
+            nullableReturnFns = linkedSetOf(),
+            fnConstParams = linkedMapOf(),
+            tupleStructArity = linkedMapOf(),
+            unitStructs = linkedSetOf(),
+            enumVariantTypeArity = linkedMapOf(),
+            unitEnumVariants = linkedSetOf(),
+            companionExtensionPackages = linkedMapOf(),
+            fnReturnTypes = fnReturnTypes,
+            fnParamSimpleTypes = linkedMapOf(),
+            traitConstTypes = linkedMapOf(),
+        ).scan()
+        assertContains(fnReturnTypes["Input.len"].orEmpty(), "Usize")
+        assertContains(fnReturnTypes["Input.offset"].orEmpty(), "Isize")
+    }
 }

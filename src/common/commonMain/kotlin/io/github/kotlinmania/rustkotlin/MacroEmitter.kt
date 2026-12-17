@@ -131,6 +131,8 @@ internal fun KotlinJ2KEmitter.registerCrateSubpackageSymbolImport(
 
 internal fun KotlinJ2KEmitter.ensureCrateSubpackageTypeImport(typeName: String) {
     if (typeName in inspector.declaredTypeNames ||
+        typeName in activeTypeParamNames ||
+        (typeName.length == 1 && typeName[0] in 'A'..'Z') ||
         typeName in importedSimpleNameToPkg ||
         scopeBuilder.resolveModuleBinding(typeName) != null
     ) {

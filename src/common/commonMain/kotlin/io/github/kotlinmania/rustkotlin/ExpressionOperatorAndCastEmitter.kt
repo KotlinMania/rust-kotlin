@@ -1333,7 +1333,10 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     val fromIdx = start ?: "0"
                     val toIdx =
                         when {
-                            end == null -> "$baseAtom.len().toIndex()"
+                            end == null -> {
+                                recordMemberResolvedCoreExt("len")
+                                "$baseAtom.len().toIndex()"
+                            }
                             rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
                             else -> end
                         }
@@ -1563,8 +1566,14 @@ internal fun KotlinJ2KEmitter.renderExprRawAddr(expr: Expr.RawAddr, indent: Stri
     val local = extractSingleSegmentLocalKotlinName(expr.expr)
     local?.let { currentAddressableLocals[it] }?.let { storage ->
         return when {
-            expr.mutability is PointerMutability.Mut -> "$storage.asMutPtr()"
-            local in currentAddressableArrayElementTypes -> "$storage.asPtr()"
+            expr.mutability is PointerMutability.Mut -> {
+                recordMemberResolvedCoreExt("asMutPtr")
+                "$storage.asMutPtr()"
+            }
+            local in currentAddressableArrayElementTypes -> {
+                recordMemberResolvedCoreExt("asPtr")
+                "$storage.asPtr()"
+            }
             else -> "$storage.asConstPtr()"
         }
     }

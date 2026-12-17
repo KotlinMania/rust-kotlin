@@ -5916,7 +5916,7 @@ internal class ExternalKotlinSymbolWalker(
 
     companion object {
         internal val EXTERNAL_SIMPLE_RETURN_SCALARS: Set<String> =
-            wordSet("UByte UShort UInt ULong Byte Short Int Long Float Double Boolean Char String")
+            wordSet("UByte UShort UInt ULong Byte Short Int Long Usize Isize Float Double Boolean Char String")
     }
 
     private fun countPrimaryCtorProperties(openParenIdx: Int, closeParenIdx: Int): Int {

@@ -1517,9 +1517,8 @@ private class KotlinFileImportSynthesizer(
                 .distinct()
         val usedUseImportLines =
             if (headerContext.isBatchCrateOutput) {
-                val hoistedSet = emitter.hoistedLocalUseImports.mapTo(hashSetOf()) { it.trim() }
                 rawUseImports.filter { line ->
-                    if (line in hoistedSet || line.endsWith(".*") || line in emitter.operatorImports) return@filter true
+                    if (line.endsWith(".*") || line in emitter.operatorImports) return@filter true
                     val afterImport = line.removePrefix("import ").trim()
                     val impPath = afterImport.substringBefore(" as ").trim()
                     val boundName =
@@ -1529,7 +1528,8 @@ private class KotlinFileImportSynthesizer(
                             impPath.substringAfterLast('.').trim()
                         }
                     if (boundName in KOTLIN_IMPLICIT_OPERATOR_NAMES) return@filter true
-                    if (boundName.firstOrNull()?.isUpperCase() == true) {
+                    val isPascalTypeIdent = boundName.firstOrNull()?.isUpperCase() == true && boundName.any { it.isLowerCase() }
+                    if (isPascalTypeIdent) {
                         val camelMember = boundName.replaceFirstChar { it.lowercaseChar() }
                         bodyTokens.hasUnqualifiedIdent(boundName) || bodyTokens.hasMemberCall(camelMember)
                     } else {
@@ -1757,6 +1757,7 @@ private class KotlinFileImportSynthesizer(
         val rawSimple = impPath.substringAfterLast('.')
         val boundSimple = if (" as " in afterImport) afterImport.substringAfter(" as ").trim() else rawSimple
         val targetPkg = impPath.substringBeforeLast('.', missingDelimiterValue = "")
+        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val isSingleUpperTypeParam =
             boundSimple.length == 1 && boundSimple[0] in 'A'..'Z' && emitter.importedSimpleNameToPkg[boundSimple] != targetPkg
         val isEnumVariantShadowed =
@@ -1767,12 +1768,22 @@ private class KotlinFileImportSynthesizer(
                 impPath != "Option.$rawSimple"
         val isCoreMemGetOperator =
             boundSimple == "get" &&
-                targetPkg == "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.mem"
+                targetPkg == "$activeCoreNs.mem"
+        val isPascalTypeIdent =
+            boundSimple.firstOrNull()?.isUpperCase() == true && boundSimple.any { it.isLowerCase() }
+        val usedInBody =
+            when {
+                isCoreMemGetOperator || boundSimple in KOTLIN_IMPLICIT_OPERATOR_NAMES -> true
+                isPascalTypeIdent -> bodyTokens.hasUnqualifiedIdent(boundSimple)
+                boundSimple in TRACKED_CORE_EXT_METHODS || isCoreOverloadableImport(imp, activeCoreNs) ->
+                    bodyTokens.hasMemberCall(boundSimple) || bodyTokens.hasUnqualifiedCall(boundSimple)
+                else -> bodyTokens.hasIdent(boundSimple)
+            }
         return targetPkg != headerContext.packageName &&
             boundSimple !in inspector.declaredTypeNames &&
             !isSingleUpperTypeParam &&
             !isEnumVariantShadowed &&
-            (bodyTokens.hasIdent(boundSimple) || isCoreMemGetOperator)
+            usedInBody
     }
 
     private fun synthesizeSpecialFallbackImports(

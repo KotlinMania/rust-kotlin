@@ -50,8 +50,29 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
         }
         "flat_map" -> {
             if (argument == null || !expected.startsWith("FlatMap<")) return null
-            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.adapters.flatten.flatMap")
+            val recvType = inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+            val recvSimple = recvType?.simpleKotlinTypeName()
+            val resolvedRecv = recvSimple?.let(::resolveTypeAliasOwnerName) ?: recvSimple
+            val hasMemberFlatMap =
+                "Iterator" !in inspector.declaredTypeNames &&
+                    (
+                        resolvedRecv in KNOWN_RUST_ITERATOR_TYPES_WITH_FLAT_MAP ||
+                            (
+                                resolvedRecv != null &&
+                                    resolvedRecv in activeTypeParamNames &&
+                                    currentTypeParamBoundTraitPaths[resolvedRecv].orEmpty().any {
+                                        it.lastKotlinTypeName() in KNOWN_RUST_ITERATOR_TRAITS
+                                    }
+                            ) ||
+                            resolvedRecv?.let { owner ->
+                                val traits = headerContext.crateOwnerImplementedTraits[owner].orEmpty() + getMethodLookupIndex().implTraitsByOwner[owner].orEmpty()
+                                traits.any { it in KNOWN_RUST_ITERATOR_TRAITS }
+                            } == true
+                    )
+            if (!hasMemberFlatMap) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.adapters.flatten.flatMap")
+            }
             "${receiverText(expr, indent, selfTypeName)}.flatMap(${renderUnexpected(argument, indent, selfTypeName)})"
         }
         "peekable" -> {
@@ -187,3 +208,32 @@ internal fun KotlinJ2KEmitter.renderNarrowedRange(source: Expr, method: String, 
 
 /** The methods that are written as those of Kotlin's range itself. */
 private val RANGE_METHODS = setOf("contains", "is_empty", "len", "rev", "step_by", "collect")
+private val KNOWN_RUST_ITERATOR_TRAITS = setOf("Iterator", "ExactSizeIterator", "DoubleEndedIterator")
+private val KNOWN_RUST_ITERATOR_TYPES_WITH_FLAT_MAP =
+    setOf(
+        "Iterator",
+        "ExactSizeIterator",
+        "DoubleEndedIterator",
+        "Iter",
+        "IterMut",
+        "IntoIter",
+        "Map",
+        "Filter",
+        "FilterMap",
+        "FlatMap",
+        "Flatten",
+        "Enumerate",
+        "Zip",
+        "Chain",
+        "Take",
+        "Skip",
+        "Peekable",
+        "Rev",
+        "Copied",
+        "Cloned",
+        "Chunks",
+        "ChunksExact",
+        "ChunksMut",
+        "ChunksExactMut",
+        "Windows",
+    )

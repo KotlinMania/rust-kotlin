@@ -3189,6 +3189,7 @@ private fun executeTranslate(
                                 selfCrateAliases = inferred.selfCrateAliases - libraryAliases,
                                 cfgTargetProfile = variant.profile,
                                 testClassName = suiteName,
+                                isBatchCrateOutput = isBatchOutput,
                                 rustPathDependencyAbis =
                                     pathDependencyMetadata.associate { (_, namespace, metadata) ->
                                         namespace to { metadata.rustPathDependencyAbi() }

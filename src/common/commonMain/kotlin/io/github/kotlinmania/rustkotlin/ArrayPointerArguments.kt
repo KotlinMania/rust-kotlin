@@ -140,6 +140,7 @@ internal fun KotlinJ2KEmitter.tryExtractArrayPointerArg(
     val pointer = "subSlice$nestSuffix$argIndex"
     val frameVar = acquireCallFrameVar()
     if (array.needsStackFrameAlloc && array.layout != null) {
+        recordMemberResolvedCoreExt("asMutPtr")
         if (array.text.isPlainPlace()) {
             return Triple(
                 "val $pointer = $frameVar.allocSlice(${array.layout}, ${array.text}.size) { ${array.text}[it] }.asMutPtr()",

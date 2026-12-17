@@ -1228,16 +1228,22 @@ internal class CallLoweringContext(
             val skipNonPrimitiveFrom =
                 matchedPrimParts.second == "from" &&
                     run {
-                        val argSimple =
-                            nonUnitArgs
-                                .singleOrNull()
-                                ?.let { emitter.inferExprRenderedType(it, selfTypeName) }
-                                ?.trim()
-                                ?.removeSuffix("?")
-                                ?.simpleKotlinTypeName()
-                        argSimple != null &&
-                            argSimple !in PRIMITIVE_CONVERT_ARG_SIMPLE_TYPES &&
-                            !argSimple.startsWith("NonZero")
+                        val arg0 = nonUnitArgs.singleOrNull()
+                        val argRendered = arg0?.let { emitter.inferExprRenderedType(it, selfTypeName) }?.trim()?.removeSuffix("?")
+                        val argSimple = argRendered?.simpleKotlinTypeName()
+                        val argKind = arg0?.let { emitter.inferExprNumericKind(it, selfTypeName) } ?: argRendered?.let(emitter::resolveNumericKind)
+                        val isScalarFrom =
+                            matchedPrimParts.first in PRIMITIVE_SCALAR_FROM_TYPES ||
+                                (
+                                    emitter.aliasedPrimitiveKind(matchedPrimParts.first)?.isIntegerNumericKind() == true &&
+                                        '.' !in plainCalleeBase.removeSuffix(".from")
+                                )
+                        (isScalarFrom && (argKind != null || argRendered == "Boolean")) ||
+                            (
+                                argSimple != null &&
+                                    argSimple !in PRIMITIVE_CONVERT_ARG_SIMPLE_TYPES &&
+                                    !argSimple.startsWith("NonZero")
+                            )
                     }
             if (!skipNonPrimitiveFrom) {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.convert.num.${matchedPrimParts.second}")
@@ -2784,8 +2790,14 @@ internal class CallLoweringContext(
         val local = emitter.extractSingleSegmentLocalKotlinName(reference.expr) ?: return null
         val storage = emitter.currentAddressableLocals[local] ?: return null
         return when {
-            wantsMut -> "$storage.asMutPtr()"
-            local in emitter.currentAddressableArrayElementTypes -> "$storage.asPtr()"
+            wantsMut -> {
+                emitter.recordMemberResolvedCoreExt("asMutPtr")
+                "$storage.asMutPtr()"
+            }
+            local in emitter.currentAddressableArrayElementTypes -> {
+                emitter.recordMemberResolvedCoreExt("asPtr")
+                "$storage.asPtr()"
+            }
             else -> "$storage.asConstPtr()"
         }
     }
@@ -4815,6 +4827,7 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
                     val storage = localKt?.let { emitter.currentAddressableLocals[it] }
                     if (storage != null) {
                         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.linearMutSliceView")
+                        emitter.recordMemberResolvedCoreExt("asMutPtr")
                         return "linearMutSliceView($storage.asMutPtr(), 1, $storage.layout)"
                     }
                 }
@@ -4838,6 +4851,7 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
                 val unwrappedArg0 = emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0])
                 val local = (unwrappedArg0 as? Expr.Reference)?.expr?.let(emitter::extractSingleSegmentLocalKotlinName)
                 emitter.currentAddressableLocals[local]?.let { storage ->
+                    emitter.recordMemberResolvedCoreExt("asMutPtr")
                     return if (leafFn == "from_mut") "$storage.asMutPtr()" else "$storage.asMutPtr().asConstPtr()"
                 }
                 val isSelfArg = unwrappedArg0 is Expr.Path && unwrappedArg0.qself == null && unwrappedArg0.path.isIdent("self")
@@ -7407,6 +7421,22 @@ private fun KotlinJ2KEmitter.coercePrimitiveArrayToList(
 
 private val LIST_VIEW_SUFFIXES = listOf(".asList()", ".toList()", ".toMutableList()", ".intoRemainder()")
 private val LIST_FACTORIES = listOf("List(", "listOf(", "MutableList(", "mutableListOf(", "run ")
+private val PRIMITIVE_SCALAR_FROM_TYPES =
+    setOf(
+        "Byte",
+        "Short",
+        "Int",
+        "Long",
+        "UByte",
+        "UShort",
+        "UInt",
+        "ULong",
+        "Isize",
+        "Usize",
+        "Float",
+        "Double",
+    )
+
 private val PRIMITIVE_CONVERT_ARG_SIMPLE_TYPES =
     setOf(
         "Boolean",
