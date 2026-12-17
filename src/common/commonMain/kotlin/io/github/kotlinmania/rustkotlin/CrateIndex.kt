@@ -254,6 +254,33 @@ internal class CrateIndex(
         return itemIn(at, path.last(), hashSetOf())
     }
 
+    /**
+     * The external item's original leaf name when [path] names a renamed `use` import (e.g.
+     * `use alloc::string::String as Owned;` -> `"String"`), or null when no external rename applies.
+     */
+    fun externalLeafName(path: List<String>, module: List<String>): String? {
+        if (path.isEmpty()) return null
+        val at = modulePath(path.dropLast(1), module, hashSetOf()) ?: return null
+        return externalLeafIn(at, path.last(), hashSetOf())
+    }
+
+    private fun externalLeafIn(
+        at: List<String>,
+        name: String,
+        seen: MutableSet<Pair<List<String>, String>>,
+    ): String? {
+        val module = modules[at] ?: return null
+        if (!seen.add(at to name)) return null
+        if (name in module.items) return null
+        val target = module.uses[name] ?: return null
+        if (target.isEmpty()) return null
+        val targetModule = modulePath(target.dropLast(1), at, hashSetOf())
+        if (targetModule != null) {
+            return externalLeafIn(targetModule, target.last(), seen) ?: target.last()
+        }
+        return target.last()
+    }
+
     private fun itemIn(at: List<String>, name: String, seen: MutableSet<Pair<List<String>, String>>): CrateItem? {
         val module = modules[at] ?: return null
         if (!seen.add(at to name)) return null

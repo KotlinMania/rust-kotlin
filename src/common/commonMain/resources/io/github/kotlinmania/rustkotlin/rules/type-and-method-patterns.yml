@@ -460,7 +460,7 @@ methodCallPatternRules:
   - { phase: preArg, receiver: dequeIter, match: "next_back", arity: 0, noTurbofish: true, replace: "{recv}.removeLastOrNull()" }
   - { phase: preArg, receiver: dequeIter, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size.toUsize()" }
   - { phase: preArg, receiver: dequeIter, match: "clone", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
-  - { phase: preArg, receiver: vec, match: "drain", arity: 1, noTurbofish: true, argGuard: rangeFullArg0, replace: "{recvAtom}.asSlice().also {{ {recvAtom}.clear() }}" }
+  - { phase: preArg, receiver: vec, match: "drain", arity: 1, noTurbofish: true, argGuard: rangeFullArg0, replace: "{recvAtom}.asSlice().toList().also {{ {recvAtom}.clear() }}" }
   - { phase: preArg, receiver: vec, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recvAtom}.asSlice())" }
   - { phase: preArg, receiver: listOrIterable, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
   - { phase: preArg, receiver: vec, match: "last_mut", arity: 0, noTurbofish: true, replace: "{recv}.last()" }

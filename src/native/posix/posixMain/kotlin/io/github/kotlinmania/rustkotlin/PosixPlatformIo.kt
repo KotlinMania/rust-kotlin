@@ -21,6 +21,7 @@ import io.github.kotlinmania.libc.unix.realpath
 import io.github.kotlinmania.rustlang.alloc.alloc.alloc
 import io.github.kotlinmania.rustlang.alloc.alloc.dealloc
 import io.github.kotlinmania.rustlang.alloc.ffi.cstr.toStringLossy
+import io.github.kotlinmania.rustlang.core.Usize
 import io.github.kotlinmania.rustlang.core.alloc.layout.Layout
 import io.github.kotlinmania.rustlang.core.ffi.cstr.CStr
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
@@ -48,7 +49,7 @@ private object NativePosixFileProbe : PosixTargetFileProbe(
         exists: Boolean,
         resolvedRealPath: String?,
     ): Boolean {
-        val layout = Layout.fromSizeAlignUnchecked(1, 1)
+        val layout = Layout.fromSizeAlignUnchecked(Usize.ONE, Usize.ONE)
         val buf = alloc(layout)
         try {
             return withCString(path) { pathPtr -> readlink(pathPtr, buf, 1uL) >= 0 }

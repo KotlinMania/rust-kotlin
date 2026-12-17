@@ -263,13 +263,14 @@ class JvmGeneratedCodeCompileProbeTest {
                         package $namespace.verify
 
                         import $namespace.caller.readTwice
+                        import io.github.kotlinmania.rustlang.core.toUsize
 
                         fun verify() {
                             val bytes = listOf<UByte>(4u, 7u, 11u, 16u)
                             val first = mutableListOf<UByte>(0u)
                             val second = mutableListOf<UByte>(0u, 0u)
                             val result = readTwice(bytes, first, second)
-                            check(result.okValue() == Triple(1, 2, 1))
+                            check(result.okValue() == Triple(1.toUsize(), 2.toUsize(), 1.toUsize()))
                             check(first == listOf<UByte>(4u))
                             check(second == listOf<UByte>(7u, 11u))
                             check(bytes == listOf<UByte>(4u, 7u, 11u, 16u))
@@ -383,15 +384,16 @@ class JvmGeneratedCodeCompileProbeTest {
 
                         import io.github.kotlinmania.rustlang.core.intrinsics.kmDealloc
                         import io.github.kotlinmania.rustlang.core.mem.allocateNativeCell
+                        import io.github.kotlinmania.rustlang.core.toUsize
 
                         fun verify() {
                             val layout = DescriptorSet.typeLayout()
-                            val raw = allocateNativeCell(DescriptorSet(0, intArrayOf(-1, -1, -1, -1)), layout)
+                            val raw = allocateNativeCell(DescriptorSet(0.toUsize(), intArrayOf(-1, -1, -1, -1)), layout)
                             try {
-                                check(insert(raw, 12) == 2)
-                                check(insert(raw, 21) == 4)
+                                check(insert(raw, 12) == 2.toUsize())
+                                check(insert(raw, 21) == 4.toUsize())
                                 val stored = layout.readNative(raw.rawAddress)
-                                check(stored.count == 4)
+                                check(stored.count == 4.toUsize())
                                 check(stored.descriptors.contentEquals(intArrayOf(12, -1, 21, -1)))
                             } finally {
                                 kmDealloc(raw.rawAddress, layout.sizeBytes, layout.alignBytes)
@@ -436,11 +438,13 @@ class JvmGeneratedCodeCompileProbeTest {
                         """
                         package io.github.kotlinmania.rangeprobe
 
+                        import io.github.kotlinmania.rustlang.core.toUsize
+
                         fun verify() {
-                            check(readBounds(exclusive(5, 3)) == Pair(5, 3))
-                            check(readBounds(exclusive(6, 6)) == Pair(6, 6))
-                            check(exclusive(2, 5).toList() == listOf(2, 3, 4))
-                            check(inclusive(2, 5).toList() == listOf(2, 3, 4, 5))
+                            check(readBounds(exclusive(5.toUsize(), 3.toUsize())) == Pair(5.toUsize(), 3.toUsize()))
+                            check(readBounds(exclusive(6.toUsize(), 6.toUsize())) == Pair(6.toUsize(), 6.toUsize()))
+                            check(exclusive(2.toUsize(), 5.toUsize()).toList() == listOf(2, 3, 4).map { it.toUsize() })
+                            check(inclusive(2.toUsize(), 5.toUsize()).toList() == listOf(2, 3, 4, 5).map { it.toUsize() })
                         }
                         """.trimIndent(),
                     )
@@ -804,15 +808,16 @@ class JvmGeneratedCodeCompileProbeTest {
                         import io.github.kotlinmania.rustlang.alloc.vec.Vec
                         import io.github.kotlinmania.rustlang.core.cell.RefCell
                         import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
+                        import io.github.kotlinmania.rustlang.core.toUsize
                         import io.github.kotlinmania.rustlang.std.ffi.OsStr
                         import io.github.kotlinmania.rustlang.std.ffi.OsString
 
                         fun verify() {
                             fresh().use { original ->
                                 val callerAlias: RustAllocString = original
-                                check(original.capacity() >= 24)
+                                check(original.capacity() >= 24.toUsize())
                                 copyOwned(original).use { copy ->
-                                    check(extendFromRust(original) == 7)
+                                    check(extendFromRust(original) == 7.toUsize())
                                     check(copy.asStr() == "é")
                                     check(borrowed(callerAlias) == "é🦀!")
                                     check(callerAlias.asBytes() == "é🦀!".encodeToByteArray().map { it.toUByte() })
@@ -839,7 +844,7 @@ class JvmGeneratedCodeCompileProbeTest {
                             check(borrowOs(osBorrow) === osBorrow)
                             fromTrait("🦀").use { check(it.asStr() == "🦀") }
                             displayLabel(Label(0u.toUByte())).use { check(it.asStr() == "東京") }
-                            reserveOnly(16).use { check(it.capacity() >= 16 && it.isEmpty()) }
+                            reserveOnly(16.toUsize()).use { check(it.capacity() >= 16.toUsize() && it.isEmpty()) }
                             formattedAndWritten("é").use { check(it.asStr() == "[é]✓") }
                             (makeMessage("é") as Message.Msg).value.use { check(it.asStr() == "[é]") }
                             collectRepeated().use { check(it.asStr() == "🦀🦀") }
@@ -980,6 +985,7 @@ class JvmGeneratedCodeCompileProbeTest {
                         import io.github.kotlinmania.rustlang.core.char.RustChar
                         import io.github.kotlinmania.rustlang.core.fmt.Error
                         import io.github.kotlinmania.rustlang.core.result.Result
+                        import io.github.kotlinmania.rustlang.core.toUsize
 
                         fun main() {
                             val allAscii = (0..127).map { checkNotNull(AsciiChar.fromU8(it.toUByte())) }
@@ -994,7 +1000,7 @@ class JvmGeneratedCodeCompileProbeTest {
                                 0x10ffffu to "\\u{10ffff}",
                             )
                             for ((point, expected) in expectedEscapes) {
-                                val (chars, range) = escapeUnicode(RustChar(point), 10)
+                                val (chars, range) = escapeUnicode(RustChar(point), 10.toUsize())
                                 check(chars.subList(range.start.toInt(), range.end.toInt()).asStr() == expected)
                             }
 
@@ -1105,9 +1111,11 @@ class JvmGeneratedCodeCompileProbeTest {
                             """
                             package $namespace
 
+                            import io.github.kotlinmania.rustlang.core.toUsize
+
                             fun verify() {
                                 val ascii = AsciiChar.typeLayout()
-                                check(asciiSize() == 1 && asciiAlignment() == 1)
+                                check(asciiSize() == 1.toUsize() && asciiAlignment() == 1.toUsize())
                                 check(ascii.sizeBytes == 1L && ascii.alignBytes == 1L)
                                 val buffer = byteArrayOf(17, 0, 34)
                                 for (code in 0..127) {
@@ -1219,15 +1227,16 @@ class JvmGeneratedCodeCompileProbeTest {
                         import io.github.kotlinmania.readprobe.buffered.readExact
                         import io.github.kotlinmania.readprobe.buffered.specialByte
                         import io.github.kotlinmania.readprobe.io.Device
+                        import io.github.kotlinmania.rustlang.core.toUsize
 
                         fun verify() {
                             val reader = Buffered(buffered = 3u.toUByte(), inner = Device(byte = 7u.toUByte()))
                             val destination = mutableListOf(0u.toUByte())
-                            check(reader.readExact(destination).okValue() == 1)
+                            check(reader.readExact(destination).okValue() == 1.toUsize())
                             check(destination.single() == 3u.toUByte())
                             check(reader.buffered == 0u.toUByte())
                             check(reader.inner.byte == 7u.toUByte())
-                            check(reader.readExact(destination).okValue() == 1)
+                            check(reader.readExact(destination).okValue() == 1.toUsize())
                             check(destination.single() == 7u.toUByte())
                             check(reader.inner.byte == 0u.toUByte())
                             check(reader.readExact(destination).errValue() == 9u.toUByte())
@@ -1436,7 +1445,7 @@ class JvmGeneratedCodeCompileProbeTest {
         assertContains(callerKt, "import io.github.kotlinmania.rustlang.alloc.vec.new")
         assertContains(callerKt, "import io.github.kotlinmania.probe.dev.layout.Glyph")
         assertContains(callerKt, "val glyphs = Vec.new<Glyph>(NativeHandleTypeLayout<Glyph>())")
-        assertContains(callerKt, "glyphs.asSlice().also { glyphs.clear() }")
+        assertContains(callerKt, "glyphs.asSlice().toList().also { glyphs.clear() }")
         assertEquals(false, callerKt.contains("0 until 0"), "Vec::drain(..) must never lower to 0 until 0:\n$callerKt")
 
         SystemFileSystem.createDirectories(scratchBase, mustCreate = false)
@@ -1821,7 +1830,9 @@ class JvmGeneratedCodeCompileProbeTest {
                     """,
                 probeBody =
                     """
+                    import io.github.kotlinmania.rustlang.core.Usize
                     import io.github.kotlinmania.rustlang.core.result.Result
+                    import io.github.kotlinmania.rustlang.core.toUsize
 
                     fun verify() {
                         val whole = withCursor<String, String>("incomplete") { c -> c.advance(); c.advance(); Result.Ok("at ${'$'}{c.advance()}") }
@@ -1830,13 +1841,13 @@ class JvmGeneratedCodeCompileProbeTest {
                         check(short.errValue() == "incomplete")
                         val failed = withCursor<String, String>("incomplete") { c -> c.advance(); Result.Err("refused") }
                         check(failed.errValue() == "refused")
-                        val absent = withOptional<Int, String>(false, "incomplete") { c -> Result.Ok(if (c == null) -1 else 1) }
-                        check(absent.okValue() == -1)
-                        val present = withOptional<Int, String>(true, "incomplete") { c -> c!!.advance(); c.advance(); Result.Ok(c.advance()) }
-                        check(present.okValue() == 3)
-                        val outer = Cursor(pos = 1)
+                        val absent = withOptional<Usize, String>(false, "incomplete") { c -> Result.Ok(if (c == null) 0.toUsize() else 1.toUsize()) }
+                        check(absent.okValue() == 0.toUsize())
+                        val present = withOptional<Usize, String>(true, "incomplete") { c -> c!!.advance(); c.advance(); Result.Ok(c.advance()) }
+                        check(present.okValue() == 3.toUsize())
+                        val outer = Cursor(pos = 1.toUsize())
                         val nested = outer.nested<String, String> { c -> c.advance(); c.advance(); Result.Ok("inner") }
-                        check(nested.okValue() == Pair(2, "inner"))
+                        check(nested.okValue() == Pair(2.toUsize(), "inner"))
                         check(outer.atEnd())
                     }
                     """,
@@ -1893,27 +1904,29 @@ class JvmGeneratedCodeCompileProbeTest {
                 """,
             probeBody =
                 """
+                import io.github.kotlinmania.rustlang.core.Usize
                 import io.github.kotlinmania.rustlang.core.ops.range.Range
                 import io.github.kotlinmania.rustlang.core.ops.range.RangeFrom
                 import io.github.kotlinmania.rustlang.core.ops.range.RangeTo
+                import io.github.kotlinmania.rustlang.core.toUsize
 
                 fun verify() {
                     val data = listOf<UByte>(10u, 20u, 30u, 40u)
-                    check(between(data, Range(1, 3)) == listOf<UByte>(20u, 30u))
-                    check(between(data, Range(4, 4)) == emptyList<UByte>())
-                    check(between(data, Range(0, 5)) == null)
-                    check(between(data, Range(3, 1)) == null)
-                    check(between(data, Range(5, 5)) == null)
-                    check(from(data, RangeFrom(3)) == listOf<UByte>(40u))
-                    check(from(data, RangeFrom(4)) == emptyList<UByte>())
-                    check(from(data, RangeFrom(5)) == null)
-                    check(upTo(data, RangeTo(2)) == listOf<UByte>(10u, 20u))
-                    check(upTo(data, RangeTo(5)) == null)
-                    check(tailLen(data, RangeFrom(1)).okValue() == 3)
-                    check(tailLen(data, RangeFrom(5)).isErr())
+                    check(between(data, Range(1.toUsize(), 3.toUsize())) == listOf<UByte>(20u, 30u))
+                    check(between(data, Range(4.toUsize(), 4.toUsize())) == emptyList<UByte>())
+                    check(between(data, Range(0.toUsize(), 5.toUsize())) == null)
+                    check(between(data, Range(3.toUsize(), 1.toUsize())) == null)
+                    check(between(data, Range(5.toUsize(), 5.toUsize())) == null)
+                    check(from(data, RangeFrom(3.toUsize())) == listOf<UByte>(40u))
+                    check(from(data, RangeFrom(4.toUsize())) == emptyList<UByte>())
+                    check(from(data, RangeFrom(5.toUsize())) == null)
+                    check(upTo(data, RangeTo(2.toUsize())) == listOf<UByte>(10u, 20u))
+                    check(upTo(data, RangeTo(5.toUsize())) == null)
+                    check(tailLen(data, RangeFrom(1.toUsize())).okValue() == 3.toUsize())
+                    check(tailLen(data, RangeFrom(5.toUsize())).isErr())
                     val whole = Bytes.new(data)
-                    check(whole.subslice(Range(1, 4))!!.len() == 3)
-                    check(whole.subslice(Range(2, 9)) == null)
+                    check(whole.subslice(Range(1.toUsize(), 4.toUsize()))!!.len() == 3.toUsize())
+                    check(whole.subslice(Range(2.toUsize(), 9.toUsize())) == null)
                 }
                 """,
         )
@@ -1974,13 +1987,15 @@ class JvmGeneratedCodeCompileProbeTest {
                     """,
                 probeBody =
                     """
+                    import io.github.kotlinmania.rustlang.core.toUsize
+
                     fun verify() {
-                        check(mapped(4).okValue().len() == 4)
-                        check(mapped(0).isErr())
-                        val pair = converted(7, "extra").okValue()
-                        check(pair.first.len() == 7)
+                        check(mapped(4.toUsize()).okValue().len() == 4.toUsize())
+                        check(mapped(0.toUsize()).isErr())
+                        val pair = converted(7.toUsize(), "extra").okValue()
+                        check(pair.first.len() == 7.toUsize())
                         check(pair.second == "extra")
-                        check(direct(2).len() == 2)
+                        check(direct(2.toUsize()).len() == 2.toUsize())
                     }
                     """,
             )

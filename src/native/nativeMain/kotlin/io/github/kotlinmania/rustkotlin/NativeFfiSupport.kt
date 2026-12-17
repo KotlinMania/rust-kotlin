@@ -3,10 +3,12 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.rustlang.alloc.alloc.alloc
 import io.github.kotlinmania.rustlang.alloc.alloc.dealloc
 import io.github.kotlinmania.rustlang.alloc.ffi.cstr.CString
+import io.github.kotlinmania.rustlang.core.Usize
 import io.github.kotlinmania.rustlang.core.alloc.layout.Layout
 import io.github.kotlinmania.rustlang.core.intrinsics.kmStoreU8
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.mutptr.castConst
+import io.github.kotlinmania.rustlang.core.toUsize
 
 internal inline fun <R> withCString(
     text: String,
@@ -18,7 +20,7 @@ internal inline fun <R> withUtf8Buffer(
     block: (ConstPtr) -> R,
 ): R {
     check(bytes.isNotEmpty()) { "withUtf8Buffer requires non-empty ByteArray" }
-    val layout = Layout.fromSizeAlignUnchecked(bytes.size, 1)
+    val layout = Layout.fromSizeAlignUnchecked(bytes.size.toUsize(), Usize.ONE)
     val buf = alloc(layout)
     try {
         for (index in bytes.indices) {

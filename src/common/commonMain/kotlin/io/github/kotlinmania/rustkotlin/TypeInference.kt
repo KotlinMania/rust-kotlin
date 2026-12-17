@@ -508,7 +508,7 @@ internal class TypeInference(
             is Item.Trait -> unknown()
             else ->
                 RustType.Named(
-                    segments.last(),
+                    crate.externalLeafName(segments, scope.module) ?: segments.last(),
                     written.mapNotNull { argument ->
                         when (argument) {
                             is GenericArgument.TypeArg -> typeOf(argument.type, scope)
@@ -1846,7 +1846,7 @@ internal class TypeInference(
         val COUNTS: Map<String, List<Int>> =
             listOf("split_at", "split_at_mut", "split_at_checked", "split_at_mut_checked", "split_off", "chunks", "chunks_mut", "chunks_exact")
                 .plus(listOf("chunks_exact_mut", "rchunks", "rchunks_mut", "rchunks_exact", "windows", "rotate_left", "rotate_right", "repeat"))
-                .plus(listOf("skip", "take", "step_by", "nth", "nth_back", "advance_by", "truncate", "reserve", "reserve_exact", "remove", "swap_remove"))
+                .plus(listOf("skip", "take", "step_by", "nth", "nth_back", "advance_by", "truncate", "reserve", "reserve_exact", "try_reserve", "try_reserve_exact", "remove", "swap_remove"))
                 .plus(listOf("insert", "resize", "splitn", "rsplitn", "select_nth_unstable", "shrink_to", "insert_str", "is_char_boundary"))
                 .associateWith { listOf(0) } + mapOf("swap" to listOf(0, 1), "copy_within" to listOf(1))
         val INTEGER_PREFIXES = listOf("wrapping_", "rotate_", "saturating_")

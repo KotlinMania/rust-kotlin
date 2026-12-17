@@ -18,6 +18,7 @@ import io.github.kotlinmania.rustlang.core.mem.linearMutSliceView
 import io.github.kotlinmania.rustlang.core.mem.linearSliceView
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.toUsize
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -674,12 +675,12 @@ class CoreIntrinsicLoweringTest {
     fun rustLangCoreProvidesLayoutAndLinearSliceSupportDirectly() {
         val addr = kmAlloc(32L, 8L)
         try {
-            val mutSlice = linearMutSliceView(MutPtr(addr), 4, PrimitiveLayouts.I32)
+            val mutSlice = linearMutSliceView(MutPtr(addr), 4.toUsize(), PrimitiveLayouts.I32)
             mutSlice[0] = 10
             mutSlice[1] = 20
             mutSlice[2] = 30
             mutSlice[3] = 40
-            val roSlice = linearSliceView(ConstPtr(addr), 4, PrimitiveLayouts.I32)
+            val roSlice = linearSliceView(ConstPtr(addr), 4.toUsize(), PrimitiveLayouts.I32)
             assertEquals(listOf(10, 20, 30, 40), roSlice.toList())
             assertTrue(kmCompareValues(10, 20) < 0)
         } finally {

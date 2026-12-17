@@ -12693,7 +12693,7 @@ class BTreeBatchTranslationTest {
         assertContains(stdMiscKt, "public fun exitPortably(code: Int): Int = code")
         assertContains(stdMiscKt, "public open fun getMutPinned(): MutPtr = this.getMutUnchecked()")
         assertContains(stdMiscKt, "public open fun getMutUnchecked(): MutPtr = mutPtrFromRustCast(this.fieldStorage)")
-        assertContains(stdMiscKt, "public open fun sizeHint(): Pair<Int, Int?> = Pair(0, null)")
+        assertContains(stdMiscKt, "public open fun sizeHint(): Pair<Usize, Usize?> = Pair(Usize.ZERO, null)")
         assertContains(stdMiscKt, "import $coreNs.str.error.Utf8Error")
         assertContains(stdMiscKt, "val result: BTreeMap<Int, Int> = BTreeMap.new<Int, Int>()")
         assertContains(stdMiscKt, "Result.Ok<Unit?, Any?>(CAP.let(")

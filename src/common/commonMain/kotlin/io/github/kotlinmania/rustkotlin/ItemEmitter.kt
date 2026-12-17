@@ -2041,7 +2041,8 @@ private class StructDeclarationEmitter(
             superTraits.none { it.headKotlinTypePath() == "Iterator" }
         ) {
             val openMod = if (useFinalAbiLayout) "" else "open "
-            extraMembers += "${mIndent}public ${openMod}fun sizeHint(): Pair<Int, Int?> = Pair(0, null)"
+            val usizeTy = emitter.bindOrQualifyResolvedCrossSymbol("${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.Usize")
+            extraMembers += "${mIndent}public ${openMod}fun sizeHint(): Pair<$usizeTy, $usizeTy?> = Pair($usizeTy.ZERO, null)"
         }
     }
 
