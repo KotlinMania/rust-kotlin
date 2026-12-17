@@ -2395,7 +2395,24 @@ private class ExprTypeInferenceEngine(
         if (reexportSubpkg.isNotEmpty()) {
             headerContext.crateFnReturnTypes["$reexportSubpkg.$methodKt"]?.let { return it }
         }
-        return headerContext.crateFnReturnTypes[methodKt]
+        headerContext.crateFnReturnTypes[methodKt]?.let { return it }
+        val leadCrateAlias = rawSegs.firstOrNull()?.replace('-', '_')
+        val leadCrateNs =
+            leadCrateAlias?.let { alias ->
+                headerContext.crateNamespaces[alias] ?: headerContext.crateNamespaces[rustModuleIdentToKotlin(alias)]
+            }
+        if (leadCrateNs != null) {
+            headerContext.externalCrateFnReturnTypes["$leadCrateNs.$methodKt"]?.let { return it }
+            val subMod = reexportedSegs.drop(1).dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.replace('-', '_')) }
+            if (subMod.isNotEmpty()) {
+                headerContext.externalCrateFnReturnTypes["$leadCrateNs.$subMod.$methodKt"]?.let { return it }
+            }
+            headerContext.externalCrateFnReturnTypes.entries
+                .firstOrNull { (key, _) -> key.startsWith("$leadCrateNs.") && key.endsWith(".$methodKt") }
+                ?.value
+                ?.let { return it }
+        }
+        return headerContext.externalCrateFnReturnTypes[methodKt]
     }
 
     private fun inferMethodCallType(expr: Expr.MethodCall): String? {
@@ -3345,6 +3362,9 @@ private class ExprTypeInferenceEngine(
                 ) -> "List<UByte>"
             rawMethod == "len" && expr.args.isEmpty() ->
                 lazyRecvType?.let { inferDeclaredOrCrateMethodReturn(expr, rawMethod, it) } ?: if (headerContext.rawAbiMode) "Int" else "Usize"
+            rawMethod == "size_hint" && expr.args.isEmpty() ->
+                lazyRecvType?.let { inferDeclaredOrCrateMethodReturn(expr, rawMethod, it) }
+                    ?: if (headerContext.rawAbiMode) "Pair<Int, Int?>" else "Pair<Usize, Usize?>"
             rawMethod == "count" && expr.args.isEmpty() && emitter.isCountOfCollection(expr, selfTypeName) -> "Usize"
             rawMethod == "to_bits" && expr.args.isEmpty() && recvNumericKind != null ->
                 when (recvNumericKind) {

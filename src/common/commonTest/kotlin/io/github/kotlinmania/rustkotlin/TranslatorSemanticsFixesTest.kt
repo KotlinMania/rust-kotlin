@@ -907,4 +907,47 @@ class TranslatorSemanticsFixesTest {
         assertFalse("import io.github.kotlinmania.rustlang.core.ffi.primitives.toCInt" in kt, kt)
         assertFalse("import io.github.kotlinmania.rustlang.core.ffi.primitives.toCUlong" in kt, kt)
     }
+
+    @Test
+    fun sizeHintEqualityCoercesZeroTupleToUsize() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                pub fn check_empty<T>(it: impl ExactSizeIterator<Item = T>) {
+                    assert_eq!(it.size_hint(), (0, Some(0)));
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(kt, "it.sizeHint() == Pair(0u.toUsize(), 0u.toUsize())")
+    }
+
+    @Test
+    fun moduleQualifiedExternalCrateReturnCoercesCIntComparison() {
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(
+                    """
+                    pub unsafe fn detect(name: *const core::ffi::c_char) -> bool {
+                        let rc = libc::sysctlbyname(name);
+                        if rc != 0 {
+                            return false;
+                        }
+                        true
+                    }
+                    """.trimIndent(),
+                ),
+                FileHeaderContext(
+                    portLintSourcePath = "cpu/darwin.rs",
+                    packageName = "io.github.kotlinmania.demo",
+                    projectNamespace = "io.github.kotlinmania.demo",
+                    crateNamespaces = mapOf("libc" to "io.github.kotlinmania.libc"),
+                    externalCrateFnReturnTypes =
+                        mapOf(
+                            "sysctlbyname" to "CInt",
+                            "io.github.kotlinmania.libc.unix.bsd.apple.sysctlbyname" to "CInt",
+                        ),
+                ),
+            )
+        assertContains(kt, "rc != 0.toCInt()")
+    }
 }
