@@ -479,6 +479,12 @@ class TranslatorSemanticsFixesTest {
                 pub type u_short = core::ffi::c_ushort;
                 pub type u_int = core::ffi::c_uint;
                 pub type u_long = core::ffi::c_ulong;
+                pub type dev_t = u32;
+
+                pub fn make_dev(ma: core::ffi::c_uint) -> dev_t {
+                    let ma = ma as dev_t;
+                    ma
+                }
 
                 pub struct CpuSet {
                     bits: [u64; 4],
@@ -494,6 +500,8 @@ class TranslatorSemanticsFixesTest {
                 """.trimIndent(),
             ).text
         assertContains(kt, "i.countOnes()")
+        assertContains(kt, "ma.toUInt()")
+        assertFalse("ma.toCUint()" in kt, kt)
         assertFalse("toCUlong().toULong()" in kt, kt)
     }
 

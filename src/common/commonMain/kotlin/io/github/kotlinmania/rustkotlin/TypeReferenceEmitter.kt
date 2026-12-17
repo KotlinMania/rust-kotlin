@@ -396,7 +396,7 @@ internal class CastExpressionLowering(
             return emitter.convertNumericReceiver(clampedRecv, canonicalNumericTarget, effectiveFloatSourceKind)
         }
         if ((sourceKind != null && emitter.numericKindToPureTypeName(sourceKind) == canonicalNumericTarget) ||
-            emitter.isAlreadyRenderedAsNumericKind(inner, emitter.resolveNumericKind(canonicalNumericTarget))
+            emitter.isAlreadyRenderedAsNumericKind(inner, emitter.canonicalNumericTargetKind(canonicalNumericTarget))
         ) {
             return inner
         }
@@ -660,12 +660,33 @@ private fun convertToBoxedFloatNumeric(
     }
 }
 
+internal fun KotlinJ2KEmitter.canonicalNumericTargetKind(canonical: String): NumericKind? =
+    when (canonical.trim()) {
+        "Byte", "kotlin.Byte" -> NumericKind.I8
+        "Short", "kotlin.Short" -> NumericKind.I16
+        "Int", "kotlin.Int" -> NumericKind.I32
+        "Long", "kotlin.Long" -> NumericKind.I64
+        "UByte", "kotlin.UByte" -> NumericKind.U8
+        "UShort", "kotlin.UShort" -> NumericKind.U16
+        "UInt", "kotlin.UInt" -> NumericKind.U32
+        "ULong", "kotlin.ULong" -> NumericKind.U64
+        "I128" -> NumericKind.I128
+        "U128" -> NumericKind.U128
+        "Isize" -> NumericKind.ISIZE
+        "Usize" -> NumericKind.USIZE
+        "Float", "kotlin.Float" -> NumericKind.F32
+        "Double", "kotlin.Double" -> NumericKind.F64
+        "F16" -> NumericKind.F16
+        "F128" -> NumericKind.F128
+        else -> resolveNumericKind(canonical)
+    }
+
 internal fun KotlinJ2KEmitter.convertNumericReceiver(
     recv: String,
     canonicalNumericTarget: String,
     sourceKind: NumericKind? = null,
 ): String {
-    val targetKind = resolveNumericKind(canonicalNumericTarget)
+    val targetKind = canonicalNumericTargetKind(canonicalNumericTarget)
     if ((sourceKind != null && numericKindToPureTypeName(sourceKind) == canonicalNumericTarget) ||
         isAlreadyRenderedAsNumericKind(recv, targetKind)
     ) {
