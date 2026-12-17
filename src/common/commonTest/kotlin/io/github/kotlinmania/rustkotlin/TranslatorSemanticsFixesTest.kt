@@ -397,4 +397,30 @@ class TranslatorSemanticsFixesTest {
         assertFalse("val typed:" in testsKt, testsKt)
         assertFalse("val multi =" in testsKt, testsKt)
     }
+
+    @Test
+    fun libcCPrimitivesReexportCoreFfiPrimitiveValueClasses() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                pub type c_char = i8;
+                pub type c_int = i32;
+                pub type c_long = i64;
+                pub type c_ulong = u64;
+                pub type int32_t = i32;
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.libc",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(kt, "public typealias CChar = io.github.kotlinmania.rustlang.core.ffi.primitives.CChar")
+        assertContains(kt, "public typealias CInt = io.github.kotlinmania.rustlang.core.ffi.primitives.CInt")
+        assertContains(kt, "public typealias CLong = io.github.kotlinmania.rustlang.core.ffi.primitives.CLong")
+        assertContains(kt, "public typealias CUlong = io.github.kotlinmania.rustlang.core.ffi.primitives.CUlong")
+        assertContains(kt, "public typealias Int32T = Int")
+    }
 }

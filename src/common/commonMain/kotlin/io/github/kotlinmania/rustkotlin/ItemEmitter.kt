@@ -826,12 +826,38 @@ internal fun KotlinJ2KEmitter.renderItemType(
         ).render()
 }
 
+private val LIBC_C_PRIMITIVE_RAW_NAMES =
+    setOf(
+        "c_char",
+        "c_schar",
+        "c_uchar",
+        "c_short",
+        "c_ushort",
+        "c_int",
+        "c_uint",
+        "c_long",
+        "c_ulong",
+        "c_longlong",
+        "c_ulonglong",
+        "c_float",
+        "c_double",
+    )
+
 internal fun KotlinJ2KEmitter.renderTypeAliasRhs(
     rawIdent: String,
     ktName: String,
     ty: SynType,
     hasTypeParams: Boolean,
 ): String {
+    if (!headerContext.rawAbiMode &&
+        !hasTypeParams &&
+        headerContext.projectNamespace == FfiInteropCollector.resolveLibcNamespace(headerContext) &&
+        rawIdent in LIBC_C_PRIMITIVE_RAW_NAMES &&
+        singleUnqualifiedPathIdent(unwrapSynType(ty)) in PRIMITIVE_TYPE_NAMES
+    ) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        return "$coreNs.ffi.primitives.$ktName"
+    }
     val isFfiAlias =
         headerContext.rawAbiMode ||
             ktName in inspector.ffiReferencedTypeNames ||
