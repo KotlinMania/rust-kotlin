@@ -609,8 +609,12 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
     val includeDisabledArchTargets = isDisabledPointerWidthOrArchRelPath(inputRel, TranslationSession.cfgTargetProfile)
     val moduleSources = TranslationSession.crateModuleSources
     val addedSources = TranslationSession.addedCrateSources
+    val nearestNamespace = findNearestRustKotlinProperties(normResolvedRoot)?.projectNamespace
+    val isLibcCrate =
+        !rawAbiMode &&
+            (nearestNamespace == "io.github.kotlinmania.libc" || normResolvedRoot.endsWith("/libc/src"))
     val cacheKey =
-        "$resolvedRoot|$rawAbiMode|$splitModuleRoots|$finalStructs|${TranslationSession.cfgTargetProfile}|$moduleSources|$includeUnsupportedTargets|$includeDisabledArchTargets|$addedSources"
+        "$resolvedRoot|$rawAbiMode|$splitModuleRoots|$finalStructs|${TranslationSession.cfgTargetProfile}|$moduleSources|$includeUnsupportedTargets|$includeDisabledArchTargets|$addedSources|$isLibcCrate"
     return diskCrateRawAbiMetadataCache.getOrPut(cacheKey) {
         val collectedSources = mutableListOf<Pair<String, String>>()
 
@@ -652,6 +656,7 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
             stripCargoContainerDirs = stripCargoContainers,
             includeUnsupportedTargets = includeUnsupportedTargets,
             includeDisabledArchTargets = includeDisabledArchTargets,
+            isLibcCrate = isLibcCrate,
         )
     }
 }
@@ -807,6 +812,7 @@ internal fun buildCrateRawAbiMetadataFromSources(
     stripCargoContainerDirs: Boolean = false,
     includeUnsupportedTargets: Boolean = false,
     includeDisabledArchTargets: Boolean = false,
+    isLibcCrate: Boolean = false,
 ): CrateRawAbiMetadata {
     if (sources.isEmpty()) return CrateRawAbiMetadata()
 
@@ -826,6 +832,7 @@ internal fun buildCrateRawAbiMetadataFromSources(
             stripCargoContainerDirs = stripCargoContainerDirs,
             includeUnsupportedTargets = includeUnsupportedTargets,
             includeDisabledArchTargets = includeDisabledArchTargets,
+            isLibcCrate = isLibcCrate,
         ).scan(withLogicalModuleSources(sources, TranslationSession.crateModuleSources))
     } finally {
         TranslationSession.rawAbiMode = prevRawAbi
@@ -1009,6 +1016,7 @@ private class CrateAbiSessionScanner(
     stripCargoContainerDirs: Boolean = false,
     private val includeUnsupportedTargets: Boolean = false,
     private val includeDisabledArchTargets: Boolean = false,
+    private val isLibcCrate: Boolean = false,
 ) : CrateTokenScanSink(rawAbiMode, finalStructs, splitModuleRoots, stripCargoContainerDirs) {
     private val includedSubdirModules = linkedMapOf<String, String>()
     private val rootSelfDirModuleAliases = linkedSetOf<String>()
@@ -1671,9 +1679,10 @@ private class CrateAbiSessionScanner(
             }
         }
 
-    /** The kind of C's number type [leaf]. Where the crate has an alias of its own by that name, as `libc` has, it is what Rust has for it. */
+    /** The kind of C's number type [leaf]. Where the crate has an alias of its own by that name, it is what Rust has for it, except in `libc` which re-exports `rust-lang-kotlin` C primitive value classes. */
     private fun cAliasKind(leaf: String): String? {
         val kind = SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf] ?: return null
+        if (isLibcCrate && !rawAbiMode) return kind
         val name = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
         return if (name in aliasLeafTargets) kindInRust(kind) else kind
     }
@@ -1681,6 +1690,15 @@ private class CrateAbiSessionScanner(
     private fun resolveSimpleAlias(ktName: String, depth: Int = 0): Pair<String?, String?> {
         if (ktName in aliasDefaults) return aliasDefaults[ktName] to numericKinds[ktName]
         if (depth >= 8) return null to null
+        if (isLibcCrate && !rawAbiMode) {
+            val cNum = cNumberNamed(ktName)?.takeIf { it.kotlinName == ktName }
+            val desc = cNum?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it.kind.name] }
+            if (desc != null) {
+                aliasDefaults[ktName] = desc.defaultExpr
+                numericKinds[ktName] = desc.kind
+                return desc.defaultExpr to desc.kind
+            }
+        }
         val leaf = aliasLeafTargets[ktName] ?: return null to null
         val (builtinDef, builtinKind) = classifyBuiltinLeaf(leaf, ktName)
         if (builtinDef != null) {
@@ -1751,7 +1769,9 @@ private class CrateAbiSessionScanner(
         for ((scopedKey, subpkgAndLeaf) in qualifiedAliasLeafTargets) {
             val (subpkg, leaf) = subpkgAndLeaf
             val simpleKt = scopedKey.substringAfterLast('.')
-            val (bDef, bKind) = classifyBuiltinLeaf(leaf, simpleKt)
+            val cNum = if (isLibcCrate && !rawAbiMode) cNumberNamed(simpleKt)?.takeIf { it.kotlinName == simpleKt } else null
+            val cDesc = cNum?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it.kind.name] }
+            val (bDef, bKind) = if (cDesc != null) cDesc.defaultExpr to cDesc.kind else classifyBuiltinLeaf(leaf, simpleKt)
             if (bDef != null) {
                 assignQualifiedAliasEntry(aliasDefaults, subpkg, simpleKt, bDef)
                 if (bKind != null) {
@@ -1763,6 +1783,7 @@ private class CrateAbiSessionScanner(
             for ((scopedKey, subpkgAndLeaf) in qualifiedAliasLeafTargets) {
                 val (subpkg, leaf) = subpkgAndLeaf
                 val simpleKt = scopedKey.substringAfterLast('.')
+                if (isLibcCrate && !rawAbiMode && cNumberNamed(simpleKt)?.kotlinName == simpleKt) continue
                 if (classifyBuiltinLeaf(leaf, simpleKt).first != null) continue
                 val targetKt = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
                 (aliasDefaults["$subpkg.$targetKt"] ?: aliasDefaults[targetKt])?.let {

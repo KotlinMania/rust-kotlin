@@ -1921,7 +1921,11 @@ internal class CallLoweringContext(
                 if (subsliceSpec != null) {
                     subslicePreStmts += subsliceSpec.first
                     subslicePostStmts += subsliceSpec.third
-                    return@mapIndexed subsliceSpec.second
+                    val isVariadicSysArg =
+                        callee == "syscall" ||
+                            callee.endsWith(".syscall") ||
+                            ((callee == "ioctl" || callee.endsWith(".ioctl")) && argIdx >= 2)
+                    return@mapIndexed if (isVariadicSysArg) "${subsliceSpec.second}.rawAddress" else subsliceSpec.second
                 }
                 emitter.renderArgumentOfKnownForm(expr.func, argIdx, argExpr, indent, selfTypeName)?.let { return@mapIndexed it }
                 val knownNonPointerAstParam =
@@ -5896,7 +5900,23 @@ private fun tryRenderDeclarativeCalleeRules(
                     "arg1I32" -> emitter.coerceNumericArgIfNeeded(ctx.nonUnitArgs[1], arg(1), NumericKind.I32, ctx.selfTypeName)
                     "arg0Usize" -> emitter.renderUsizeArgument(ctx.nonUnitArgs[0], arg(0), "Usize", ctx.indent, ctx.selfTypeName)
                     "arg1Usize" -> emitter.renderUsizeArgument(ctx.nonUnitArgs[1], arg(1), "Usize", ctx.indent, ctx.selfTypeName)
-                    "arg0PointeeLayout" -> emitter.resolveRawPointerPointeeLayout(ctx.nonUnitArgs[0], ctx.selfTypeName)
+                    "arg0PointeeLayout" -> {
+                        val rawPointeeLayout = emitter.resolveRawPointerPointeeLayout(ctx.nonUnitArgs[0], ctx.selfTypeName)
+                        val expectedContainer =
+                            (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.asKotlinRenderedType()
+                        val expectedSliceElem = expectedContainer?.singleArgOf("List", "MutableList")?.trim()
+                        if (expectedSliceElem != null &&
+                            rawPointeeLayout == "PrimitiveLayouts.C_UCHAR" &&
+                            expectedSliceElem == "UByte"
+                        ) {
+                            "PrimitiveLayouts.U8"
+                        } else {
+                            rawPointeeLayout
+                        }
+                    }
                     "maybeUninitCallLayout" ->
                         emitter.uninitArrayLayout(ctx.expr, ctx.selfTypeName)
                             ?: emitter.resolveRenderedTypeLayoutExpr(

@@ -496,4 +496,74 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "i.countOnes()")
         assertFalse("toCUlong().toULong()" in kt, kt)
     }
+
+    @Test
+    fun libcCPrimitiveValueClassesPaddingNoCloneMutableCArraysAndCrossCast() {
+        val repo = KmPath(root, "libc-cprim-fix/libc-kotlin")
+        writeFile(
+            KmPath(repo, "gradle.properties"),
+            "project.group=io.github.kotlinmania\nproject.name=libc-kotlin\nproject.namespace=io.github.kotlinmania.libc\nproject.features=\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/libc/src/lib.rs"),
+            "mod primitives;\npub use primitives::*;\npub mod sample;\npub use sample::*;\n",
+        )
+        val primitivesRs = KmPath(repo, "tmp/libc/src/primitives.rs")
+        writeFile(
+            primitivesRs,
+            """
+            pub type c_int = i32;
+            pub type c_uint = u32;
+            pub type c_ulong = u64;
+            pub type c_uchar = u8;
+            pub type c_ushort = u16;
+            pub type c_void = u8;
+            """.trimIndent() + "\n",
+        )
+        val sampleRs = KmPath(repo, "tmp/libc/src/sample.rs")
+        writeFile(
+            sampleRs,
+            """
+            use crate::*;
+            pub type pthread_t = c_uint;
+            pub type u8_alias = c_uchar;
+            pub type u16_alias = c_ushort;
+
+            pub const INIT_MASK: pthread_t = 0xFFFFFFFF;
+            pub const VERSION_MAJOR: u8_alias = 3;
+            pub const VERSION_FULL: u16_alias = (VERSION_MAJOR as u16_alias) << 8;
+
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub struct SampleRecord {
+                pub flags: c_ulong,
+                pub words: [c_ulong; 4],
+                __pad: Padding<*mut c_void>,
+                __pad_val: Padding<c_ulong>,
+            }
+
+            extern "C" {
+                pub fn current_tid() -> pthread_t;
+            }
+            """.trimIndent() + "\n",
+        )
+        runSingleFileCommand(args = arrayOf("--force", primitivesRs.toString(), sampleRs.toString(), "-o", repo.toString()), report = {})
+        val commonText =
+            listKotlinFilesUnder(KmPath(repo, "src/common/commonMain").toString())
+                .filter { !it.endsWith("/Primitives.kt") }
+                .joinToString("\n") { readKmFileText(KmPath(it)) }
+        val jvmText =
+            listKotlinFilesUnder(KmPath(repo, "src/jvm/jvmMain").toString())
+                .joinToString("\n") { readKmFileText(KmPath(it)) }
+
+        assertContains(commonText, "toCUint()")
+        assertContains(commonText, ".toUByte().toCUshort()")
+        assertContains(commonText, "public var words: MutableList<CUlong>")
+        assertContains(commonText, "(PrimitiveLayouts.C_ULONG).readNative")
+        assertFalse("PrimitiveLayouts.U64.readNative" in commonText, commonText)
+        assertFalse("pad.clone()" in commonText, commonText)
+        assertFalse("padVal.clone()" in commonText, commonText)
+        assertFalse("flags.clone()" in commonText, commonText)
+        assertContains(jvmText, ".toCUint()")
+    }
 }

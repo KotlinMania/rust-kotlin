@@ -644,29 +644,45 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
     ): List<String>? {
         val key = if (modSubpkg.isEmpty()) leafRaw else "$modSubpkg.$leafRaw"
         if (key in headerContext.cratePlatformDispatcherExports) return null
+        val curSub = currentSubpackageString()
+        val ktCandidates =
+            listOf(
+                rustTypeIdentToKotlin(leafRaw),
+                rustFunctionIdentToKotlin(leafRaw),
+                rustValueIdentToKotlin(leafRaw),
+                rustConstIdentToKotlin(leafRaw),
+            )
+        fun rawSegsForSubpkg(sub: String): List<String> {
+            val subSegs = sub.split('.')
+            return subSegs.indices.map { i ->
+                val prefix = subSegs.take(i + 1).joinToString(".")
+                headerContext.crateSubpackageRawLeafNames[prefix] ?: subSegs[i]
+            }
+        }
+        val declaredHere =
+            leafRaw in inspector.declaredTopLevelFnRawNames ||
+                ktCandidates.any { kt ->
+                    kt in inspector.declaredTypeNames ||
+                        kt in headerContext.moduleDeclaredTypeNames ||
+                        kt in inspector.declaredConstNames.values ||
+                        isDeclaredTopLevelFnKotlinName(kt)
+                }
+        if (modSubpkg.isEmpty() &&
+            tail.isEmpty() &&
+            origPrefix.firstOrNull().let { it == "crate" || it in headerContext.selfCrateAliases } &&
+            curSub.isNotEmpty() &&
+            (declaredHere || ktCandidates.any { curSub in headerContext.crateSymbolSubpackages[it].orEmpty() }) &&
+            ktCandidates.none { "" in headerContext.crateSymbolSubpackages[it].orEmpty() }
+        ) {
+            return listOf("crate") + rawSegsForSubpkg(curSub) + listOf(leafRaw)
+        }
         val direct = headerContext.cratePubUseReexports[key]
         if (direct != null && direct != origPrefix) {
             return direct + tail
         }
         val globs = headerContext.cratePubUseGlobs[modSubpkg].orEmpty()
         if (globs.isNotEmpty() && leafRaw.isNotEmpty() && leafRaw != "*") {
-            val ktCandidates =
-                listOf(
-                    rustTypeIdentToKotlin(leafRaw),
-                    rustFunctionIdentToKotlin(leafRaw),
-                    rustValueIdentToKotlin(leafRaw),
-                    rustConstIdentToKotlin(leafRaw),
-                )
             val moduleName = rustModuleIdentToKotlin(leafRaw.replace('-', '_'))
-            val curSub = currentSubpackageString()
-            val declaredHere =
-                leafRaw in inspector.declaredTopLevelFnRawNames ||
-                    ktCandidates.any { kt ->
-                        kt in inspector.declaredTypeNames ||
-                            kt in headerContext.moduleDeclaredTypeNames ||
-                            kt in inspector.declaredConstNames.values ||
-                            isDeclaredTopLevelFnKotlinName(kt)
-                    }
             fun declaredDirectlyIn(sub: String): Boolean {
                 val declared =
                     sub in headerContext.crateSymbolSubpackages[ktCandidates[0]].orEmpty() ||
@@ -704,13 +720,6 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
             }
             val candidateMatches = mutableListOf<Pair<String, List<String>?>>()
             if (modSubpkg.isEmpty() && !declaredDirectlyIn("")) {
-                fun rawSegsForSubpkg(sub: String): List<String> {
-                    val subSegs = sub.split('.')
-                    return subSegs.indices.map { i ->
-                        val prefix = subSegs.take(i + 1).joinToString(".")
-                        headerContext.crateSubpackageRawLeafNames[prefix] ?: subSegs[i]
-                    }
-                }
                 var anc = currentSubpackageString()
                 while (anc.isNotEmpty()) {
                     if (declaredDirectlyIn(anc)) {

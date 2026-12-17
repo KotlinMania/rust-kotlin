@@ -707,7 +707,18 @@ internal fun KotlinJ2KEmitter.convertNumericReceiver(
             usesRustChar = true
             "RustChar(${convertNumericReceiver(recv, "UInt", sourceKind)})"
         }
-        else -> if (targetKind?.isOfC == true) "$recv${NUMERIC_SUFFIX_BY_KIND.getValue(targetKind)}" else recv
+        else ->
+            if (targetKind?.isOfC == true) {
+                val viaRust =
+                    if (sourceKind?.isOfC == true && sourceKind != targetKind) {
+                        NUMERIC_SUFFIX_BY_KIND.getValue(sourceKind.inRust(activeCfgProfile))
+                    } else {
+                        ""
+                    }
+                "$recv$viaRust${NUMERIC_SUFFIX_BY_KIND.getValue(targetKind)}"
+            } else {
+                recv
+            }
     }
 }
 
@@ -927,8 +938,12 @@ private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: St
         NumericKind.F32 -> "FloatArray"
         NumericKind.F64 -> "DoubleArray"
         else -> {
+            val elemKind = resolveNumericKind(elemRendered)
             if (elemRendered.asKotlinRenderedType()?.simpleName in CELLS_WRITTEN_IN_PLACE ||
-                elemRendered.startsWith("MutableList<MaybeUninit<")
+                elemRendered.startsWith("MutableList<MaybeUninit<") ||
+                elemKind?.isOfC == true ||
+                elemKind == NumericKind.USIZE ||
+                elemKind == NumericKind.ISIZE
             ) {
                 "MutableList<$elemRendered>"
             } else {

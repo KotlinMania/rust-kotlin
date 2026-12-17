@@ -101,6 +101,11 @@ private fun hasLongOf64Bits(profile: CfgTargetProfile): Boolean =
  * may have an alias by the name that is not meant here.
  */
 internal fun KotlinJ2KEmitter.crateHasItsOwn(number: CNumber): Boolean {
+    if (!headerContext.rawAbiMode &&
+        headerContext.projectNamespace == FfiInteropCollector.resolveLibcNamespace(headerContext)
+    ) {
+        return false
+    }
     val leaves = mutableListOf<UseLeaf>()
     inspector.allUseItems.forEach { collectUseLeaves(it.tree, emptyList(), leaves) }
     val imported = leaves.firstOrNull { (it.alias ?: it.segments.last()).removePrefix("r#") == number.rustName }

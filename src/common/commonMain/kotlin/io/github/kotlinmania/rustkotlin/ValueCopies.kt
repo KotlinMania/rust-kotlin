@@ -168,13 +168,22 @@ internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String,
 
 /** Whether a value of this type has a `clone()` that the clone of what holds it needs, for the two to be apart. */
 private fun KotlinJ2KEmitter.isClonedOnItsOwn(type: String, declared: SynType?): Boolean {
-    if (headerContext.rawAbiMode || headerContext.finalClasses || declared == null || unwrapSynType(declared) is SynType.Reference) return false
+    if (headerContext.rawAbiMode || headerContext.finalClasses || declared == null) return false
+    val unwrappedDeclared = unwrapSynType(unwrapPaddingSynType(declared))
+    if (unwrappedDeclared is SynType.Reference || unwrappedDeclared is SynType.Ptr || unwrappedDeclared is SynType.Array) return false
     val head = type.removeSuffix("?").asKotlinRenderedType()?.simpleName
     if (head in OWNED_BUFFERS && head !in inspector.declaredTypeNames) return true
     if (head in CLONED_ITERATORS && !hasCrateDeclaredTrait("Iterator")) return true
-    return expressionTypes?.hasOwnClone(declared) == true
+    if (type.startsWith("List<") ||
+        head in NON_CLONED_SCALAR_OR_PTR_HEADS ||
+        head?.let(::cNumberNamed) != null
+    ) {
+        return false
+    }
+    return expressionTypes?.hasOwnClone(unwrappedDeclared) == true
 }
 
+private val NON_CLONED_SCALAR_OR_PTR_HEADS = setOf("ConstPtr", "MutPtr", "CFnPtr", "Usize", "Isize", "U128", "I128")
 private val OWNED_BUFFERS = setOf("Vec", "RustAllocString")
 private val CLONED_ITERATORS = setOf("FlatMap", "Peekable", "Iter", "Once", "Rev", "Copied", "RChunks", "RChunksExact")
 
