@@ -69,6 +69,10 @@ private val C_NUMBERS_BY_KIND: Map<NumericKind, CNumber> = C_NUMBERS.associateBy
 
 private val C_NUMBERS_BY_NAME: Map<String, CNumber> = C_NUMBERS.associateBy(CNumber::rustName) + C_NUMBERS.associateBy(CNumber::kotlinName)
 
+/** The names that a port of `libc` has for C's number types, and what the library has for them. */
+internal val C_NAMES_OF_DEPENDENCIES: Map<String, String> =
+    C_NUMBERS.associate { it.kotlinName to it.kotlinName } + mapOf("SizeT" to "Usize", "SsizeT" to "Isize")
+
 /** The layout in `PrimitiveLayouts` of each of C's number types, by the library's name for the type. */
 internal val C_NUMBER_LAYOUTS: Map<String, String> = C_NUMBERS.associate { it.kotlinName to it.kind.name }
 
@@ -90,15 +94,16 @@ private fun hasLongOf64Bits(profile: CfgTargetProfile): Boolean =
     profile.pointerWidth == 64 && profile.targetOs != "windows" && profile.targetFamilies?.contains("windows") != true
 
 /**
- * Whether the name of C's number type [number] is here that of an alias, as `libc` has one, and not of `core::ffi`'s own type.
+ * Whether the name of C's number type [number] is here that of an alias of the crate's, and not of `core::ffi`'s own type.
  *
- * The file tells it by what it imports. Another module of the crate may have an alias by the name that is not meant here.
+ * The file tells it by what it imports, where `libc`'s name is written as the library's type too. Another module of the crate
+ * may have an alias by the name that is not meant here.
  */
 internal fun KotlinJ2KEmitter.crateHasItsOwn(number: CNumber): Boolean {
     val leaves = mutableListOf<UseLeaf>()
     inspector.allUseItems.forEach { collectUseLeaves(it.tree, emptyList(), leaves) }
     val imported = leaves.firstOrNull { (it.alias ?: it.segments.last()).removePrefix("r#") == number.rustName }
-    if (imported != null) return imported.segments.first() !in setOf("core", "std") || imported.segments.getOrNull(1) !in setOf("ffi", "os")
+    if (imported != null) return imported.segments.first() != "libc" && (imported.segments.first() !in setOf("core", "std") || imported.segments.getOrNull(1) !in setOf("ffi", "os"))
     val module = currentSubpackageString()
     return listOf(number.rustName, number.kotlinName).any {
         it in inspector.typeAliasTargets || (module.isNotEmpty() && "$module.$it" in headerContext.crateNumericTypeKinds)

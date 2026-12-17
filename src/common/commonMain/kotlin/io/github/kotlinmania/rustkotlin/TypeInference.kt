@@ -1281,7 +1281,13 @@ internal class TypeInference(
 
     /** `u64::to_be_bytes` and the functions of its kind, whose arrays are as long as the integer. */
     private fun integerFunction(type: RustType.Named, name: String): RustType.Named? {
-        heldByNonZero(type)?.let { return if (name == "new") named(RustType.FN, it, named("Option", type)) else null }
+        heldByNonZero(type)?.let { held ->
+            return when (name) {
+                "new" -> named(RustType.FN, held, named("Option", type))
+                "get" -> named(RustType.FN, type, held)
+                else -> null
+            }
+        }
         if (name == "try_from" && (type.name in RustType.INTEGERS || rustIntegerOfC(type.name) != null)) return named(RustType.FN, unknown(), named("Result", type, unknown()))
         val bytes = INTEGER_BYTES[rustIntegerOfC(type.name) ?: type.name] ?: return null
         val array = named(RustType.ARRAY, named("u8"), RustType.Constant(integer(bytes), null))

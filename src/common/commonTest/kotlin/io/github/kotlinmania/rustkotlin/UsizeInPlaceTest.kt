@@ -66,6 +66,11 @@ class UsizeInPlaceTest {
     }
 
     @Test
+    fun whatIsTakenInsteadOfNoneIsOfTheTypeThatIsHeld() {
+        assertContains(text, "x?.let(NonZeroUsize::get) ?: 0u.toUsize()")
+    }
+
+    @Test
     fun anArrayWrittenAsAListIsGivenOnAsOne() {
         assertContains(text, "val block = listOf(1u.toUByte(), 2u.toUByte())\n    return head(block)")
     }
@@ -99,6 +104,7 @@ pub fn is_whole(at: usize, rest: &[u8], len: usize) -> bool {
     assert_eq!((at, rest.len()), (len, 0));
     true
 }
+pub fn held(x: Option<core::num::NonZeroUsize>) -> usize { x.map(core::num::NonZeroUsize::get).unwrap_or(0) }
 pub fn head(data: &[u8]) -> u8 { data[0] }
 pub fn head_of_two() -> u8 {
     let block = [1u8, 2];

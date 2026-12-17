@@ -2367,8 +2367,14 @@ internal class CallLoweringContext(
                         emitter.currentClosureExpectedReturnType = closureExpectation.second
                     }
                 }
-                // The parameter is of no number's type itself: what `2` is in `expand(My(2))`, only the inference knows.
-                val literalType = if (emitter.isNumericLiteralOperand(argExpr)) emitter.inferredRenderedType(argExpr, selfTypeName) else null
+                // The parameter is of no number's type itself: what `2` is in `expand(My(2))`, only the inference knows. What a
+                // function of another crate takes, its port says.
+                val literalType =
+                    if (emitter.isNumericLiteralOperand(argExpr)) {
+                        emitter.inferredRenderedType(argExpr, selfTypeName) ?: expectedParamSimpleType?.removeSuffix("?")?.trim()
+                    } else {
+                        null
+                    }
                 val numKind = (identityReturnTarget ?: literalType)?.let(emitter::resolveNumericKind)
                 if (numKind != null) {
                     emitter.renderTypedNumericInitializer(argExpr, numKind, indent, selfTypeName)

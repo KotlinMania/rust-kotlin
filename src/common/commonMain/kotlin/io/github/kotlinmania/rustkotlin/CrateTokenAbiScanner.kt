@@ -564,9 +564,6 @@ internal data class ExternalCrateAbiMetadata(
     val declarations: List<CrateFile> = emptyList(),
 )
 
-/** The Kotlin integers that the library's names for C's are. */
-private val C_NUMBER_TYPES: Map<String, String> = mapOf("SizeT" to "Usize", "SsizeT" to "Isize")
-
 /** The kinds of C's number types, as the scanner names them. */
 private val C_KIND_NAMES: Set<String> = NumericKind.entries.filter { it.isOfC }.mapTo(mutableSetOf()) { it.name }
 
@@ -4910,6 +4907,9 @@ internal fun discoverExternalCrateAbiFromDisk(
     for (matched in matchedCrates) {
         val pkgMapBySym = linkedMapOf<String, LinkedHashSet<String>>()
         val memberFunctions = mutableListOf<DependencyFunction>()
+        val typeAliases = linkedMapOf<String, LinkedHashSet<String>>()
+        val returnsOfCrate = linkedMapOf<String, String>()
+        val parametersOfCrate = linkedMapOf<String, List<String>>()
         for (ktFile in matched.ktFiles) {
             ExternalKotlinSymbolWalker(
                 sourceText = readKmFileText(ktFile),
@@ -4923,14 +4923,20 @@ internal fun discoverExternalCrateAbiFromDisk(
                 enumVariantTypeArity = enumVariantTypeArity,
                 unitEnumVariants = unitEnumVariants,
                 companionExtensionPackages = companionExtensionPackagesRaw,
-                fnReturnTypes = fnReturnTypes,
-                fnParamSimpleTypes = fnParamSimpleTypes,
+                fnReturnTypes = returnsOfCrate,
+                fnParamSimpleTypes = parametersOfCrate,
                 traitConstTypes = traitConstTypes,
                 structFieldTypes = structFieldTypes,
                 classTypeParams = classTypeParams,
                 memberFunctions = memberFunctions,
+                typeAliases = typeAliases,
             ).scan()
         }
+        for ((function, type) in returnsOfCrate) {
+            val isNullable = type.endsWith("?")
+            withoutCAlias(type.removeSuffix("?"), typeAliases).takeIf { it.isNotEmpty() }?.let { fnReturnTypes.putIfMissing(function, if (isNullable) "$it?" else it) }
+        }
+        for ((function, types) in parametersOfCrate) fnParamSimpleTypes.putIfMissing(function, types.map { withoutCAlias(it, typeAliases) })
         if (matched.crateKey !in STANDARD_CRATES) dependencyDeclarations(matched.crateKey, memberFunctions)?.let(declarations::add)
         if (pkgMapBySym.isNotEmpty()) {
             symbolPackages[matched.crateKey] =
@@ -4970,6 +4976,23 @@ internal fun discoverExternalCrateAbiFromDisk(
     }
     return metadata
 }
+
+/**
+ * The number type that a dependency means by [type], where that is one of C's names: `ULong` for a `SizeT` that is an alias of
+ * it, and the library's own type where the dependency has no alias. Nothing where its aliases differ by target.
+ */
+private fun withoutCAlias(type: String, aliases: Map<String, Set<String>>): String {
+    val ofLibrary = C_NAMES_OF_DEPENDENCIES[type] ?: return type
+    var named = setOf(type)
+    // A port of `libc` has C's `ulong` as an alias by the name of Kotlin's own type, which it is an alias of in the end.
+    val numbers = ExternalKotlinSymbolWalker.EXTERNAL_SIMPLE_RETURN_SCALARS
+    repeat(MAX_ALIASES) { named = named.flatMapTo(linkedSetOf()) { name -> if (name in numbers) setOf(name) else aliases[name] ?: setOf(name) } }
+    val one = named.singleOrNull() ?: return ""
+    return if (one == type) ofLibrary else C_NAMES_OF_DEPENDENCIES[one] ?: one
+}
+
+/** How many aliases stand one behind the other at most. */
+private const val MAX_ALIASES = 4
 
 private fun renderScannerConstOrStaticTypeQuick(
     ty: SynType,
@@ -5077,6 +5100,7 @@ internal class ExternalKotlinSymbolWalker(
     private val classTypeParams: MutableMap<String, List<String>> = linkedMapOf(),
     private val unitStructs: MutableSet<String> = linkedSetOf(),
     private val memberFunctions: MutableList<DependencyFunction> = mutableListOf(),
+    private val typeAliases: MutableMap<String, LinkedHashSet<String>> = linkedMapOf(),
 ) : KotlinDeclarationScopeWalker(sourceText) {
     private val twoFieldClasses = linkedSetOf<String>()
     private val candidateTwoFieldFns = mutableListOf<Pair<String, String>>()
@@ -5584,7 +5608,7 @@ internal class ExternalKotlinSymbolWalker(
             val sliceText = source.substring(retTokens.first().start, retTokens[resultEndLimit - 1].end).trim()
             val cleanSimple = sliceText.removePrefix("kotlin.").trim()
             val isOwnerClassTp = ownerClassName != null && cleanSimple in classTypeParams[ownerClassName].orEmpty()
-            if (cleanSimple in EXTERNAL_SIMPLE_RETURN_SCALARS || isOwnerClassTp) {
+            if (cleanSimple in EXTERNAL_SIMPLE_RETURN_SCALARS || cleanSimple in C_NAMES_OF_DEPENDENCIES || isOwnerClassTp) {
                 val scalarTy = cleanSimple + if (hasTrailingQuestion) "?" else ""
                 fnReturnTypes.putIfMissing(returnKey, scalarTy)
                 fnReturnTypes.putIfMissing("$packageName.$returnKey", scalarTy)
@@ -5648,6 +5672,9 @@ internal class ExternalKotlinSymbolWalker(
             return
         }
         if (ownerCls == null) {
+            if (declKw == "typealias" && punctAt(afterSymIdx) == '=') {
+                readDottedIdentifier(nextNonTriviaIndex(afterSymIdx + 1, endExclusive), endExclusive)?.first?.let { typeAliases.getOrPut(symName) { linkedSetOf() } += it.substringAfterLast('.') }
+            }
             if (punctAt(afterSymIdx) != '.') {
                 pkgMapBySym.getOrPut(symName) { linkedSetOf() } += packageName
             }
@@ -5782,9 +5809,10 @@ internal class ExternalKotlinSymbolWalker(
                 } else {
                     ""
                 }
-            val normalizedTy = rawTy.removePrefix("kotlin.").let { C_NUMBER_TYPES[it] ?: it }
+            val normalizedTy = rawTy.removePrefix("kotlin.")
             val isTrackedSimple =
                 normalizedTy in EXTERNAL_SIMPLE_RETURN_SCALARS ||
+                    normalizedTy in C_NAMES_OF_DEPENDENCIES ||
                     normalizedTy in setOf("ConstPtr", "MutPtr") ||
                     ((normalizedTy.startsWith("List<") || normalizedTy.startsWith("MutableList<")) && normalizedTy.endsWith(">")) ||
                     normalizedTy.headKotlinTypePath() in setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "RangeBounds") ||
@@ -5854,8 +5882,8 @@ internal class ExternalKotlinSymbolWalker(
         }
     }
 
-    private companion object {
-        val EXTERNAL_SIMPLE_RETURN_SCALARS: Set<String> =
+    companion object {
+        internal val EXTERNAL_SIMPLE_RETURN_SCALARS: Set<String> =
             wordSet("UByte UShort UInt ULong Byte Short Int Long Float Double Boolean Char String")
     }
 
