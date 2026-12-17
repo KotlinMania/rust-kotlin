@@ -2015,11 +2015,30 @@ private class StructDeclarationEmitter(
                 null
             }
         val iterableElem = iterElemTy ?: intoIterElemTy ?: return
-        if (superTraits.any { it.headKotlinTypePath() == "Iterable" }) return
+        val hasExactSize =
+            iterElemTy != null &&
+                !emitter.hasCrateDeclaredTrait("Iterator") &&
+                !emitter.hasCrateDeclaredTrait("ExactSizeIterator") &&
+                effectiveAttachedImpls.any { !isDocOnlyCfgAttribute(it.attrs) && it.traitPath?.path?.lastCleanIdent() == "ExactSizeIterator" }
         val mIndent = "$indent    "
-        val sized = iterElemTy?.let { emitter.exactSizeSupertype(effectiveAttachedImpls, it, mIndent) }
-        superTraits += sized?.first ?: "Iterable<$iterableElem>"
-        if (sized != null) extraMembers += sized.second
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        if (hasExactSize) {
+            if (superTraits.none { it.simpleKotlinTypeName() == "ExactSizeIterator" }) {
+                val exactSizeName = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.iter.traits.exactsize.ExactSizeIterator")
+                superTraits.removeAll { it.headKotlinTypePath() == "Iterable" }
+                superTraits += "$exactSizeName<$selfTypeWithGenerics, $iterElemTy>"
+            }
+            val clonesValue =
+                hasDeriveTrait(item.attrs, "Clone") ||
+                    effectiveAttachedImpls.any { !isDocOnlyCfgAttribute(it.attrs) && it.traitPath?.path?.lastIdentText() == "Clone" }
+            if (clonesValue && superTraits.none { it.simpleKotlinTypeName() == "Clone" }) {
+                val cloneName = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.clone.Clone")
+                superTraits += "$cloneName<$selfTypeWithGenerics>"
+            }
+            return
+        }
+        if (superTraits.any { it.headKotlinTypePath() == "Iterable" || it.simpleKotlinTypeName() == "ExactSizeIterator" }) return
+        superTraits += "Iterable<$iterableElem>"
         val kotlinIteratorTy = emitter.stdlibIteratorTypeName()
         extraMembers +=
             if (iterElemTy != null) {
@@ -2041,7 +2060,7 @@ private class StructDeclarationEmitter(
             superTraits.none { it.headKotlinTypePath() == "Iterator" }
         ) {
             val openMod = if (useFinalAbiLayout) "" else "open "
-            val usizeTy = emitter.bindOrQualifyResolvedCrossSymbol("${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.Usize")
+            val usizeTy = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.Usize")
             extraMembers += "${mIndent}public ${openMod}fun sizeHint(): Pair<$usizeTy, $usizeTy?> = Pair($usizeTy.ZERO, null)"
         }
     }

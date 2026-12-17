@@ -108,10 +108,12 @@ class PassedFunctionsTest {
     @Test
     fun theMethodsOfAnIteratorArePassed() {
         val helpers = crate("common/commonTest:polyfill/test/Test.kt")
-        assertContains(helpers, "next: (I) -> T?")
+        assertContains(helpers, "clone: (I) -> I")
+        assertFalse("next: (" in helpers, helpers)
+        assertFalse("sizeHint: (" in helpers, helpers)
+        assertContains(helpers, "it.next()")
+        assertContains(helpers, "it.len()")
         val callers = crate("common/commonTest:polyfill/arrayflatmap/ArrayFlatMapInlineTests.kt")
-        assertContains(callers.replace(Regex("\\s+"), " "), "{ it: ArrayFlatMap<UByte> -> it.next() }")
-        assertContains(callers, "it.sizeHint()")
         assertContains(callers, "it.clone()")
     }
 

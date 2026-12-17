@@ -329,6 +329,12 @@ internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: Str
                 ?.first()
                 ?.trim()
             ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet")
+            ?: parsed.singleArgOf("Iter", "IterMut", "Once", "Rev", "Copied", "Cloned")
+            ?: parsed
+                .takeIf { it.simpleName in setOf("ExactSizeIterator", "DoubleEndedIterator", "Iterator", "Peekable", "FlatMap") && it.typeArgs.size >= 2 }
+                ?.typeArgs
+                ?.last()
+                ?.trim()
             ?: parsed.singleArgOf("Chunks", "ChunksExact", "RChunks", "RChunksExact", "Windows")?.let { "List<$it>" }
             ?: parsed.singleArgOf("ChunksMut", "ChunksExactMut", "RChunksMut", "RChunksExactMut")?.let { "MutableList<$it>" }
             ?: parsed.singleArgOf("AsRef", "Borrow")?.let { extractIndexedElementRenderedType(it, selfTypeName) }
@@ -340,8 +346,8 @@ internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: Str
                         .firstNotNullOfOrNull { bp ->
                             val lastSeg = bp.segments.toList().lastOrNull()
                             val traitRaw = lastSeg?.cleanIdent()
-                            if (traitRaw == "IntoIterator" || traitRaw == "Iterator") {
-                                (lastSeg.arguments as? PathArguments.AngleBracketed)
+                            if (traitRaw == "IntoIterator" || traitRaw in STD_ITER_REQ_TRAITS) {
+                                (lastSeg?.arguments as? PathArguments.AngleBracketed)
                                     ?.args
                                     ?.toList()
                                     ?.filterIsInstance<GenericArgument.AssocTypeArg>()
@@ -3317,6 +3323,11 @@ private class ExprTypeInferenceEngine(
                     else -> cleanR
                 }
             }
+            rawMethod == "peekable" && expr.args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator") ->
+                lazyRecvType
+                    ?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName)?.trim() }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { "Peekable<*, $it>" }
             (rawMethod == "cast_mut" || rawMethod == "cast_const") && expr.args.isEmpty() -> {
                 val recvTy = lazyRecvType
                 val pointee = rawPointerPointeeType(recvTy)
@@ -5109,6 +5120,8 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprReturnSynType(
         ?.let { extractReturnSynType(it.output) }
 }
 
+private val STD_ITER_REQ_TRAITS: Set<String> = setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator")
+
 internal data class ConditionalTraitArgumentRequirement(
     val traitPath: Path,
     val borrowedMethods: Set<String>? = null,
@@ -5123,7 +5136,7 @@ internal fun KotlinJ2KEmitter.resolveSignatureRequiredTraitForArg(
     var unwrapped = unwrapSynType(rawParam)
     while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
     fun isKnownTraitName(trKt: String): Boolean =
-        trKt == "Iterator" ||
+        trKt in STD_ITER_REQ_TRAITS ||
             trKt in inspector.declaredTraitsByName ||
             trKt in headerContext.crateTraitSupertraits ||
             trKt in headerContext.crateTraitDefaultlessAssocTypes ||
@@ -5135,8 +5148,10 @@ internal fun KotlinJ2KEmitter.resolveSignatureRequiredTraitForArg(
     fun requirementFromBounds(bounds: List<TypeParamBound>): ConditionalTraitArgumentRequirement? =
         bounds
             .filterIsInstance<TypeParamBound.Trait>()
-            .singleOrNull { it.maybe == null && !isImplicitStdlibSupertraitPath(it.path) }
-            ?.path
+            .firstOrNull {
+                it.maybe == null &&
+                    (!isImplicitStdlibSupertraitPath(it.path) || it.path.lastKotlinTypeName() in STD_ITER_REQ_TRAITS)
+            }?.path
             ?.let { knownRequirement(it) }
     return when (unwrapped) {
         is SynType.TraitObject -> requirementFromBounds(unwrapped.bounds.toList())
@@ -5153,7 +5168,7 @@ internal fun KotlinJ2KEmitter.resolveSignatureRequiredTraitForArg(
             fun recordTraitBound(bound: TypeParamBound) {
                 if (bound is TypeParamBound.Trait &&
                     bound.maybe == null &&
-                    (!isImplicitStdlibSupertraitPath(bound.path) || bound.path.lastKotlinTypeName() == "Iterator")
+                    (!isImplicitStdlibSupertraitPath(bound.path) || bound.path.lastKotlinTypeName() in STD_ITER_REQ_TRAITS)
                 ) {
                     bound.path.lastKotlinTypeName()?.let { nonImplicit[it] = bound.path }
                 }
@@ -5271,7 +5286,7 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
     var unwrapped = unwrapSynType(rawParam)
     while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
     fun isKnownTraitName(trKt: String): Boolean =
-        trKt == "Iterator" ||
+        trKt in STD_ITER_REQ_TRAITS ||
             trKt in inspector.declaredTraitsByName ||
             trKt in headerContext.crateTraitSupertraits ||
             trKt in headerContext.crateTraitDefaultlessAssocTypes ||
@@ -5283,8 +5298,10 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
     fun requirementFromBounds(bounds: List<TypeParamBound>): ConditionalTraitArgumentRequirement? =
         bounds
             .filterIsInstance<TypeParamBound.Trait>()
-            .singleOrNull { it.maybe == null && !isImplicitStdlibSupertraitPath(it.path) }
-            ?.path
+            .firstOrNull {
+                it.maybe == null &&
+                    (!isImplicitStdlibSupertraitPath(it.path) || it.path.lastKotlinTypeName() in STD_ITER_REQ_TRAITS)
+            }?.path
             ?.let { knownRequirement(it) }
 
     when (unwrapped) {
@@ -5303,7 +5320,7 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
             fun recordTraitBound(bound: TypeParamBound) {
                 if (bound is TypeParamBound.Trait &&
                     bound.maybe == null &&
-                    (!isImplicitStdlibSupertraitPath(bound.path) || bound.path.lastKotlinTypeName() == "Iterator")
+                    (!isImplicitStdlibSupertraitPath(bound.path) || bound.path.lastKotlinTypeName() in STD_ITER_REQ_TRAITS)
                 ) {
                     bound.path.lastKotlinTypeName()?.let { nonImplicit[it] = bound.path }
                 }

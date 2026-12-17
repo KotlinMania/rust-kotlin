@@ -4166,7 +4166,16 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) is Expr.Range ||
                     recvHead in setOf("IntRange", "LongRange", "UIntRange", "ULongRange", "IntProgression", "LongProgression", "UIntProgression", "ULongProgression") ->
                     return "ArrayDeque(${ctx.recvAtom}.reversed().toList())"
-                recvHead in setOf("List", "MutableList", "ArrayDeque") -> return "${ctx.recvAtom}.asReversed()"
+                recvHead in setOf("List", "MutableList", "ArrayDeque") -> {
+                    val unwrapped = if (recvHead == "ArrayDeque") emitter.unwrapIndexedCollectionIterReceiver(ctx.expr.receiver, ctx.selfTypeName) else ctx.expr.receiver
+                    val targetExpr =
+                        if (unwrapped !== ctx.expr.receiver) {
+                            emitter.atomicRecvExpr(unwrapped, emitter.renderExpr(unwrapped, ctx.indent, ctx.selfTypeName))
+                        } else {
+                            ctx.recvAtom
+                        }
+                    return "$targetExpr.asReversed()"
+                }
                 recvHead == "Iterator" -> return "${ctx.recvAtom}.asSequence().toList().asReversed()"
                 recvHead == "Sequence" -> return "${ctx.recvAtom}.toList().asReversed()"
             }
@@ -4208,6 +4217,17 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     "${ctx.recvAtom}.map { it.clone() }"
                 } else {
                     "${ctx.recvAtom}.toList()"
+                }
+            }
+            if (recvHead in setOf("List", "MutableList") &&
+                ctx.inferredRecvTy?.endsWith("?") != true &&
+                rawMethod !in emitter.inspector.instanceMethodsByType[recvHead].orEmpty()
+            ) {
+                return if (rawMethod == "cloned") {
+                    ctx.registerCoreSubpkgImport("clone", "clone")
+                    "${ctx.recvAtom}.map { it.clone() }"
+                } else {
+                    ctx.recvAtom
                 }
             }
         }

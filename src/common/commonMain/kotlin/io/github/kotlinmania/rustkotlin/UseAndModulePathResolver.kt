@@ -1134,6 +1134,29 @@ internal open class RustModulePathResolver(
         return if (validRoot) "$coreNs.error.Error" else null
     }
 
+    protected fun tryResolveStdlibIterSymbol(
+        firstClean: String,
+        secondClean: String?,
+        thirdClean: String?,
+    ): String? {
+        if (headerContext.rawAbiMode || secondClean != "iter" || thirdClean == null) return null
+        if (firstClean !in setOf("core", "std")) return null
+        if (emitter.hasCrateDeclaredTrait("Iterator")) return null
+        val ktLeaf = rustTypeIdentToKotlin(thirdClean)
+        if (ktLeaf in inspector.declaredTypeNames) return null
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        return when (thirdClean) {
+            "FlatMap" -> "$coreNs.iter.adapters.flatten.FlatMap"
+            "Peekable" -> "$coreNs.iter.adapters.peekable.Peekable"
+            "Rev" -> "$coreNs.iter.adapters.rev.Rev"
+            "Copied" -> "$coreNs.iter.adapters.copied.Copied"
+            "Cloned" -> "$coreNs.iter.adapters.cloned.Cloned"
+            "ExactSizeIterator" -> "$coreNs.iter.traits.exactsize.ExactSizeIterator"
+            "DoubleEndedIterator" -> "$coreNs.iter.traits.doubleended.DoubleEndedIterator"
+            else -> null
+        }
+    }
+
     protected fun tryResolveStdlibRcOrArc(
         firstClean: String,
         secondClean: String?,
@@ -1437,6 +1460,9 @@ private class CrossModulePathTargetResolver(
                 return it to emptyList()
             }
             tryResolveStdlibErrorTrait(firstRaw, secondClean, thirdClean)?.let {
+                return it to emptyList()
+            }
+            tryResolveStdlibIterSymbol(firstRaw, secondClean, thirdClean)?.let {
                 return it to emptyList()
             }
         }
@@ -2349,6 +2375,9 @@ private class KotlinImportPathResolver(
                 return it
             }
             tryResolveStdlibErrorTrait(cleanSegs[0], cleanSegs[1], cleanSegs[2])?.let {
+                return it
+            }
+            tryResolveStdlibIterSymbol(cleanSegs[0], cleanSegs[1], cleanSegs[2])?.let {
                 return it
             }
         }

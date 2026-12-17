@@ -2200,4 +2200,173 @@ class JvmGeneratedCodeCompileProbeTest {
             )
         kotlin.test.assertContains(generated, "val bytes = \"abc\".encodeToByteArray().map { it.toUByte() }")
     }
+
+    @Test
+    fun heldIteratorsExactSizeAndLenOverflowCompileAndRunOnJvm() {
+        val suffix = randomLong().toULong().toString()
+        val root = File(scratchBase.toString(), "held-iterators-runtime-$suffix").absoluteFile
+        val repo = File(root, "demo-kotlin")
+        val ns = "io.github.kotlinmania.iterprobe"
+        val sources =
+            listOf(
+                "lib.rs" to "pub mod flat;\npub mod stripped;\npub mod limb;\npub mod test_util;",
+                "flat.rs" to
+                    """
+                    use core::iter::FlatMap;
+                    use core::mem::size_of;
+                    #[derive(Clone)]
+                    pub struct ArrayFlatMap<I, Item, F, const LEN: usize> { inner: FlatMap<I, [Item; LEN], F>, remaining: usize }
+                    impl<I, Item, F, const LEN: usize> ArrayFlatMap<I, Item, F, LEN> where I: ExactSizeIterator, F: FnMut(I::Item) -> [Item; LEN] {
+                        pub fn new(inner: I, f: F) -> Option<Self> {
+                            let remaining = inner.len().checked_mul(LEN)?;
+                            let inner = inner.flat_map(f);
+                            Some(Self { inner, remaining })
+                        }
+                    }
+                    impl<I, Item, F, const LEN: usize> Iterator for ArrayFlatMap<I, Item, F, LEN> where I: Iterator, F: FnMut(I::Item) -> [Item; LEN] {
+                        type Item = Item;
+                        fn next(&mut self) -> Option<Self::Item> {
+                            let result = self.inner.next();
+                            if result.is_some() { self.remaining -= 1; }
+                            result
+                        }
+                        fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
+                    }
+                    impl<I, Item, F, const LEN: usize> ExactSizeIterator for ArrayFlatMap<I, Item, F, LEN> where I: Iterator, F: FnMut(I::Item) -> [Item; LEN] {}
+
+                    pub struct DownwardCounter { pub remaining: usize }
+                    impl Iterator for DownwardCounter {
+                        type Item = usize;
+                        fn next(&mut self) -> Option<Self::Item> {
+                            if self.remaining > 0 {
+                                let result = self.remaining;
+                                self.remaining -= 1;
+                                Some(result)
+                            } else {
+                                None
+                            }
+                        }
+                        fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
+                    }
+                    impl ExactSizeIterator for DownwardCounter {}
+
+                    pub fn check_len_overflow() -> bool {
+                        let max: usize = usize::MAX / size_of::<usize>();
+                        let ok_mapped = ArrayFlatMap::new(DownwardCounter { remaining: max }, usize::to_be_bytes);
+                        let over_mapped = ArrayFlatMap::new(DownwardCounter { remaining: max + 1 }, usize::to_be_bytes);
+                        ok_mapped.as_ref().map(|m| m.len()) == Some(max * size_of::<usize>()) && over_mapped.is_none()
+                    }
+                    """.trimIndent(),
+                "stripped.rs" to
+                    """
+                    use core::iter::Peekable;
+                    pub struct LeadingZerosStripped<I> where I: Iterator { inner: Peekable<I> }
+                    impl<I> Clone for LeadingZerosStripped<I> where I: Iterator, Peekable<I>: Clone {
+                        fn clone(&self) -> Self { Self { inner: self.inner.clone() } }
+                    }
+                    impl<I> LeadingZerosStripped<I> where I: ExactSizeIterator<Item = u8> {
+                        pub fn new(inner: I) -> Self {
+                            let mut len = inner.len();
+                            let mut inner = inner.peekable();
+                            while len > 1 && inner.next_if_eq(&0).is_some() { len -= 1; }
+                            Self { inner }
+                        }
+                    }
+                    impl<I> Iterator for LeadingZerosStripped<I> where I: Iterator {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<Self::Item> { self.inner.next() }
+                        fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+                    }
+                    impl<I> ExactSizeIterator for LeadingZerosStripped<I> where I: ExactSizeIterator {}
+                    """.trimIndent(),
+                "test_util.rs" to
+                    """
+                    pub fn assert_iterator<T>(it: impl ExactSizeIterator<Item = T> + Clone, expected: &[T])
+                    where
+                        T: Copy + core::fmt::Debug + PartialEq,
+                    {
+                        assert_exact_size_iterator(it.clone(), expected);
+                        assert_exact_size_iterator(it, expected);
+                    }
+                    fn assert_exact_size_iterator<T>(mut it: impl ExactSizeIterator<Item = T>, expected: &[T])
+                    where
+                        T: Copy + core::fmt::Debug + PartialEq,
+                    {
+                        assert_eq!(it.len(), expected.len());
+                        for i in 0..expected.len() {
+                            assert_eq!(it.len(), expected.len() - i);
+                            assert_eq!(it.next(), Some(expected[i]));
+                        }
+                        assert_eq!(it.len(), 0);
+                        assert_eq!(it.next(), None);
+                    }
+                    """.trimIndent(),
+                "limb.rs" to
+                    """
+                    use crate::flat::ArrayFlatMap;
+                    use crate::stripped::LeadingZerosStripped;
+                    pub fn unstripped_be_bytes(limbs: &[u64]) -> impl ExactSizeIterator<Item = u8> + Clone + '_ {
+                        ArrayFlatMap::new(limbs.iter().rev().copied(), u64::to_be_bytes).unwrap()
+                    }
+                    pub fn be_bytes(limbs: &[u64]) -> LeadingZerosStripped<impl ExactSizeIterator<Item = u8> + Clone + '_> {
+                        LeadingZerosStripped::new(unstripped_be_bytes(limbs))
+                    }
+                    """.trimIndent(),
+            )
+
+        try {
+            File(repo, "gradle.properties").apply {
+                parentFile.mkdirs()
+                writeText("project.group=io.github.kotlinmania\nproject.name=demo-kotlin\nproject.namespace=$ns\nproject.features=\n")
+            }
+            for ((rel, body) in sources) {
+                File(repo, "tmp/demo/src/$rel").apply {
+                    parentFile.mkdirs()
+                    writeText(body + "\n")
+                }
+            }
+            runSingleFileCommand(args = arrayOf("-r", "--force", File(repo, "tmp/demo/src").absolutePath, "-o", repo.absolutePath), report = {})
+
+            val probeFile =
+                File(repo, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package $ns.probe
+
+                        import $ns.flat.checkLenOverflow
+                        import $ns.limb.beBytes
+                        import $ns.limb.unstrippedBeBytes
+                        import $ns.testutil.assertIterator
+
+                        object Probe {
+                            @JvmStatic
+                            fun verify() {
+                                check(checkLenOverflow())
+                                val limbs = listOf(0x0102030405060708uL, 0x0000000000000009uL)
+                                val stripped = beBytes(limbs)
+                                val expected = listOf(9u.toUByte(), 1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte(), 5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte())
+                                assertIterator(stripped, expected) { it -> it.clone() }
+                                val unstripped = unstrippedBeBytes(limbs)
+                                check(unstripped.len().toULong() == 16uL)
+                            }
+                        }
+                        """.trimIndent() + "\n",
+                    )
+                }
+
+            val generatedKt =
+                File(repo, "src")
+                    .walkTopDown()
+                    .filter { it.isFile && it.extension == "kt" }
+                    .toList()
+            val classesOut = File(root, "classes")
+            compileGeneratedKotlinFiles(generatedKt + probeFile, classesOut)
+            URLClassLoader(arrayOf(classesOut.toURI().toURL()), this::class.java.classLoader).use { cl ->
+                val cls = cl.loadClass("$ns.probe.Probe")
+                cls.getDeclaredMethod("verify").invoke(null)
+            }
+        } finally {
+            deleteRecursively(KmPath(root.absolutePath))
+        }
+    }
 }

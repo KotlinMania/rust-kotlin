@@ -2388,7 +2388,7 @@ internal class CallLoweringContext(
                 emitter.currentExpectedParseTargetType = null
             }
         val requiredTrait = emitter.resolveCalleeRequiredTraitForArg(expr.func, argIdx, selfTypeName)
-        val adapterCoerced =
+        val rawAdapterCoerced =
             if (requiredTrait != null) {
                 if (renderedArg.trim() == "this" && emitter.currentStandaloneImplItem != null) {
                     emitter.renderInlineStandaloneTraitSelfAdapter(requiredTrait, selfTypeName)
@@ -2398,6 +2398,41 @@ internal class CallLoweringContext(
                 }
             } else {
                 renderedArg
+            }
+        val iterTraitNames = setOf("ExactSizeIterator", "Iterator", "DoubleEndedIterator")
+        val requiresRustIteratorArg =
+            !emitter.hasCrateDeclaredTrait("Iterator") &&
+                (
+                    requiredTrait?.traitPath?.lastKotlinTypeName() in iterTraitNames ||
+                        expectedParamSimpleType?.headKotlinTypePath()?.simpleKotlinTypeName() in iterTraitNames
+                )
+        val adapterCoerced =
+            if (requiresRustIteratorArg &&
+                !rawAdapterCoerced.endsWith(".iter()") &&
+                !rawAdapterCoerced.endsWith(".iterMut()")
+            ) {
+                val argHead =
+                    emitter
+                        .inferExprRenderedType(argExpr, selfTypeName)
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.headKotlinTypePath()
+                        ?.simpleKotlinTypeName()
+                val needsSliceIter =
+                    argHead in setOf("List", "MutableList", "ArrayList", "ArrayDeque") ||
+                        argHead in PRIMITIVE_ARRAY_TYPES ||
+                        rawAdapterCoerced.startsWith("listOf(") ||
+                        rawAdapterCoerced.startsWith("ArrayDeque(") ||
+                        rawAdapterCoerced.endsWith(".asReversed()")
+                if (needsSliceIter) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.slice.iter")
+                    "${emitter.atomicRecvExpr(argExpr, rawAdapterCoerced)}.iter()"
+                } else {
+                    rawAdapterCoerced
+                }
+            } else {
+                rawAdapterCoerced
             }
         // A local of the function shadows a standard-library function of the same name.
         val stdlibCallSegs = if (emitter.calleeIsLocalBinding(expr.func)) emptyList() else rawCallSegs

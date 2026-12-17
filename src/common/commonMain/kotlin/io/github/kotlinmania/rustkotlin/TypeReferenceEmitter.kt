@@ -1937,6 +1937,34 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                         emitter.headerContext.crateSymbolSubpackages[rustTypeIdentToKotlin(rawName)]
                             ?.none { pkg -> pkg.endsWith(".${rawSegments[rawSegments.size - 2].ident}") || pkg == "${rawSegments[rawSegments.size - 2].ident}.intoiter" } != false
                 )
+        if (!emitter.hasCrateDeclaredTrait("Iterator") &&
+            rawName !in emitter.inspector.declaredTypeNames &&
+            ctx.lastSeg.arguments is PathArguments.AngleBracketed &&
+            (
+                rawSegments.size == 1 ||
+                    rawSegments.first().ident.toString() in STDLIB_CRATE_ROOTS ||
+                    (rawSegments.size >= 2 && rawSegments[rawSegments.size - 2].ident.toString() == "iter")
+            )
+        ) {
+            val rawAngleArgs = (ctx.lastSeg.arguments as PathArguments.AngleBracketed).args.toList()
+            if (rawName == "Peekable" && rawAngleArgs.size == 2) {
+                val firstTy = (rawAngleArgs[0] as? GenericArgument.TypeArg)?.type?.let(::unwrapSynType)
+                val secondTy = (rawAngleArgs[1] as? GenericArgument.TypeArg)?.type
+                if (firstTy is SynType.Infer && secondTy != null) {
+                    val peekableName = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.iter.adapters.peekable.Peekable")
+                    return "$peekableName<*, ${emitter.renderType(secondTy, ctx.selfTypeName)}>"
+                }
+            }
+            if (rawName == "FlatMap" && rawAngleArgs.size == 3) {
+                val firstTy = (rawAngleArgs[0] as? GenericArgument.TypeArg)?.type?.let(::unwrapSynType)
+                val secondTy = (rawAngleArgs[1] as? GenericArgument.TypeArg)?.type?.let(::unwrapSynType)
+                val thirdTy = (rawAngleArgs[2] as? GenericArgument.TypeArg)?.type
+                if (firstTy is SynType.Infer && secondTy is SynType.Infer && thirdTy != null) {
+                    val flatMapName = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.iter.adapters.flatten.FlatMap")
+                    return "$flatMapName<*, *, ${emitter.renderType(thirdTy, ctx.selfTypeName)}>"
+                }
+            }
+        }
         val isStdlibUnqualified =
             (ctx.prefixQualifier.isEmpty() && ctx.externalQualifiedOverride == null) ||
                 rawSegments.dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES } ||
@@ -2979,6 +3007,14 @@ internal class TypeParameterClauseEmitter(
                         null
                     }
                 }
+            if (last == "ExactSizeIterator") {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                val exactSizeName = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.iter.traits.exactsize.ExactSizeIterator")
+                val resolvedItem =
+                    itemTy
+                        ?: if ("Item" in emitter.activeTypeParamNames || "Item" in emitter.currentTraitAssocParamNames) "Item" else "*"
+                return "$exactSizeName<*, $resolvedItem>"
+            }
             val iterTypeHead =
                 if (last != "IntoIterator" &&
                     (
@@ -2986,7 +3022,7 @@ internal class TypeParameterClauseEmitter(
                             (boundedTp != null && boundedTp != "IntoIter" && boundedTp !in emitter.currentTraitAssocParamNames)
                     )
                 ) {
-                    if (last == "ExactSizeIterator" && itemTy != null) "Collection" else "Iterator"
+                    "Iterator"
                 } else {
                     "Iterable"
                 }

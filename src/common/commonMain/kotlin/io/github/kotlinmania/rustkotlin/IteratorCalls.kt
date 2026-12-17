@@ -1,7 +1,6 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Expr
-import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.SynType
 
 /**
@@ -23,10 +22,13 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
             val array = mappedArrayType(expr) ?: return null
             "${receiverText(expr, indent, selfTypeName)}.map(${renderUnexpected(argument ?: return null, indent, selfTypeName)}).to$array()"
         }
-        "len", "size_hint" -> {
-            if (argument != null || !isExactSizeIterator(expr.receiver, selfTypeName, isHint = expr.method.cleanIdent() == "size_hint")) return null
-            val size = "${receiverText(expr, indent, selfTypeName)}.size.toUsize()"
-            if (expr.method.cleanIdent() == "len") size else "$size.let { n -> Pair(n, n) }"
+        "size_hint" -> {
+            if (argument != null) return null
+            val rawRecv = unwrapTrailingIterReceiver(expr.receiver)
+            if (!isArrayOrListType(inferExprRenderedType(rawRecv, selfTypeName))) return null
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.slice.iter")
+            "${atomicRecvExpr(rawRecv, renderUnexpected(rawRecv, indent, selfTypeName))}.iter().sizeHint()"
         }
         "count" -> {
             if (argument != null || !isKotlinIterated(expr.receiver, selfTypeName)) return null
@@ -40,25 +42,37 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
             "${receiverText(expr, indent, selfTypeName)}.${expr.method.cleanIdent()}(${if (isText) renderKotlinIndex(argument, indent, selfTypeName) else renderKotlinCount(argument, indent, selfTypeName)})"
         }
         "flat_map" -> {
-            if (argument == null || !expected.startsWith("Iterator<")) return null
-            "${receiverText(expr, indent, selfTypeName)}.asSequence().flatMap(${renderUnexpected(argument, indent, selfTypeName)}).iterator()"
+            if (argument == null || !expected.startsWith("FlatMap<")) return null
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.adapters.flatten.flatMap")
+            "${receiverText(expr, indent, selfTypeName)}.flatMap(${renderUnexpected(argument, indent, selfTypeName)})"
         }
         "peekable" -> {
-            if (argument != null || !expected.startsWith("ArrayDeque<")) return null
-            "ArrayDeque(${renderUnexpected(expr.receiver, indent, selfTypeName)})"
+            if (argument != null || !expected.startsWith("Peekable<")) return null
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.adapters.peekable.peekable")
+            val rawRecv = unwrapTrailingIterReceiver(expr.receiver)
+            if (isArrayOrListType(inferExprRenderedType(rawRecv, selfTypeName))) {
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.slice.iter")
+                "${atomicRecvExpr(rawRecv, renderUnexpected(rawRecv, indent, selfTypeName))}.iter().peekable()"
+            } else {
+                "${receiverText(expr, indent, selfTypeName)}.peekable()"
+            }
         }
         "next_if_eq" -> {
-            val type = inferExprRenderedType(expr.receiver, selfTypeName)?.takeIf { it.startsWith("ArrayDeque<") } ?: return null
-            val element = type.asKotlinRenderedType()?.singleArgOf("ArrayDeque") ?: return null
+            val type = inferExprRenderedType(expr.receiver, selfTypeName)?.takeIf { it.headKotlinTypePath().simpleKotlinTypeName() == "Peekable" } ?: return null
+            val element = type.asKotlinRenderedType()?.typeArgs?.lastOrNull() ?: return null
             val wanted = (unwrapParenOrGroupExpr(argument ?: return null) as? Expr.Reference)?.expr ?: argument
             val receiver = receiverText(expr, indent, selfTypeName)
             val value = renderTypedNumericInitializer(wanted, resolveNumericKind(element), indent, selfTypeName)
-            "$receiver.firstOrNull()?.takeIf { it == $value }?.also { $receiver.removeFirst() }"
+            "$receiver.nextIfEq($value)"
         }
         "rchunks" -> {
             if (argument == null || !isArrayOrListType(inferExprRenderedType(expr.receiver, selfTypeName))) return null
-            val size = renderKotlinCount(argument, indent, selfTypeName)
-            "${receiverText(expr, indent, selfTypeName)}.let { whole -> (whole.size downTo 1 step $size).map { end -> whole.subList(maxOf(0, end - $size), end) } }"
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.slice.rchunks")
+            val size = renderTypedNumericInitializer(argument, NumericKind.USIZE, indent, selfTypeName)
+            "${receiverText(expr, indent, selfTypeName)}.rchunks($size).toList()"
         }
         "chain" -> {
             val repeated = unwrapRepeatSourceArg(argument ?: return null) ?: return renderChain(expr, argument, indent, selfTypeName)
@@ -122,13 +136,6 @@ private fun KotlinJ2KEmitter.mappedArrayType(expr: Expr.MethodCall): String? {
     return renderType(mapped, null).takeIf { it in PRIMITIVE_ARRAY_TYPES }
 }
 
-/** Whether [receiver] is a Kotlin collection for being an `ExactSizeIterator`. A class of the crate has its own [isHint]. */
-private fun KotlinJ2KEmitter.isExactSizeIterator(receiver: Expr, selfTypeName: String?, isHint: Boolean): Boolean {
-    val head = inferExprRenderedType(receiver, selfTypeName)?.removeSuffix("?")?.headKotlinTypePath()?.simpleKotlinTypeName() ?: return false
-    if (head in activeTypeParamNames) return "ExactSizeIterator" in currentTypeParamTraitBounds[head].orEmpty()
-    return head == "Collection" || (!isHint && "len" !in inspector.instanceMethodsByType[head].orEmpty() && expressionTypes?.hasExactSize(head) == true)
-}
-
 /** [function], which gives arrays of integers, for a parameter whose function gives lists, or null where it is not one. */
 internal fun KotlinJ2KEmitter.renderFunctionGivingLists(function: Expr, indent: String, selfTypeName: String?): String? {
     if (function !is Expr.Path || expressionTypes?.givesArrayForList(function) != true) return null
@@ -153,20 +160,6 @@ internal fun KotlinJ2KEmitter.iteratorCallType(expr: Expr.MethodCall, selfTypeNa
     val element = receiver?.let { extractIndexedElementRenderedType(it, selfTypeName) }
     return element?.let { if (isRepeated) "Sequence<$it>" else "List<List<$it>>" }
 }
-
-/**
- * What a class of the crate has in place of `ExactSizeIterator`: it is a Kotlin collection, which knows its size. Null
- * where the class has a function of its own that a collection has too.
- */
-internal fun KotlinJ2KEmitter.exactSizeSupertype(attachedImpls: List<Item.Impl>, item: String, indent: String): Pair<String, String>? {
-    if (hasCrateDeclaredTrait("Iterator") || "AbstractCollection" in inspector.declaredTypeNames) return null
-    val exact = attachedImpls.filterNot { isDocOnlyCfgAttribute(it.attrs) }.firstOrNull { it.traitPath?.path?.lastCleanIdent() == "ExactSizeIterator" } ?: return null
-    if (attachedImpls.flatMap { it.fns() }.any { it.sig.cleanFnName() in COLLECTION_METHODS }) return null
-    val size = if (exact.fns().any { it.sig.cleanFnName() == "len" }) "this.len()" else "this.sizeHint().first"
-    return "AbstractCollection<$item>()" to "${indent}override val size: Int\n$indent    get() = $size.toIndex()"
-}
-
-private val COLLECTION_METHODS = setOf("is_empty", "contains", "clear", "remove", "add", "size", "stream", "to_array")
 
 /**
  * What makes an item of the range [source] the [element] it is in Rust: Kotlin's ranges of bytes and shorts give `Int` or

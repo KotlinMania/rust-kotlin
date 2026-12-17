@@ -11,8 +11,9 @@ import kotlin.test.assertFalse
 import io.github.kotlinmania.io.files.Path as KmPath
 
 /**
- * A struct that holds an adapter over an iterator of its own type parameter. Kotlin has no type for the adapter, so the
- * struct holds the iterator that gives the same elements, and an `ExactSizeIterator` is a collection that knows its size.
+ * A struct that holds an adapter over an iterator of its own type parameter. Kotlin uses `FlatMap<*, *, Item>` and
+ * `Peekable<*, Item>` from `rust-lang-kotlin`, and `ExactSizeIterator` keeps its native `Usize` length without GC
+ * collections.
  */
 class HeldIteratorsTest {
     private val root = KmPath("build/test-scratch/held-iterators-test")
@@ -67,36 +68,42 @@ class HeldIteratorsTest {
     @Test
     fun aStructHoldsTheIteratorThatTheAdapterGives() {
         val flat = file("common/commonMain:flat/Flat.kt")
-        assertContains(flat, "public open class ArrayFlatMap<Item>(\n    public var inner: Iterator<Item>,")
-        assertContains(flat, ") : AbstractCollection<Item>() {")
-        assertContains(flat, "inner.asSequence().flatMap(f).iterator()")
+        assertContains(flat, "public open class ArrayFlatMap<Item>(\n    public var inner: FlatMap<*, *, Item>,")
+        assertContains(flat, ") : ExactSizeIterator<ArrayFlatMap<Item>, Item>,\n    Clone<ArrayFlatMap<Item>> {")
+        assertContains(flat, "inner.flatMap(f)")
+        assertFalse("AbstractCollection" in flat, flat)
         val stripped = file("common/commonMain:stripped/Stripped.kt")
-        assertContains(stripped, "public var inner: ArrayDeque<Item>,")
-        assertContains(stripped, "override val size: Int\n        get() = this.sizeHint().first")
+        assertContains(stripped, "public var inner: Peekable<*, Item>,")
+        assertContains(stripped, ") : ExactSizeIterator<LeadingZerosStripped<Item>, Item>,\n    Clone<LeadingZerosStripped<Item>> {")
+        assertContains(stripped, "inner1.nextIfEq(0u.toUByte()) != null")
+        assertFalse("ArrayDeque" in stripped, stripped)
+        assertFalse("AbstractCollection" in stripped, stripped)
     }
 
     /** Two iterators that shared what is left would each skip the elements the other took. */
     @Test
     fun aCloneOfAHeldIteratorGoesItsOwnWay() {
-        assertContains(file("common/commonMain:flat/Flat.kt"), "inner.asSequence().toList().also { inner = it.iterator() }.iterator()")
-        assertContains(file("common/commonMain:stripped/Stripped.kt"), "LeadingZerosStripped(inner = ArrayDeque(this.inner))")
+        assertContains(file("common/commonMain:flat/Flat.kt"), "ArrayFlatMap(inner.clone(), remaining)")
+        assertFalse("asSequence" in file("common/commonMain:flat/Flat.kt"))
+        assertContains(file("common/commonMain:stripped/Stripped.kt"), "LeadingZerosStripped(inner = this.inner.clone())")
     }
 
     @Test
-    fun anExactSizeIteratorIsACollection() {
+    fun anExactSizeIteratorIsNotErasedToCollection() {
         val limb = file("common/commonMain:limb/Limb.kt")
-        assertContains(limb, "public fun unstrippedBeBytes(limbs: List<ULong>): Collection<UByte>")
-        assertContains(limb, ".asList() }, 8u.toUsize())!!")
+        assertContains(limb, "public fun unstrippedBeBytes(limbs: List<ULong>): ExactSizeIterator<*, UByte>")
+        assertContains(limb, "limbs.asReversed().iter(),")
         assertContains(limb, "public fun beBytes(limbs: List<ULong>): LeadingZerosStripped<UByte>")
+        assertFalse("Collection<" in limb, limb)
     }
 
-    /** An endless iterator beside a slice ends with the slice. */
+    /** An endless iterator beside a slice ends with the slice, and `rchunks` uses `rust-lang-kotlin`. */
     @Test
     fun aRepeatedValueFillsWhatIsLeft() {
         val limb = file("common/commonMain:limb/Limb.kt")
         assertContains(limb, "(inputLimbs.asSequence() + generateSequence { 0uL }).iterator()")
         assertContains(limb, "for (zipIdx in result.indices)")
-        assertFalse("rchunks" in limb, limb)
+        assertContains(limb, ".rchunks(8u.toUsize()).toList()")
     }
 
     private companion object {

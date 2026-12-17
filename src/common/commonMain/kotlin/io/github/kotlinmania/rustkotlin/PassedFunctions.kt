@@ -31,8 +31,8 @@ import io.github.kotlinmania.syn.token.Comma
  *
  * - `fn check<E>(point: &Point<E>) where Elem<R>: Convert<E>` calls the `convert` that its caller's `E` decides, and Kotlin
  *   has no `E` when the program runs.
- * - `fn check(mut it: impl ExactSizeIterator)` that calls `it.next()` takes the iterator's elements one by one. An iterator
- *   that knows its length is a collection in Kotlin, which has no `next`, and the iterators of the crate have their own.
+ * - `fn check(mut it: impl ExactSizeIterator)` that calls `it.clone()` takes `clone` as an argument because Kotlin's
+ *   `ExactSizeIterator` interface does not carry `Clone`.
  */
 internal class PassedFunctions(
     private val sources: List<Pair<String, String>>,
@@ -57,7 +57,7 @@ internal class PassedFunctions(
     private val ofIterators: Map<String, Taker> by lazy(LazyThreadSafetyMode.NONE) {
         val texts = sources.map { it.second }
         val files =
-            texts.filter { "ExactSizeIterator" in it && NEXT.containsMatchIn(it) }.mapNotNull { text ->
+            texts.filter { "ExactSizeIterator" in it && CLONE.containsMatchIn(it) }.mapNotNull { text ->
                 lexTokenStreamOrNull(normalizeRustSourceForLexing(text))?.let(SynAstFragmentParser::parseNormalizedFile)
             }
         takersOfIterators(files).filterKeys { name -> texts.sumOf { Regex("""\bfn\s+$name\b""").findAll(it).count() } == 1 }
@@ -85,20 +85,13 @@ internal class PassedFunctions(
                 asked[name] = calls.fold(asked.getValue(name)) { all, (callee, _) -> all + asked.getValue(callee) }
             }
         } while (asked != before)
-        return candidates.filterKeys { "next" in asked.getValue(it) }.mapValues { (name, function) -> takerOf(function.sig, asked.getValue(name)) }
+        return candidates.filterKeys { "clone" in asked.getValue(it) }.mapValues { (name, function) -> takerOf(function.sig, asked.getValue(name)) }
     }
 
     private fun takerOf(sig: Signature, asked: Set<String>): Taker {
         val at = iteratorOf(sig)!!
-        val bounds = boundsAt(sig, at)
-        val item = bounds.firstNotNullOf(::itemOf)
         val self = typeParameterAt(sig, at) ?: freeName(sig)
-        val passed =
-            listOf(
-                Passed("next", "impl Fn(&mut $self) -> Option<$item>", "|it| it.next()", isMutating = true),
-                Passed("size_hint", "impl Fn(&$self) -> (usize, Option<usize>)", "|it| it.size_hint()"),
-                Passed("clone", "impl Fn(&$self) -> $self", "|it| it.clone()"),
-            )
+        val passed = listOf(Passed("clone", "impl Fn(&$self) -> $self", "|it| it.clone()"))
         return Taker(passed.filter { it.name in asked }, iterator = at)
     }
 
@@ -222,7 +215,7 @@ internal class PassedFunctions(
     }
 
     private companion object {
-        val NEXT = Regex("""\.\s*next\s*\(\s*\)""")
+        val CLONE = Regex("""\.\s*clone\s*\(\s*\)""")
 
         fun ToTokens.text(): String = toTokenStream().toString()
 

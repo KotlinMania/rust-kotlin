@@ -294,6 +294,10 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
                         }
                     }
                 }
+                "Clone" -> {
+                    names += "clone"
+                    methodArities += "clone" to 0
+                }
                 "Borrow" -> {
                     names += "borrow"
                     methodArities += "borrow" to 0
@@ -3033,7 +3037,8 @@ private fun KotlinJ2KEmitter.appendSyntheticCoreTraitBridges(
                 members += "$indent    public fun nextBack(): ${iterSuperSpec.itemType}?"
             }
             if (iterSuperSpec.hasExactSize && reserveUniqueSignature(traitSignatures, "len()")) {
-                members += "$indent    public fun len(): Int"
+                val usizeTy = bindOrQualifyResolvedCrossSymbol("$coreNsForOps.Usize")
+                members += "$indent    public fun len(): $usizeTy"
             }
         }
     }

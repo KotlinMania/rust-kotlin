@@ -161,8 +161,6 @@ internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String,
     return when {
         type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
         type.startsWith("MutableList<") -> "$name.toMutableList()"
-        // An iterator has no copy. What is left of it is read, and the original and the copy both go through that.
-        type.startsWith("Iterator<") && !hasCrateDeclaredTrait("Iterator") -> "$name.asSequence().toList().also { $name = it.iterator() }.iterator()"
         isClonedOnItsOwn(type, declared) -> if (type.endsWith("?")) "$name?.clone()" else "$name.clone()"
         else -> name
     }
@@ -173,10 +171,12 @@ private fun KotlinJ2KEmitter.isClonedOnItsOwn(type: String, declared: SynType?):
     if (headerContext.rawAbiMode || headerContext.finalClasses || declared == null || unwrapSynType(declared) is SynType.Reference) return false
     val head = type.removeSuffix("?").asKotlinRenderedType()?.simpleName
     if (head in OWNED_BUFFERS && head !in inspector.declaredTypeNames) return true
+    if (head in CLONED_ITERATORS && !hasCrateDeclaredTrait("Iterator")) return true
     return expressionTypes?.hasOwnClone(declared) == true
 }
 
 private val OWNED_BUFFERS = setOf("Vec", "RustAllocString")
+private val CLONED_ITERATORS = setOf("FlatMap", "Peekable", "Iter", "Once", "Rev", "Copied", "RChunks", "RChunksExact")
 
 /**
  * The derived `clone()` of an enum whose variants hold arrays: the copy has arrays of its own. Null for an enum that

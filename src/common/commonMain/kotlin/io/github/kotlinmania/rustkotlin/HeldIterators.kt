@@ -27,9 +27,8 @@ import io.github.kotlinmania.syn.token.Comma
  * `struct Stripped<I: Iterator> { inner: Peekable<I> }`.
  *
  * Rust gives every iterator and every closure a type of its own, so such a struct has them among its parameters. Kotlin
- * has one interface for all iterators, and what is left of those parameters is the type of what the iterator gives. The
- * struct is written in Rust with that parameter only, and holds a `Box<dyn Iterator>`, or for a `Peekable` the sequence
- * of what is still to come. The functions that make one have the parameters that they need themselves.
+ * has `core::iter::Peekable<_, Item>` and `core::iter::FlatMap<_, _, Item>`, parameterized only by the yielded item type,
+ * so the struct keeps that parameter and constructors erase only the adapter-specific iterator/closure type parameters.
  */
 internal class HeldIterators(
     private val sources: List<Pair<String, String>>,
@@ -44,7 +43,8 @@ internal class HeldIterators(
         val field: String,
     ) {
         /** What the struct holds instead of the adapter, for an iterator that gives [item]. */
-        fun heldType(item: String): String = if (mapped == null) "std::vec::IntoIter<$item>" else "Box<dyn Iterator<Item = $item>>"
+        fun heldType(item: String): String =
+            if (mapped == null) "core::iter::Peekable<_, $item>" else "core::iter::FlatMap<_, _, $item>"
     }
 
     private val holders: Map<String, Holder> by lazy(LazyThreadSafetyMode.NONE) {

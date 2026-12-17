@@ -1496,7 +1496,8 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                         methodStubs += "override fun nextBack(): $elemTy? = null"
                     }
                     if (iterSpec.hasExactSize) {
-                        methodStubs += "override fun len(): Int = 0"
+                        val usizeTy = bindOrQualifyResolvedCrossSymbol("${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.Usize")
+                        methodStubs += "override fun len(): $usizeTy = $usizeTy.ZERO"
                     }
                     for (tItem in traitDecl.items) {
                         if (traitItemHasDocOnlyCfg(tItem)) continue
