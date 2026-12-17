@@ -2009,8 +2009,15 @@ internal class CallLoweringContext(
                 when {
                     (callee == "ioctl" || callee.endsWith(".ioctl")) && argIdx >= 2 ->
                         renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = true, preferI64Init = false)
-                    (callee == "syscall" || callee.endsWith(".syscall")) && (argIdx >= 1 || paramKind == null) ->
-                        renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = argIdx > 0, preferI64Init = argIdx == 0)
+                    (callee == "syscall" || callee.endsWith(".syscall")) && argIdx == 0 ->
+                        emitter.renderTypedNumericInitializer(
+                            argExpr,
+                            paramKind ?: if (emitter.headerContext.rawAbiMode) NumericKind.I64 else NumericKind.C_LONG,
+                            indent,
+                            selfTypeName,
+                        )
+                    (callee == "syscall" || callee.endsWith(".syscall")) && argIdx >= 1 ->
+                        renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = true, preferI64Init = false)
                     paramKind != null -> {
                         emitter.currentExpectedParseTargetType = expectedParamSimpleType ?: emitter.numericKindToPureTypeName(paramKind)
                         try {

@@ -625,6 +625,10 @@ class TranslatorSemanticsFixesTest {
                 pub perm: crate::arch_a::ipc_perm,
                 pub nlink: crate::arch_a::nlink_t,
             }
+
+            pub unsafe fn call_cross_sys(fd: c_int) -> c_int {
+                crate::syscall(crate::edge::SYS_CALL_NO as c_long, fd as c_long) as c_int
+            }
             """.trimIndent() + "\n",
         )
         val edgeRs = KmPath(repo, "tmp/libc/src/edge.rs")
@@ -712,6 +716,9 @@ class TranslatorSemanticsFixesTest {
 
         // Qualified external struct & typealias use archA, not current archB
         assertContains(archBKt, "io.github.kotlinmania.libc.archa.IpcPerm.typeLayout()")
+        assertContains(archBKt, "(PrimitiveLayouts.U32).readNative")
+        assertContains(archBKt, "syscall(SYS_CALL_NO.toCLong()")
+        assertFalse("syscall(SYS_CALL_NO.toLong()" in archBKt, archBKt)
         assertContains(archBKt, "(PrimitiveLayouts.U32).readNative")
 
         // Negative byte/short min literals keep parens
