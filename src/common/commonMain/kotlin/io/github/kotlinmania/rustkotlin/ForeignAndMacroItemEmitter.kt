@@ -511,11 +511,24 @@ internal sealed class ForeignFnEmissionStrategy {
                     .mapNotNull { struct ->
                         collector.integerNewtypeSpec(struct)?.let { emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(struct.ident.toString())) to it }
                     }.toMap()
+            val localWidths =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Struct>()
+                    .mapNotNull { struct ->
+                        collector
+                            .pointerWidthCTypeOf(sourceSingleField(struct)?.ty)
+                            ?.let { emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(struct.ident.toString())) to it }
+                    }.toMap()
             val ownParams =
                 ctx.interopParams.map { p ->
                     val spec = localIntegers[p.kotlinType]?.takeIf { p.bridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT } ?: return@map p
                     val type = emitter.numericKindToPureTypeName(spec.carriedKind)
-                    p.copy(kotlinType = type, cType = type, bridgeKind = spec.bridgeKind)
+                    p.copy(
+                        kotlinType = type,
+                        cType = type,
+                        bridgeKind = spec.bridgeKind,
+                        pointerWidthCType = localWidths[p.kotlinType]?.takeIf { spec.bridgeKind in POINTER_WIDTH_BRIDGES },
+                    )
                 }
             val layoutParamNames = localStructs.map { StructLayoutComputer.typeLayoutParamName(it.first) }
             val layoutParams = localStructs.mapIndexed { idx, (name, _) -> "${layoutParamNames[idx]}: TypeLayout<$name>" }
@@ -793,7 +806,7 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
  * The Kotlin type of a function pointer in a foreign declaration: the address of a C function, which is what Rust
  * hands C there. Null when [ty] is not a function pointer, or an `Option` of one, by what this file declares.
  */
-private fun extractForeignReturnSynType(output: ReturnType): SynType? =
+internal fun extractForeignReturnSynType(output: ReturnType): SynType? =
     extractReturnSynType(output)?.takeUnless { it.unqualifiedPath()?.lastCleanIdent() == "c_void" }
 
 internal fun KotlinJ2KEmitter.foreignFunctionPointerType(ty: SynType): String? {
@@ -896,6 +909,7 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                         bridgeKind = bridge,
                         byReference = byValue?.second ?: objectReference?.marshal,
                         byValueCType = byValue?.first,
+                        pointerWidthCType = if (bridge in POINTER_WIDTH_BRIDGES) ffiCollector.pointerWidthCTypeOf(arg.patType.ty) else null,
                     )
                 params += "$pName: $pType"
                 paramIdx++

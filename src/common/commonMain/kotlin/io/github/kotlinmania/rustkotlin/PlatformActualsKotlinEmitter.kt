@@ -92,6 +92,12 @@ internal abstract class PlatformActualsKotlinEmitter(
 
     protected open fun prependPreambleBlocks(blocks: MutableList<String>) = Unit
 
+    /** [call], a call to the wrapper's function, as the platform makes it. */
+    protected open fun renderWrapperCall(call: String): String = call
+
+    /** What a platform has beside the bindings to C. */
+    protected open fun appendOwnBlocks(blocks: MutableList<String>) = Unit
+
     fun emit(): String {
         val sb = StringBuilder()
         if (fileOptIns.isNotEmpty()) {
@@ -125,6 +131,7 @@ internal abstract class PlatformActualsKotlinEmitter(
                 }
         }
 
+        appendOwnBlocks(actualBlocks)
         prependPreambleBlocks(actualBlocks)
         return collector.finalizeActualsKotlinFile(
             sb = sb,
@@ -186,7 +193,7 @@ internal abstract class PlatformActualsKotlinEmitter(
         setterCallee: String? = null,
         leadingArg: String? = null,
     ): String {
-        val getterCall = "$getterCallee(${leadingArg.orEmpty()})"
+        val getterCall = renderWrapperCall("$getterCallee(${leadingArg.orEmpty()})")
         if (st.isSymbolAddress) {
             return renderStaticPropertyDecl(st, convertReturnExpr(getterCall, "Long", CAbiBridgeKind.OPAQUE_PTR, "0L"))
         }
@@ -204,7 +211,7 @@ internal abstract class PlatformActualsKotlinEmitter(
         val setCall =
             if (st.hasWrapperSetter) {
                 val setArg = convertParamArg(st.asSetterParamSpec(), noStringConvEnabled = true)
-                "${setterCallee ?: st.setterWrapperSymbolName}(${listOfNotNull(leadingArg, setArg).joinToString(", ")})"
+                renderWrapperCall("${setterCallee ?: st.setterWrapperSymbolName}(${listOfNotNull(leadingArg, setArg).joinToString(", ")})")
             } else {
                 null
             }
@@ -241,7 +248,7 @@ internal abstract class PlatformActualsKotlinEmitter(
             } else {
                 baseArgs
             }
-        val rawCall = "$calleeExpr(${(listOfNotNull(leadingArg) + allArgs).joinToString(", ")})"
+        val rawCall = renderWrapperCall("$calleeExpr(${(listOfNotNull(leadingArg) + allArgs).joinToString(", ")})")
         val coreNamespace = CoreIntrinsicLowering.resolveCoreNamespace(collector.headerContext)
         if (entry.returnBridgeKind == CAbiBridgeKind.NEVER || entry.kotlinReturnType == "Nothing") {
             // Rust traps if a function declared never to return does; so does the port.

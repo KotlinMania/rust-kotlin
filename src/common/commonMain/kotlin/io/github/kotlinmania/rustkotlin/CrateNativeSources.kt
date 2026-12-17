@@ -668,6 +668,8 @@ internal fun readCrateNativeFilesFromDisk(crateRoot: KmPath): List<CrateNativeFi
     return files
 }
 
+private val C_IDENTIFIER = Regex("[A-Za-z_][A-Za-z0-9_]*")
+
 /** What a crate ships beside its Rust, read once: its files, where they go, and the names they define. */
 internal class CrateNativeSources(
     val crateRoot: KmPath,
@@ -678,6 +680,16 @@ internal class CrateNativeSources(
     val isWritable: Boolean get() = !plan.isEmpty && plan.problems.isEmpty()
 
     val symbolNames: Set<String> by lazy { if (isWritable) crateNativeSymbolNames(files, plan) else emptySet() }
+
+    private val namesInC: Set<String> by lazy {
+        if (!isWritable) return@lazy emptySet()
+        files
+            .filter { it.path in plan.destinations && !it.path.endsWith(".S") && !it.path.endsWith(".s") }
+            .flatMapTo(hashSetOf()) { file -> C_IDENTIFIER.findAll(file.text.orEmpty()).map { it.value } }
+    }
+
+    /** Whether the crate's C, not its assembly, names [symbol]. */
+    fun namesInC(symbol: String): Boolean = symbol in namesInC
 
     /**
      * The C condition under which the crate's Rust names each identifier it does not name everywhere. A binding to

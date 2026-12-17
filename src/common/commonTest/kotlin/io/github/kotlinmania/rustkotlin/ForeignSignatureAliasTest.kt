@@ -71,6 +71,19 @@ class ForeignSignatureAliasTest {
                 """.trimIndent(),
         )
 
+    /** The same functions, where the crate's own C defines them and the bindings declare them. */
+    private fun declarations(signatures: String): String {
+        val spec = signatures.trimIndent()
+        val text =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", sourceRoot),
+                sources = sources + ("$sourceRoot/arithmetic.rs" to spec),
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
+        return text.entries.single { it.key.endsWith("arithmetic_wrapper.c") }.value
+    }
+
     private val output: Map<String, String> by lazy {
         runSplitCrateCommand(
             args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", sourceRoot),
@@ -105,6 +118,44 @@ class ForeignSignatureAliasTest {
             file("ArithmeticNativeActuals.kt"),
             "sampleArithmeticLimbsMulAddLimb(r.rawAddress.toCPointer<ByteVar>(), a.rawAddress.toCPointer<ByteVar>(), b, numLimbs)",
         )
+    }
+
+    @Test
+    fun cIsGivenASizeAsWideAsItsTargetHasIt() {
+        // The wrapper takes 64 bits on every target. The C function takes a `size_t`, which is 32 bits on `wasm32`.
+        val wrapper =
+            declarations(
+                """
+                use core::num::NonZeroUsize;
+                use crate::{c, limb::Limb};
+
+                #[repr(transparent)]
+                pub struct BitLength<T = usize>(T);
+
+                #[repr(transparent)]
+                pub struct Blocks(usize);
+
+                extern "C" {
+                    fn by_alias(a: Limb, n: c::size_t, m: c::NonZero_size_t) -> c::size_t;
+                    fn by_holder(a: u64, m: NonZeroUsize, b: Blocks) -> u64;
+                    fn signed(a: i64, n: isize) -> isize;
+                }
+
+                pub fn window(limb: u64, at: usize) -> u64 {
+                    #[repr(transparent)]
+                    struct BitIndex(core::num::Wrapping<c::size_t>);
+
+                    extern "C" {
+                        fn by_local_holder(limb: u64, at: BitIndex) -> u64;
+                    }
+                    unsafe { by_local_holder(limb, BitIndex(core::num::Wrapping(at))) }
+                }
+                """,
+            )
+        assertContains(wrapper, "typedef size_t (*km_fn_t)(uint64_t, size_t, size_t);")
+        assertContains(wrapper, "typedef uint64_t (*km_fn_t)(uint64_t, size_t, size_t);")
+        assertContains(wrapper, "typedef ptrdiff_t (*km_fn_t)(int64_t, ptrdiff_t);")
+        assertContains(wrapper, "typedef uint64_t (*km_fn_t)(uint64_t, size_t);")
     }
 
     @Test

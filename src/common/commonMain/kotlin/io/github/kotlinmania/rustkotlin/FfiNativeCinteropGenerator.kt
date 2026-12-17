@@ -372,21 +372,35 @@ internal fun FfiInteropCollector.renderWasmWasiScalarArgument(param: InteropPara
 internal fun FfiInteropCollector.buildWasmWasiActualsKotlinContent(pkgName: String?): String =
     WasmWasiActualsEmitter(this, pkgName).emit()
 
+/** See [WasiCallsFromC]. Null where the port gets no C of the crate's. */
+internal fun FfiInteropCollector.wasiCallsFromC(pkgName: String?): WasiCallsFromC? {
+    if (TranslationSession.crateNativeSymbols.isEmpty()) return null
+    val packageName = headerContext.rootProjectNamespace ?: headerContext.projectNamespace ?: return null
+    return WasiCallsFromC(
+        packageName = packageName,
+        exportedFunctions = functionsCalledByC.map { listOfNotNull(pkgName, "${it.kotlinName}CalledByC").joinToString(".") },
+        content = WasmWasiActualsEmitter(this, pkgName, functionsCalledByCPackage = packageName).emit(),
+    )
+}
+
 /**
- * The bindings of a module on wasm32-wasi. The C wrapper is an import module; an address it is given lies in
- * this module's linear memory, which is where the runtime allocates on this target, so a pointer is passed as the
- * 32-bit address it is, as it is in a Rust build for the same target.
+ * The bindings of a module on wasm32-wasi. The C wrapper is an import module, and a Rust function that the C calls an
+ * export of this one. An address it is given lies in this module's linear memory, which is where the runtime allocates
+ * on this target, so a pointer is passed as the 32-bit address it is, as it is in a Rust build for the same target.
+ *
+ * [functionsCalledByCPackage] has the function that each call to C is made through, where the C calls the crate's Rust.
  */
 private class WasmWasiActualsEmitter(
     collector: FfiInteropCollector,
     pkgName: String?,
+    private val functionsCalledByCPackage: String? = null,
 ) : PlatformActualsKotlinEmitter(collector, pkgName) {
     private val module: String = computeFfiModuleNameLower(collector.headerContext)
     private val emittedImports = linkedSetOf<String>()
 
     override val fileOptIns: List<String> = listOf("ExperimentalUnsignedTypes::class", "ExperimentalWasmInterop::class")
-    override val leadingComment: String =
-        "// The host provides the C wrapper as import module $module, over this module's linear memory."
+    override val leadingComment: String? =
+        "// The C wrapper is import module $module, over this module's linear memory.".takeIf { collector.hasInteropContent() }
 
     /** What the wrapper takes or returns for a bridge kind: a scalar as itself, an address as 32 bits. */
     private fun wasmTypeOf(kind: CAbiBridgeKind): String = wasmWasiScalarType(kind) ?: "Int"
@@ -487,6 +501,67 @@ private class WasmWasiActualsEmitter(
                 returnType = if (entry.returnBridgeKind == CAbiBridgeKind.NEVER) "Unit" else wasmTypeOf(entry.returnBridgeKind),
             )
         return renderStandardCallable(prepared, callee)
+    }
+
+    override fun renderWrapperCall(call: String): String {
+        if (functionsCalledByCPackage == null) return call
+        if (functionsCalledByCPackage != pkgName) imports += "$functionsCalledByCPackage.$WITH_FUNCTIONS_CALLED_BY_C"
+        return "$WITH_FUNCTIONS_CALLED_BY_C { $call }"
+    }
+
+    override fun appendOwnBlocks(blocks: MutableList<String>) {
+        collector.functionsCalledByC.mapTo(blocks) { renderFunctionCalledByC(it) }
+    }
+
+    /** C's way in to a function of the crate: each argument is made of the number C gives for it, as Rust reads it. */
+    private fun renderFunctionCalledByC(fn: FunctionCalledByC): String {
+        val written = mutableListOf<String>()
+        val locals = mutableListOf<String>()
+        val args =
+            fn.params.mapIndexed { idx, param ->
+                val name = param.kotlinName
+                if (param.byReference != null) {
+                    val referent =
+                        fn.referents[idx]
+                            ?: throw UncarriedForeignItemException(
+                                "The function ${fn.kotlinName} cannot be called from C: parameter $name: ${param.kotlinType} has no layout to be read through",
+                            )
+                    val address = "$name.toUInt().toLong()"
+                    if (!referent.isMut) return@mapIndexed "${referent.layoutExpr}.readNative($address)"
+                    locals += "val ${name}Value = ${referent.layoutExpr}.readNative($address)"
+                    written += "${referent.layoutExpr}.writeNative($address, ${name}Value)"
+                    return@mapIndexed "${name}Value"
+                }
+                if (param.bridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT) {
+                    throw UncarriedForeignItemException(
+                        "The function ${fn.kotlinName} cannot be called from C: parameter $name: ${param.kotlinType} has no C type",
+                    )
+                }
+                val given =
+                    when (param.pointerWidthCType) {
+                        null -> name
+                        "size_t" -> "$name.toUInt().toLong()"
+                        else -> "$name.toLong()"
+                    }
+                convertReturnExpr(given, param.kotlinType, param.bridgeKind, "")
+            }
+        val paramsSig =
+            fn.params.joinToString(", ") { "${it.kotlinName}: ${if (it.pointerWidthCType != null) "Int" else wasmTypeOf(it.bridgeKind)}" }
+        val call = "${fn.kotlinName}(${args.joinToString(", ")})"
+        val returnsValue = fn.returnBridgeKind != CAbiBridgeKind.VOID && fn.returnBridgeKind != CAbiBridgeKind.NEVER
+        val returned =
+            if (!returnsValue) {
+                null
+            } else {
+                val result = InteropParamSpec(kotlinName = "kmResult", cName = "", kotlinType = fn.kotlinReturnType, bridgeKind = fn.returnBridgeKind)
+                convertParamArg(result, noStringConvEnabled = true).let { if (fn.pointerWidthCReturnType != null) "($it).toInt()" else it }
+            }
+        val returnType = if (fn.pointerWidthCReturnType != null) "Int" else wasmTypeOf(fn.returnBridgeKind)
+        val lines = locals + (if (returned != null) "val kmResult = $call" else call) + written + listOfNotNull(returned?.let { "return $it" })
+        return "@kotlin.wasm.WasmExport(\"${fn.cSymbolName}\")\n" +
+            "internal fun ${fn.kotlinName}CalledByC($paramsSig)${if (returned != null) ": $returnType" else ""} {\n" +
+            lines.joinToString("") { "    $it\n" } +
+            "}"
     }
 }
 

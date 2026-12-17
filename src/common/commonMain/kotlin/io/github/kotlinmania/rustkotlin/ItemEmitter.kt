@@ -751,6 +751,7 @@ internal fun KotlinJ2KEmitter.renderItemFn(
 ): String {
     val isTest = !isLocalItem && hasTestAttribute(item.attrs)
     val platform = cfgModuleEmission?.takeIf { !isLocalItem && item.sig.cleanFnName() in it.dispatcher.functions }
+    if (!isLocalItem && !isTest && platform !is CfgModuleEmission.Common) recordFunctionCalledByC(item)
     val vis =
         when {
             isLocalItem -> ""

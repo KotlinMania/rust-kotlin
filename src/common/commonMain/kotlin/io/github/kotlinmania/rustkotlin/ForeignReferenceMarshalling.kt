@@ -74,15 +74,24 @@ private fun KotlinJ2KEmitter.withoutStructAlias(
     return target to renderType(target, null).trim()
 }
 
+/** The layout that the object [ty] is in Kotlin is read through at an address C gives, or null if it has none. */
+internal fun KotlinJ2KEmitter.layoutAtAddress(ty: SynType): String? {
+    val (pointee, clean) = withoutStructAlias(ty, renderType(ty, null).trim())
+    if (primitiveArrayTypeOfRendered(clean) != null) return StructLayoutComputer.layoutExprOfType(pointee, this)
+    return objectCopyRecipe(pointee, clean, isMut = false, paramName = "", hasValue = false)?.layoutExpr
+}
+
 /**
  * How the object of Kotlin type [clean] is copied to native memory and back, or null if it has no layout.
- * [pointee] is the Rust type the reference points at.
+ * [pointee] is the Rust type the reference points at. Without a value to take an array's length from, the layout is the
+ * one the type's own file writes.
  */
 private fun KotlinJ2KEmitter.objectCopyRecipe(
     pointee: SynType,
     clean: String,
     isMut: Boolean,
     paramName: String,
+    hasValue: Boolean = true,
 ): ByReferenceMarshalSpec? {
     val simple = clean.headKotlinTypePath().substringAfterLast('.')
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
@@ -103,7 +112,7 @@ private fun KotlinJ2KEmitter.objectCopyRecipe(
     val arrayNewtype =
         scopedAbiKeysForRenderedType(clean).firstNotNullOfOrNull { headerContext.crateTransparentArrayNewtypes[it] }
             ?: headerContext.crateTransparentArrayNewtypes[simple]
-    if (arrayNewtype != null) {
+    if (arrayNewtype != null && hasValue) {
         val field = arrayNewtype.substringBefore(':')
         val arrayKt = arrayNewtype.substringAfter(':')
         val valueLocal = "${paramName}Value"

@@ -7,6 +7,7 @@ import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Meta
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.SynType
@@ -56,6 +57,7 @@ public data class CompanionInteropFile(
     public val kind: CompanionInteropKind,
     public val content: String,
     public val ffiModuleName: String = "ffi",
+    public val callsFromC: WasiCallsFromC? = null,
 ) {
     public val isFfiChannelArtifact: Boolean
         get() = kind.isFfiChannelArtifact
@@ -294,6 +296,11 @@ internal data class InteropParamSpec(
     val byValueCType: String? = null,
     /** True for the address a by-value result is stored at: an argument of the wrapper, not of the C function. */
     val isResultSlot: Boolean = false,
+    /**
+     * `size_t` or `ptrdiff_t` where the Rust has an integer as wide as a pointer. The wrapper takes 64 bits on every
+     * target, and the C function what its target has: 32 bits on `wasm32`.
+     */
+    val pointerWidthCType: String? = null,
 ) {
     /** The local that holds the address of this parameter's native copy while C runs. */
     val byReferenceAddressLocal: String
@@ -326,12 +333,15 @@ internal data class ForeignFnInteropSpec(
     val layoutParams: List<String> = emptyList(),
     /** Set where C returns a struct or union by value. The wrapper then returns nothing and stores the result. */
     val byValueResult: ByValueResultSpec? = null,
+    /** As [InteropParamSpec.pointerWidthCType], for what the C function returns. */
+    val pointerWidthCReturnType: String? = null,
 ) {
     /** The parameters the C function itself takes. */
     val cFunctionParams: List<InteropParamSpec> get() = params.filterNot { it.isResultSlot }
 
     /** The type the C function itself returns. */
-    val cFunctionReturnType: String get() = byValueResult?.cType ?: cHeaderTypeForBridge(returnBridgeKind)
+    val cFunctionReturnType: String
+        get() = byValueResult?.cType ?: pointerWidthCReturnType ?: cHeaderTypeForBridge(returnBridgeKind)
 }
 
 internal data class ForeignStaticInteropSpec(
@@ -511,12 +521,16 @@ internal fun bridgeDescriptorFor(kind: CAbiBridgeKind): CAbiBridgeDescriptor =
 internal fun cHeaderTypeForBridge(kind: CAbiBridgeKind): String =
     bridgeDescriptorFor(kind).cType
 
+/** How a wrapper carries an integer that C has as wide as a pointer. */
+internal val POINTER_WIDTH_BRIDGES: Set<CAbiBridgeKind> =
+    setOf(CAbiBridgeKind.I32, CAbiBridgeKind.U32, CAbiBridgeKind.I64, CAbiBridgeKind.U64)
+
 internal fun cHeaderTypeForParam(param: InteropParamSpec): String =
     cHeaderTypeForBridge(param.bridgeKind)
 
-/** A parameter's type in the C function itself: the struct it takes by value, where it takes one. */
+/** A parameter's type in the C function itself: the struct it takes by value, or the integer as wide as a pointer. */
 internal fun cFunctionTypeForParam(param: InteropParamSpec): String =
-    param.byValueCType ?: cHeaderTypeForParam(param)
+    param.byValueCType ?: param.pointerWidthCType ?: cHeaderTypeForParam(param)
 
 /** What the wrapper passes to the C function for [param], given the pointer expression it holds. */
 internal fun cFunctionArgForParam(
@@ -800,6 +814,9 @@ internal class FfiInteropCollector(
 ) {
     internal val preambles = mutableListOf<String>()
     internal val foreignFunctions = mutableListOf<ForeignFnInteropSpec>()
+
+    /** The functions of this file that the crate's C calls. */
+    internal val functionsCalledByC = mutableListOf<FunctionCalledByC>()
     internal val foreignStatics = mutableListOf<ForeignStaticInteropSpec>()
     internal val inlineFunctions = mutableListOf<InlineCFunctionSpec>()
     internal val reprCStructs = mutableListOf<ReprCStructCCompanionSpec>()
@@ -1197,6 +1214,54 @@ internal class FfiInteropCollector(
         )
     }
 
+    /**
+     * C's name for the integer as wide as a pointer that [ty] is, by itself or through aliases, `NonZero`, `Wrapping`
+     * and transparent newtypes; null for any other type.
+     */
+    internal fun pointerWidthCTypeOf(
+        ty: SynType?,
+        depth: Int = 0,
+    ): String? {
+        if (ty == null || depth > 8) return null
+        val path = (unwrapTypeAliases(ty, resolveTypeAliasTarget) as? SynType.Path)?.takeIf { it.qself == null } ?: return null
+        val name = path.path.lastCleanIdent() ?: return null
+        val argument =
+            path.path.segments
+                .last()
+                ?.arguments
+                ?.firstAngleTypeArg()
+        return when {
+            name == "usize" || name == "NonZeroUsize" || isCPointerWidthUnsignedTypeName(name) -> "size_t"
+            name == "isize" || name == "NonZeroIsize" || isCPointerWidthSignedTypeName(name) -> "ptrdiff_t"
+            name == "Wrapping" || name == "NonZero" -> pointerWidthCTypeOf(argument, depth + 1)
+            else -> {
+                crateAliasNamed(path.path)?.let { return pointerWidthCTypeOf(it.ty, depth + 1) }
+                val decl = crateStructNamed(name)?.takeIf { StructLayoutComputer.parseStructRepr(it.attrs).isTransparent } ?: return null
+                val held = sourceSingleField(decl)?.ty ?: return null
+                val ownParams =
+                    decl.generics.params
+                        .toList()
+                        .filterIsInstance<GenericParam.TypeParam>()
+                        .map { it.ident.toString().removePrefix("r#") }
+                val isOwnParam = (unwrapSynType(held) as? SynType.Path)?.path?.lastCleanIdent() in ownParams
+                pointerWidthCTypeOf(if (isOwnParam) argument else held, depth + 1)
+            }
+        }
+    }
+
+    /** The alias that [path] names, such as `c::NonZero_size_t`, where a module of the crate declares it. */
+    private fun crateAliasNamed(path: Path): Item.ItemType? {
+        val simple = rustTypeIdentToKotlin(path.lastCleanIdent() ?: return null)
+        val module =
+            path.segments
+                .toList()
+                .dropLast(1)
+                .lastOrNull()
+                ?.cleanIdent()
+        return listOfNotNull(module?.let { "$it.$simple" }, currentSubpackageKey()?.let { "$it.$simple" }, simple)
+            .firstNotNullOfOrNull { CrateFnAstRegistry.lookupTypeAlias(headerContext.crateFnAstRegistryKey, it) }
+    }
+
     /** The struct of the crate that [simple], the last part of a Kotlin type's name, is in this file. */
     private fun crateStructNamed(simple: String): Item.Struct? {
         val registryKey = headerContext.crateFnAstRegistryKey
@@ -1449,6 +1514,7 @@ internal class FfiInteropCollector(
                 isSystemAbi = isSystemAbi,
                 kotlinTypeParams = kotlinTypeParams,
                 layoutParams = layoutParams,
+                pointerWidthCReturnType = pointerWidthCTypeOf(returnSynType).takeIf { retBridge in POINTER_WIDTH_BRIDGES },
             )
     }
 
@@ -1704,10 +1770,11 @@ internal class FfiInteropCollector(
     }
 
     fun emitCompanionFiles(): List<CompanionInteropFile> {
-        if (!hasInteropContent()) return emptyList()
-
         // WebAssembly is an architecture of its own, which has no part in the code of another.
         val hasWasm = cArchitectureConditionForSourceRoot(kotlinSourceRoot) == null
+        val hasBindings = hasInteropContent()
+        // Every other target's C is linked with assembly that defines what the crate writes in Rust for the rest.
+        if (!hasBindings && !(hasWasm && kotlinPlatform == null && functionsCalledByC.isNotEmpty())) return emptyList()
         val localStemSnake = computeStemSnake(headerContext)
         // The JVM gives each file a class named for it: the actuals of a test file, of an architecture's part of a module
         // or of a feature's must not take the name that the module's own actuals have.
@@ -1733,6 +1800,11 @@ internal class FfiInteropCollector(
         fun file(path: String, kind: CompanionInteropKind, content: String): CompanionInteropFile =
             CompanionInteropFile(relativePath = path, kind = kind, content = content, ffiModuleName = ffiModName)
 
+        val wasmWasiFile = {
+            file("${localStemPascal}WasmWasiActuals.kt", CompanionInteropKind.WasmWasiKotlinActuals, buildWasmWasiActualsKotlinContent(pkgName))
+                .copy(callsFromC = wasiCallsFromC(pkgName))
+        }
+        if (!hasBindings) return listOf(wasmWasiFile())
         return buildList {
             if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.Native) {
                 add(file("$cinteropStemPascal.def", CompanionInteropKind.CInteropDef, buildDefFileContent(cinteropPkg, headerFileName, cinteropStemSnake)))
@@ -1811,7 +1883,7 @@ internal class FfiInteropCollector(
                 }
             }
             if ((kotlinPlatform == null && hasWasm) || kotlinPlatform == FfiKotlinPlatform.WasmWasi) {
-                add(file("${localStemPascal}WasmWasiActuals.kt", CompanionInteropKind.WasmWasiKotlinActuals, buildWasmWasiActualsKotlinContent(pkgName)))
+                add(wasmWasiFile())
             }
         }
     }

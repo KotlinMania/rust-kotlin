@@ -379,6 +379,20 @@ class CrateNativeConditionsTest {
                     fn getpid() -> i32;
                 }
 
+                #[repr(transparent)]
+                pub struct Carry([u64; 2]);
+
+                #[export_name = "demo_0_1_0_sum"]
+                unsafe extern "C" fn sum(r: *mut u64, a: *const u64, c: &Carry, d: &mut Carry, n: usize) -> usize {
+                    d.0[0] = c.0[1];
+                    n
+                }
+
+                #[export_name = "demo_0_1_0_unused"]
+                extern "C" fn unused(a: u64) -> u64 {
+                    a
+                }
+
                 pub fn product(a: u64, b: u64) -> u64 {
                     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
                     {
@@ -401,7 +415,7 @@ class CrateNativeConditionsTest {
             writeFile(KmPath(crateRoot, "include/demo-core/base.h"), "#include <demo_generated/prefix.h>\n#include <stdint.h>\n")
             writeFile(
                 KmPath(crateRoot, "pregenerated/demo_generated/prefix.h"),
-                "#define mul demo_0_1_0_mul\n#define mul_adx demo_0_1_0_mul_adx\n",
+                "#define mul demo_0_1_0_mul\n#define mul_adx demo_0_1_0_mul_adx\n#define sum demo_0_1_0_sum\n",
             )
             writeFile(
                 KmPath(crateRoot, "crypto/mul.c"),
@@ -461,6 +475,26 @@ class CrateNativeConditionsTest {
             val native = onlyFileWith(nativeFolder, "_wrapper.c", "demo_0_1_0_mul_adx(")
             assertTrue("#if $guard\n    return (uint64_t)demo_0_1_0_mul_adx(" in native, native)
             assertTrue("#else\n    (void)a;\n    (void)b;\n    errno = ENOSYS;\n" in native, native)
+
+            // On WebAssembly the crate's C calls back the function that Rust defines for it, and no other.
+            val wasiFolder = KmPath(demoRepo, "src/js/wasm/wasmWasiMain/kotlin/io/github/kotlinmania/demo")
+            val wasi = onlyFileWith(wasiFolder, "WasmWasiActuals.kt", "WasmImport")
+            assertTrue(
+                "@kotlin.wasm.WasmExport(\"demo_0_1_0_sum\")\n" +
+                    "internal fun sumCalledByC(r: Int, a: Int, c: Int, d: Int, n: Int): Int {\n" +
+                    "    val dValue = Carry.typeLayout().readNative(d.toUInt().toLong())\n" +
+                    "    val kmResult = sum(MutPtr(r.toUInt().toLong()), ConstPtr(a.toUInt().toLong()), " +
+                    "Carry.typeLayout().readNative(c.toUInt().toLong()), dValue, n.toUInt().toLong().toULong().toInt())\n" +
+                    "    Carry.typeLayout().writeNative(d.toUInt().toLong(), dValue)\n" +
+                    "    return (kmResult.toLong()).toInt()\n" +
+                    "}" in wasi,
+                wasi,
+            )
+            assertFalse("demo_0_1_0_unused" in wasi, wasi)
+            // A program has only what its Kotlin names, so each call to the C names that function.
+            assertTrue("    withFunctionsCalledByC { wasiDemoMul(a.toLong(), b.toLong()) }.toULong()" in wasi, wasi)
+            val named = readKmFileText(KmPath(wasiFolder, "FunctionsCalledByC.kt"))
+            assertTrue("internal val functionsCalledByC: List<Any> = listOf(::sumCalledByC)" in named, named)
 
             // And the addon, which is built from the crate's sources as well as its bindings.
             val addonFolder = KmPath(demoRepo, "src/js/node-demo")

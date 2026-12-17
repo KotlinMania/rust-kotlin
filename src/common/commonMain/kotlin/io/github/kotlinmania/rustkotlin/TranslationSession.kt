@@ -105,6 +105,9 @@ internal object TranslationSession {
      */
     var crateNativeSymbols: Set<String> = emptySet()
 
+    /** Whether the crate's own C names a symbol, as it does a function of the crate's Rust that it calls. */
+    var isNamedByCrateC: (String) -> Boolean = { false }
+
     /**
      * The C condition under which the Rust being translated names each identifier it does not name everywhere,
      * read when the crate's own C is written into the port. A call to a function that C defines is compiled under

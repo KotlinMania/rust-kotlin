@@ -269,6 +269,7 @@ internal fun runSingleFileCommand(
     val prevRuleRegOverride = TranslationSession.activeRuleRegistryOverride
     val prevCfgProfile = TranslationSession.cfgTargetProfile
     val prevCrateNativeSymbols = TranslationSession.crateNativeSymbols
+    val prevIsNamedByCrateC = TranslationSession.isNamedByCrateC
     val prevCrateNativeNameConditions = TranslationSession.crateNativeNameConditions
     val prevCrateNativeAddonSources = TranslationSession.crateNativeAddonSources
     val prevCrateNativeAddonIncludeDir = TranslationSession.crateNativeAddonIncludeDir
@@ -315,6 +316,7 @@ internal fun runSingleFileCommand(
         TranslationSession.activeRuleRegistryOverride = prevRuleRegOverride
         TranslationSession.cfgTargetProfile = prevCfgProfile
         TranslationSession.crateNativeSymbols = prevCrateNativeSymbols
+        TranslationSession.isNamedByCrateC = prevIsNamedByCrateC
         TranslationSession.crateNativeNameConditions = prevCrateNativeNameConditions
         TranslationSession.crateNativeAddonSources = prevCrateNativeAddonSources
         TranslationSession.crateNativeAddonIncludeDir = prevCrateNativeAddonIncludeDir
@@ -1014,6 +1016,9 @@ private class CliArtifactWriter(
     private val managedNapiBindingGyps = linkedMapOf<String, ManagedNapiBindingGyp>()
     private val writtenKotlinPaths = linkedSetOf<String>()
 
+    /** The WASI binding files written, by path. */
+    private val wasiFiles = linkedMapOf<String, WasiCallsFromC>()
+
     /**
      * Where a written file's imports count: its feature, whether it is a test, and the platform source set it
      * was written to. [sourceSet] is null for the common source sets and for a feature's own source sets.
@@ -1308,6 +1313,7 @@ private class CliArtifactWriter(
                         }
                     }
                     val wroteCompanion = writeOutputFile(companionOutPath, companion.content)
+                    companion.callsFromC?.takeIf { wroteCompanion }?.let { wasiFiles[companionOutPath] = it }
                     // A platform actuals file is written to its own source set, and what it imports is asked there.
                     if (wroteCompanion &&
                         projRoot != null &&
@@ -1362,6 +1368,21 @@ private class CliArtifactWriter(
                 writeForce(ktPath, updated)
             }
         }
+    }
+
+    /** Names the functions that the crate's C calls wherever a WASI binding calls C, in the port at [portRoot]. */
+    fun nameFunctionsCalledByC(portRoot: String) {
+        val (ofFeatures, ofLibrary) = wasiFiles.entries.partition { "/src/features/" in it.key }
+        for ((path, calls) in ofFeatures) {
+            calls.exportedFunctions.forEach { report("note: the crate's C calls $it, which only a program with its feature has: $path") }
+        }
+        val functions = ofLibrary.flatMap { it.value.exportedFunctions }.distinct()
+        if (functions.isEmpty()) return
+        for ((path, calls) in wasiFiles) writeOutputFile(path, calls.content)
+        val packageName = wasiFiles.values.first().packageName
+        val path = "${portRoot.trimEnd('/')}/src/js/wasm/wasmWasiMain/kotlin/${packageName.replace('.', '/')}/FunctionsCalledByC.kt"
+        writeOutputFile(path, renderFunctionsCalledByCFile(packageName, functions))
+        report("functions the crate's C calls [${functions.size}] -> $path")
     }
 
     fun syncProjectMetadata(projectNamespace: String?) {
@@ -1841,6 +1862,7 @@ private fun executeTranslate(
             emptyList()
         }
     TranslationSession.crateNativeSymbols = crateNativeSources.flatMapTo(hashSetOf()) { it.symbolNames }
+    TranslationSession.isNamedByCrateC = { symbol -> crateNativeSources.any { it.namesInC(symbol) } }
     // With the C of more than one crate in hand, a name has no one reading: it is then called wherever it is bound.
     TranslationSession.crateNativeNameConditions =
         crateNativeSources.singleOrNull { it.isWritable }?.nameConditions.orEmpty()
@@ -3234,6 +3256,7 @@ private fun executeTranslate(
         }
     }
 
+    if (batchOutputRoot != null && !parsed.dryRun && !parsed.toStdout) artifactWriter.nameFunctionsCalledByC(batchOutputRoot)
     if (batchFailures.isEmpty() && isBatchOutput && !parsed.dryRun && !parsed.toStdout) {
         artifactWriter.removeSupersededSplitOutputs(listKtFilesInDir, deleteKt)
     }
