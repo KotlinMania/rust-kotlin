@@ -639,6 +639,7 @@ private class BlockEmissionScope(
         lines: MutableList<String>,
         closeBraceTrivia: String,
         trailingInjectedLines: List<String>,
+        discardLastStmtValue: Boolean = false,
     ) {
         val prevBorrowedPlaceLocals = emitter.currentBorrowedPlaceLocals
         val prevAddressableLocals = emitter.currentAddressableLocals
@@ -687,6 +688,7 @@ private class BlockEmissionScope(
                 blockEntryExpectedKind = blockEntryExpectedKind,
                 blockEntryTailExpectsUnitResultOk = blockEntryTailExpectsUnitResultOk,
                 blockEntryExpectedParseTarget = blockEntryExpectedParseTarget,
+                discardLastStmtValue = discardLastStmtValue,
             )
             if (closeBraceTrivia.isNotBlank()) lines += closeBraceTrivia.trimEnd('\n')
             lines.addAll(trailingInjectedLines)
@@ -774,6 +776,7 @@ private class BlockEmissionScope(
         blockEntryExpectedKind: NumericKind?,
         blockEntryTailExpectsUnitResultOk: Boolean,
         blockEntryExpectedParseTarget: String? = null,
+        discardLastStmtValue: Boolean = false,
     ) {
         var idx = startIdx
         while (idx < endIdx) {
@@ -840,6 +843,7 @@ private class BlockEmissionScope(
                         localTypeImpls = localBlockImpls,
                         localSignatures = localBlockSignatures,
                         remainingStmts = if (idx + 1 < endIdx) stmts.subList(idx + 1, endIdx) else emptyList(),
+                        discardValue = discardLastStmtValue && isLastExec,
                     )
                 } finally {
                     emitter.currentHeldArrays = outerHeldArrays
@@ -1160,6 +1164,7 @@ internal fun KotlinJ2KEmitter.renderBlock(
     leadingInjectedLines: List<String> = emptyList(),
     trailingInjectedLines: List<String> = emptyList(),
     allowExpressionBody: Boolean = false,
+    discardLastStmtValue: Boolean = false,
 ): String {
     val stmts = deduplicateComplementaryCfgStmts(block.stmts)
     val innerIndent = "$indent    "
@@ -1179,6 +1184,7 @@ internal fun KotlinJ2KEmitter.renderBlock(
         lines = lines,
         closeBraceTrivia = closeBraceTrivia,
         trailingInjectedLines = trailingInjectedLines,
+        discardLastStmtValue = discardLastStmtValue,
     )
 
     if (lines.isEmpty()) return "{}"
@@ -1476,7 +1482,7 @@ internal fun KotlinJ2KEmitter.isStdlibResultArmPat(pat: Pat, variant: String): B
     return elems.size == 1 && !isDiscriminatingSubpattern(elems[0])
 }
 
-private fun unwrapDiscardedStmtTarget(expr: Expr): Expr {
+internal fun unwrapDiscardedStmtTarget(expr: Expr): Expr {
     var cur = expr
     while (true) {
         cur =
@@ -1501,6 +1507,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
     localTypeImpls: Map<String, List<Item.Impl>> = emptyMap(),
     localSignatures: MutableMap<String, Int> = linkedMapOf(),
     remainingStmts: List<Stmt> = emptyList(),
+    discardValue: Boolean = false,
 ): String {
     val triviaPrefix = renderLeadingTriviaForSpan(stmt.nonDrainingSpan(), indent)
     val runtimeCfgGuard = if (!isTailReturn) extractRuntimePointerWidthCfgGuard(stmt, registerImport = false) else null
@@ -1536,7 +1543,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                     }
                     val prevDirectStmtExpr = currentDirectStmtExpr
                     currentDirectStmtExpr =
-                        if (hasSemi || !isLastExecutableStmt || currentEnclosingReturnRenderedType == "Unit") {
+                        if (hasSemi || !isLastExecutableStmt || discardValue || currentEnclosingReturnRenderedType == "Unit") {
                             unwrapDiscardedStmtTarget(expr)
                         } else {
                             null

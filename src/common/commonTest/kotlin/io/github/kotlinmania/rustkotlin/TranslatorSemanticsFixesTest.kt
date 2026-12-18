@@ -2033,4 +2033,37 @@ class TranslatorSemanticsFixesTest {
         assertFalse("val b = matchVal" in kt, kt)
         assertFalse("val (v) = matchVal" in kt, kt)
     }
+
+    @Test
+    fun discardedMatchInsideIfOrLoopArmEmitsEmptyBraces() {
+        val rust =
+            """
+            pub enum Status<T> { Complete(T), Partial }
+            pub fn run_step(flag: bool, opt: Option<u8>, st: Status<()>) -> Option<u8> {
+                if flag {
+                    match st {
+                        Status::Complete(v) => v,
+                        Status::Partial => return None,
+                    }
+                }
+                loop {
+                    match opt {
+                        Some(13) => {
+                            let _ = flag;
+                            match opt {
+                                Some(10) => 10,
+                                _ => return None,
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                Some(1)
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "is Status.Complete -> {}")
+        assertContains(kt, "10u.toUByte() -> {}")
+        assertFalse("val (v) = matchVal" in kt, kt)
+    }
 }

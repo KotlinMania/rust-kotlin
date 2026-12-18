@@ -964,7 +964,7 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                 }
                 val body =
                     try {
-                        renderBlock(expr.body, "$indent    ", selfTypeName)
+                        renderBlock(expr.body, "$indent    ", selfTypeName, discardLastStmtValue = true)
                     } finally {
                         currentLoopBreakLabel = prevLoopLabel
                         currentLabeledLoopValueBreakLabels = prevLabeledValueLabels
@@ -978,13 +978,13 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                 currentLabeledLoopBreakLabels = currentLabeledLoopBreakLabels + (rustLabel to ktWhileLabel)
                 val body =
                     try {
-                        renderBlock(expr.body, indent, selfTypeName)
+                        renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
                     } finally {
                         currentLabeledLoopBreakLabels = prevLabeledBreakLabels
                     }
                 "$ktWhileLabel@ while (true) $body"
             } else {
-                val body = renderBlock(expr.body, indent, selfTypeName)
+                val body = renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
                 "while (true) $body"
             }
         }

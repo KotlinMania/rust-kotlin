@@ -1928,9 +1928,11 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
                     indent = indent,
                     selfTypeName = selfTypeName,
                     leadingInjectedLines = bindingLines,
+                    discardLastStmtValue = expr.elseBranch == null || (currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr),
                 )
             }
-        val elseSuffix = renderElseBranchSuffix(expr, indent, selfTypeName)
+        val isDiscardedIf = expr.elseBranch == null || (currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr)
+        val elseSuffix = renderElseBranchSuffix(expr, indent, selfTypeName, discardLastStmtValue = isDiscardedIf)
         return "if ($patHeader) $thenBlock$elseSuffix"
     }
     val savedParseTargetBeforeIf = currentExpectedParseTargetType
@@ -1976,9 +1978,10 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         if (nullChecked != null && !nullChecked.second) {
             currentSmartCastNonNullLocals = postCondSmartCast + nullChecked.first
         }
+        val isDiscardedIf = expr.elseBranch == null || (currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr)
         val thenText =
             try {
-                renderBlock(expr.thenBranch, indent, selfTypeName)
+                renderBlock(expr.thenBranch, indent, selfTypeName, discardLastStmtValue = isDiscardedIf)
             } finally {
                 currentSmartCastNonNullLocals = postCondSmartCast
             }
@@ -1987,7 +1990,7 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         }
         val elseSuffix =
             try {
-                renderElseBranchSuffix(expr, indent, selfTypeName)
+                renderElseBranchSuffix(expr, indent, selfTypeName, discardLastStmtValue = isDiscardedIf)
             } finally {
                 currentSmartCastNonNullLocals =
                     if (nullChecked != null && nullChecked.second && expr.elseBranch == null && blockAlwaysDiverges(expr.thenBranch)) {
@@ -2432,13 +2435,26 @@ internal fun KotlinJ2KEmitter.unwrapTransparentPat(pat: Pat): Pat =
         else -> pat
     }
 
-internal fun KotlinJ2KEmitter.renderElseBranchSuffix(expr: Expr.If, indent: String, selfTypeName: String?): String =
+internal fun KotlinJ2KEmitter.renderElseBranchSuffix(
+    expr: Expr.If,
+    indent: String,
+    selfTypeName: String?,
+    discardLastStmtValue: Boolean = false,
+): String =
     when (val elseBr = expr.elseBranch) {
         null -> ""
         else ->
             when (val elseTarget = elseBr.expr) {
-                is Expr.BlockExpr -> " else ${renderBlock(elseTarget.block, indent, selfTypeName)}"
-                is Expr.If -> " else ${renderExprIf(elseTarget, indent, selfTypeName)}"
+                is Expr.BlockExpr -> " else ${renderBlock(elseTarget.block, indent, selfTypeName, discardLastStmtValue = discardLastStmtValue)}"
+                is Expr.If -> {
+                    val prevDirect = currentDirectStmtExpr
+                    if (discardLastStmtValue) currentDirectStmtExpr = elseTarget
+                    try {
+                        " else ${renderExprIf(elseTarget, indent, selfTypeName)}"
+                    } finally {
+                        currentDirectStmtExpr = prevDirect
+                    }
+                }
                 else -> {
                     val rendered = renderExpr(elseTarget, indent, selfTypeName)
                     val coerced =
@@ -2504,6 +2520,7 @@ internal fun KotlinJ2KEmitter.renderExprWhile(expr: Expr.While, indent: String, 
                     indent = indent,
                     selfTypeName = selfTypeName,
                     leadingInjectedLines = bindingLines,
+                    discardLastStmtValue = true,
                 )
             }
         return "while ($patHeader) $bodyBlock"
@@ -2512,7 +2529,7 @@ internal fun KotlinJ2KEmitter.renderExprWhile(expr: Expr.While, indent: String, 
     val prevSmart = currentSmartCastNonNullLocals
     val bodyText =
         try {
-            renderBlock(expr.body, indent, selfTypeName)
+            renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
         } finally {
             currentSmartCastNonNullLocals = prevSmart
         }
@@ -2844,7 +2861,7 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                     val ktPatLocal = rustValueIdentToKotlin(rawEnumValIdent)
                     currentTypedLocals = currentTypedLocals + (ktPatLocal to elemRenderedTy) + (slotAccess to elemRenderedTy)
                 }
-                val bodyText = renderBlock(expr.body, indent, selfTypeName)
+                val bodyText = renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
                 val indices = part?.indices ?: indicesOf(mutEnumTargetExpr, safeIter, selfTypeName)
                 if (Regex("\\b${Regex.escape(idxVar)}\\b") !in bodyText) {
                     "for ($at in $indices) $bodyText"
@@ -2888,7 +2905,7 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                     val valRendered = renderTypedNumericInitializer(singleAssign.right, elemKind, "$indent    ", selfTypeName)
                     "for ($idxVar in $indices) {\n$indent    $slotAccess = $valRendered\n$indent}"
                 } else {
-                    val bodyText = renderBlock(expr.body, indent, selfTypeName)
+                    val bodyText = renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
                     "for ($idxVar in $indices) $bodyText"
                 }
             } finally {
@@ -3134,12 +3151,12 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
             if (bindings.isEmpty()) {
                 activeIgnoredForLoopDepth += 1
                 try {
-                    renderBlock(expr.body, indent, selfTypeName)
+                    renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
                 } finally {
                     activeIgnoredForLoopDepth -= 1
                 }
             } else {
-                renderBlock(expr.body, indent, selfTypeName)
+                renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
             }
         val effectiveLoopHeader =
             if (bindings.size > 1) {
@@ -4267,6 +4284,7 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
                 wrapBodyBeforeInArm,
                 trailingLines = trailingLines,
                 finallyWritebackLines = finallyWritebackLines,
+                discardValue = discardPureArmBody,
             )
         "$triviaPrefix$indent$patCond -> $renderedBody"
     }
@@ -4359,6 +4377,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                     selfTypeName,
                     wrapBodyBeforeInArm = false,
                     finallyWritebackLines = finallyWritebackLines,
+                    discardValue = discardPureArmBody,
                 )
             }
 
@@ -4393,6 +4412,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
     wrapBodyBeforeInArm: Boolean,
     trailingLines: List<String> = emptyList(),
     finallyWritebackLines: List<String> = emptyList(),
+    discardValue: Boolean = false,
 ): String {
     if (bindings.isNotEmpty() || trailingLines.isNotEmpty() || finallyWritebackLines.isNotEmpty()) {
         val savedTailOk = currentTailExpectsUnitResultOk
@@ -4416,6 +4436,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
                             isTailReturn = false,
                             isLastExecutableStmt = isTailStmt,
                             localSignatures = localSigs,
+                            discardValue = discardValue && isTailStmt,
                         )
                     } finally {
                         currentTailExpectsUnitResultOk = savedTailOk
@@ -4461,9 +4482,16 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
         return "{\n${blockLines.joinToString("\n")}\n$indent}"
     }
     if (bodyExpr is Expr.BlockExpr) {
-        return renderBlock(bodyExpr.block, indent, selfTypeName)
+        return renderBlock(bodyExpr.block, indent, selfTypeName, discardLastStmtValue = discardValue)
     }
-    val rawRendered = renderExpr(bodyExpr, indent, selfTypeName)
+    val prevDirectStmtExpr = currentDirectStmtExpr
+    if (discardValue) currentDirectStmtExpr = unwrapDiscardedStmtTarget(bodyExpr)
+    val rawRendered =
+        try {
+            renderExpr(bodyExpr, indent, selfTypeName)
+        } finally {
+            currentDirectStmtExpr = prevDirectStmtExpr
+        }
     val isJumpExpr = bodyExpr is Expr.Return || bodyExpr is Expr.Break || bodyExpr is Expr.Continue
     val rendered =
         if (currentTailExpectsUnitResultOk && !isJumpExpr) {
