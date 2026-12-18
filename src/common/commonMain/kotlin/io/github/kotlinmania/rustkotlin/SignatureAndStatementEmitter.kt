@@ -6104,13 +6104,43 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
             null
         }
     var jvmNamePrefix = ""
+    val jvmOverloadDisambiguatorParams = mutableListOf<String>()
     if (seenCount > 0 && kotlinOverloadKey != null && (scopeSignatures[kotlinOverloadKey] ?: 0) == 0) {
         scopeSignatures[sigKey] = seenCount + 1
         scopeSignatures[kotlinOverloadKey] = 1
-        val recvBase = receiverKey.removeSuffix(".").substringAfterLast('.').filter { it.isLetterOrDigit() }
-        val fnClean = effectiveFnName.removeSurrounding("`")
-        val fnCap = fnClean.replaceFirstChar { it.uppercase() }
-        jvmNamePrefix = "@kotlin.jvm.JvmName(\"${recvBase}${fnCap}Overload${seenCount + 1}\") "
+        if (allowsOptionalJvmAnnotations(headerContext)) {
+            val recvBase = receiverKey.removeSuffix(".").substringAfterLast('.').filter { it.isLetterOrDigit() }
+            val fnClean = effectiveFnName.removeSurrounding("`")
+            val fnCap = fnClean.replaceFirstChar { it.uppercase() }
+            jvmNamePrefix = "@kotlin.jvm.JvmName(\"${recvBase}${fnCap}Overload${seenCount + 1}\") "
+        } else {
+            val existingParamNames =
+                params.mapTo(hashSetOf()) { param ->
+                    param
+                        .trimStart()
+                        .removePrefix("vararg ")
+                        .substringBefore(':')
+                        .substringBefore('=')
+                        .trim()
+                }
+            val disambiguatedParamKeys = paramTypeSignatureKeys.toMutableList()
+            var suffixIdx = seenCount + 1
+            do {
+                while ("overload$suffixIdx" in existingParamNames) {
+                    suffixIdx += 1
+                }
+                val paramName = "overload$suffixIdx"
+                existingParamNames += paramName
+                jvmOverloadDisambiguatorParams += "$paramName: Unit = Unit"
+                disambiguatedParamKeys += "Unit"
+                suffixIdx += 1
+                val candidateKey = "$receiverKey$effectiveFnName(${disambiguatedParamKeys.joinToString(",")})"
+                if ((scopeSignatures[candidateKey] ?: 0) == 0) {
+                    scopeSignatures[candidateKey] = 1
+                    break
+                }
+            } while (true)
+        }
     } else {
         scopeSignatures[sigKey] = seenCount + 1
         if (kotlinOverloadKey != null && seenCount == 0) {
@@ -6564,6 +6594,7 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
     val selfBaseForOp = selfTypeName?.simpleKotlinTypeName()
     val operatorPrefix =
         if (hasReceiver &&
+            jvmOverloadDisambiguatorParams.isEmpty() &&
             (
                 (effectiveFnName == "compareTo" && renderedReturnType == "Int" && params.size == 1) ||
                     (effectiveFnName == "not" && params.isEmpty() && selfBaseForOp != "Boolean") ||
@@ -6581,7 +6612,7 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
             ""
         }
     val typeParamsPart = if (effectiveTypeParamsStr.isNotEmpty()) "$effectiveTypeParamsStr " else ""
-    val finalParams =
+    val finalParamsWithLayouts =
         if (!effectiveOpenPrefix.contains("override") && layoutParamDefaults.isNotEmpty()) {
             if ("NativeHandleTypeLayout()" in layoutParamDefaults.values) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
@@ -6594,6 +6625,12 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
             }
         } else {
             params
+        }
+    val finalParams =
+        if (jvmOverloadDisambiguatorParams.isEmpty()) {
+            finalParamsWithLayouts
+        } else {
+            finalParamsWithLayouts + jvmOverloadDisambiguatorParams
         }
     val infixPrefix =
         if (hasReceiver &&
@@ -6608,7 +6645,7 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
             ""
         }
     val paramForwardArgs =
-        finalParams.map { param ->
+        finalParamsWithLayouts.map { param ->
             val trimmed = param.trimStart()
             val isVararg = trimmed.startsWith("vararg ")
             val cleanName =
@@ -6640,6 +6677,43 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
         typeParamNames = typeParamNames,
         renderedReturnType = renderedReturnType,
     )
+}
+
+internal fun allowsOptionalJvmAnnotations(headerContext: FileHeaderContext): Boolean {
+    val outputPath = headerContext.kotlinOutputPath ?: return true
+    val normalized = outputPath.replace('\\', '/')
+    val beforeKotlin = normalized.substringBeforeLast("/kotlin/", missingDelimiterValue = "")
+    if (beforeKotlin.isEmpty()) return true
+    val leafSourceSet = beforeKotlin.substringAfterLast('/')
+    if (
+        leafSourceSet in
+        setOf(
+            "commonMain",
+            "commonTest",
+            "portableMain",
+            "portableTest",
+            "jvmMain",
+            "jvmTest",
+            "androidMain",
+            "androidHostTest",
+            "androidDeviceTest",
+        )
+    ) {
+        return true
+    }
+    if (beforeKotlin.startsWith("src/targets/") || "/src/targets/" in beforeKotlin) return false
+    if (beforeKotlin.startsWith("ffi/") || "/ffi/" in beforeKotlin) {
+        return leafSourceSet.endsWith("JvmMain") ||
+            leafSourceSet.endsWith("JvmTest") ||
+            leafSourceSet.endsWith("AndroidMain") ||
+            leafSourceSet.endsWith("AndroidTest")
+    }
+    if (beforeKotlin.startsWith("targets/") || "/targets/" in beforeKotlin) {
+        return leafSourceSet.startsWith("jvm") ||
+            leafSourceSet.startsWith("androidMain") ||
+            leafSourceSet.startsWith("androidHost")
+    }
+    return true
 }
 
 internal fun KotlinJ2KEmitter.collectBodyReifiedTypeParams(

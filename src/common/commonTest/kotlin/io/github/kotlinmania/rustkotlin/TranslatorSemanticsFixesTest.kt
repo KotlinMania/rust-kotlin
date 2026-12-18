@@ -1501,4 +1501,55 @@ class TranslatorSemanticsFixesTest {
         assertContains(constCfg, "if (Usize.BITS == 64u) {\n        check(x == 6u)\n    }")
         assertContains(constCfg, "return if (Usize.BITS == 64u) {")
     }
+
+    @Test
+    fun genericReceiverOverloadsAvoidJvmNameInNonCommonTargetsAndKeepJvmNameInCommon() {
+        val gcmRs =
+            """
+            pub struct Context<K>(pub K);
+            pub struct KeyA;
+            pub struct KeyB;
+
+            impl Context<KeyA> {
+                pub fn inner(&mut self) -> u32 {
+                    1
+                }
+            }
+
+            impl Context<KeyB> {
+                pub fn inner(&mut self) -> u32 {
+                    2
+                }
+            }
+            """.trimIndent()
+        val x8664Kt =
+            renderSingleKotlinFile(
+                source = gcmRs,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.demo.gcm",
+                        projectNamespace = "io.github.kotlinmania.demo",
+                        kotlinOutputPath = "/repo/src/targets/x86_64/x86_64Main/kotlin/io/github/kotlinmania/demo/gcm/GcmX8664.kt",
+                        portLintSourcePath = "gcm.rs",
+                        isBatchCrateOutput = true,
+                    ),
+            ).text
+        assertFalse("JvmName" in x8664Kt, x8664Kt)
+        assertContains(x8664Kt, "public fun Context<KeyB>.inner(overload2: Unit = Unit): UInt = 2u")
+
+        val commonKt =
+            renderSingleKotlinFile(
+                source = gcmRs,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.demo.gcm",
+                        projectNamespace = "io.github.kotlinmania.demo",
+                        kotlinOutputPath = "/repo/src/common/commonMain/kotlin/io/github/kotlinmania/demo/gcm/Gcm.kt",
+                        portLintSourcePath = "gcm.rs",
+                        isBatchCrateOutput = true,
+                    ),
+            ).text
+        assertContains(commonKt, "@kotlin.jvm.JvmName(\"ContextInnerOverload2\")")
+        assertContains(commonKt, "public fun Context<KeyB>.inner(): UInt = 2u")
+    }
 }

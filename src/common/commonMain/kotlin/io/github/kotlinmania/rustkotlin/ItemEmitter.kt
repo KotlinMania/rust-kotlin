@@ -1778,9 +1778,13 @@ private abstract class NominalTypeDeclarationEmitter(
         val hasGetConflict = effectiveFVis == "public " && "get$capName" in instanceMethods
         val hasSetConflict = effectiveFVis == "public " && "set$capName" in instanceMethods && !isConcreteGen
         val jvmAccessorAnnotations =
-            buildString {
-                if (hasGetConflict) append("@get:kotlin.jvm.JvmName(\"${fName}Field\") ")
-                if (hasSetConflict) append("@set:kotlin.jvm.JvmName(\"assign${capName}Field\") ")
+            if (allowsOptionalJvmAnnotations(emitter.headerContext)) {
+                buildString {
+                    if (hasGetConflict) append("@get:kotlin.jvm.JvmName(\"${fName}Field\") ")
+                    if (hasSetConflict) append("@set:kotlin.jvm.JvmName(\"assign${capName}Field\") ")
+                }
+            } else {
+                ""
             }
         ctorParams += "$docPrefix$jvmAccessorAnnotations$effectiveFVis" + "var $fName: $fType$defaultSuffix"
         if (recordBodyPropertyAndNameType) {
