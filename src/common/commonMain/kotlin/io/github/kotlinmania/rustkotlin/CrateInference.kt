@@ -329,13 +329,19 @@ internal class CompiledCrate(
         val own = possible.filter { (module, _) -> index.fileModule(module) == translated }
         own.ifEmpty { possible }.minByOrNull { (_, all) -> all.size }?.let { return it.first }
         // What was rewritten of the file reads otherwise than in the crate: it is the module that alone has the most of what is left.
+        val candidates = if (translated != null) heads.filter { (module, _) -> index.fileModule(module) == translated } else heads
         val alone =
             declared.mapNotNull { head ->
-                heads
+                candidates
                     .filter { (_, all) -> head in all }
                     .map { it.first }
                     .distinct()
                     .singleOrNull()
+                    ?: heads
+                        .filter { (_, all) -> head in all }
+                        .map { it.first }
+                        .distinct()
+                        .singleOrNull()
             }
         val counts = alone.groupingBy { it }.eachCount()
         val most = counts.values.maxOrNull() ?: return null

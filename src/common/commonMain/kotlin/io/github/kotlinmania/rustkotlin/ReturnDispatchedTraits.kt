@@ -299,19 +299,33 @@ internal class ReturnDispatchedTraits(
             }
 
             override fun foldItem(i: Item): Item =
-                if (i is Item.Use) i.copy(tree = withoutTraitNames(i.tree) ?: emptyUse()) else super.foldItem(i)
+                if (i is Item.Use) {
+                    val next = withoutTraitNames(i.tree)
+                    if (next === i.tree) i else i.copy(tree = next ?: emptyUse())
+                } else {
+                    super.foldItem(i)
+                }
 
             private fun withoutTraitNames(tree: UseTree): UseTree? =
                 when (tree) {
-                    is UseTree.Path -> tree.tree?.let(::withoutTraitNames)?.let { tree.copy(tree = it) }
+                    is UseTree.Path -> {
+                        val child = tree.tree ?: return tree
+                        val next = withoutTraitNames(child) ?: return null
+                        if (next === child) tree else tree.copy(tree = next)
+                    }
                     is UseTree.Name -> tree.takeIf { name -> traits.none { it.name == name.ident.cleanIdent() } }
                     is UseTree.Group -> {
-                        val items = UseTreeList()
-                        tree.items
-                            .toList()
-                            .mapNotNull(::withoutTraitNames)
-                            .forEach { items.push(it) { Comma.default() } }
-                        if (items.isEmpty()) null else tree.copy(items = items)
+                        val orig = tree.items.toList()
+                        val kept = orig.mapNotNull(::withoutTraitNames)
+                        if (kept.size == orig.size && kept.zip(orig).all { (a, b) -> a === b }) {
+                            tree
+                        } else if (kept.isEmpty()) {
+                            null
+                        } else {
+                            val items = UseTreeList()
+                            kept.forEach { items.push(it) { Comma.default() } }
+                            tree.copy(items = items)
+                        }
                     }
                     else -> tree
                 }

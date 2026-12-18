@@ -1368,16 +1368,70 @@ class TranslatorSemanticsFixesTest {
             edition = "2021"
             """.trimIndent() + "\n",
         )
-        writeFile(KmPath(repo, "tmp/demo/src/lib.rs"), "pub mod ops;\npub mod array_map;\npub mod const_cfg;\npub mod montgomery;\npub mod suite_ops;\n")
+        writeFile(
+            KmPath(repo, "tmp/demo/src/lib.rs"),
+            "pub mod ops;\npub mod array_map;\npub mod const_cfg;\npub mod cpu;\npub mod montgomery;\npub mod suite_ops;\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/src/cpu.rs"),
+            """
+            pub(crate) trait GetFeature<T> {
+                fn get_feature(&self) -> Option<T>;
+            }
+            pub struct Sse;
+            pub struct Neon;
+            pub struct Features;
+            impl GetFeature<Sse> for Features {
+                fn get_feature(&self) -> Option<Sse> { None }
+            }
+            impl GetFeature<Neon> for Features {
+                fn get_feature(&self) -> Option<Neon> { None }
+            }
+            """.trimIndent() + "\n",
+        )
         writeFile(KmPath(repo, "tmp/demo/src/ops.rs"), "pub struct T;\n")
         writeFile(KmPath(repo, "tmp/demo/src/montgomery.rs"), "pub enum R {}\n")
         writeFile(
             KmPath(repo, "tmp/demo/src/suite_ops.rs"),
-            "use crate::montgomery::*;\npub mod p256;\npub struct Elem<E>(pub E);\n",
+            """
+            use crate::montgomery::*;
+            pub mod elem;
+            pub mod p256;
+            pub mod p384;
+            pub enum Q {}
+            type PublicElem<E> = elem::PublicElem<Q, E>;
+            """.trimIndent() + "\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/src/suite_ops/elem.rs"),
+            """
+            pub struct PublicElem<M, E>(pub core::marker::PhantomData<(M, E)>);
+            impl<M, E> PublicElem<M, E> {
+                pub fn from_hex(_hex: &str) -> Self { Self(core::marker::PhantomData) }
+            }
+            """.trimIndent() + "\n",
         )
         writeFile(
             KmPath(repo, "tmp/demo/src/suite_ops/p256.rs"),
-            "use super::*;\npub fn id(x: Elem<R>) -> Elem<R> { x }\n",
+            """
+            use super::{elem::*, *,};
+            #[cfg(test)]
+            pub(super) static GENERATOR: (PublicElem<R>, PublicElem<R>) = (
+                PublicElem::from_hex("11"),
+                PublicElem::from_hex("22"),
+            );
+            pub fn id(x: PublicElem<R>) -> PublicElem<R> { x }
+            """.trimIndent() + "\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/src/suite_ops/p384.rs"),
+            """
+            use super::{elem::*, *,};
+            pub(super) static GENERATOR: (PublicElem<R>, PublicElem<R>) = (
+                PublicElem::from_hex("33"),
+                PublicElem::from_hex("44"),
+            );
+            """.trimIndent() + "\n",
         )
         writeFile(
             KmPath(repo, "tmp/demo/src/array_map.rs"),
@@ -1439,6 +1493,9 @@ class TranslatorSemanticsFixesTest {
         assertContains(arrayMap, "sizeOf<Usize>(typeLayoutT = PrimitiveLayouts.USIZE)")
         val p256 = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/suiteops/p256/P256.kt"))
         assertContains(p256, "import io.github.kotlinmania.demo.montgomery.R")
+        val p256InlineTests =
+            readKmFileText(KmPath(repo, "src/common/commonTest/kotlin/io/github/kotlinmania/demo/suiteops/p256/P256InlineTests.kt"))
+        assertContains(p256InlineTests, "import io.github.kotlinmania.demo.montgomery.R")
         val constCfg = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/constcfg/ConstCfg.kt"))
         assertContains(constCfg, "public val B: UInt =\n    if (true) {")
         assertContains(constCfg, "if (Usize.BITS == 64u) {\n        check(x == 6u)\n    }")
