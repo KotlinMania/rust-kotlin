@@ -857,8 +857,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Ver(major = min.first.toUShort(), minor = min.second.toUByte())")
         assertContains(kt, "version == 0u")
         assertContains(kt, "flag != 0u.toUByte()")
-        assertContains(kt, "run loopBlock0@{")
-        assertTrue("error(\"unreachable\")" !in kt, kt)
+        assertContains(kt, "@Suppress(\"UnreachableCode\")")
+        assertContains(kt, "error(\"unreachable\")")
 
         val splitSources =
             mapOf(

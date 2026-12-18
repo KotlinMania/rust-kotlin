@@ -1691,7 +1691,9 @@ private class ExprTypeInferenceEngine(
                     owner == "mem" && method == "take" && expr.args.size == 1 -> {
                         val arg0 = emitter.unwrapParenOrGroupExpr(expr.args.toList()[0])
                         val innerArg = if (arg0 is Expr.Reference) arg0.expr else arg0
-                        emitter.inferExprRenderedType(innerArg, selfTypeName)?.let { return it }
+                        emitter.inferExprRenderedType(innerArg, selfTypeName)?.let { raw ->
+                            return mutableReferencePointeeType(raw) ?: raw
+                        }
                     }
                     resolvedOwner == "NonNull" && (method == "new" || method == "new_unchecked" || method == "dangling") -> {
                         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.nonnull.NonNull")

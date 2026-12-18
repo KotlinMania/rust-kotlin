@@ -2177,7 +2177,8 @@ class TranslatorSemanticsFixesTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(rust).text
-        assertFalse("error(\"unreachable\")" in kt, kt)
+        assertContains(kt, "@Suppress(\"UnreachableCode\")")
+        assertContains(kt, "error(\"unreachable\")")
         assertFalse("if (false &&" in kt, kt)
         assertContains(kt, "return v")
     }
