@@ -23,15 +23,15 @@ stdlibPreludeReexportModules: "__private export prelude v1 rust_2015 rust_2018 r
 # Marker and auto-traits erased from Kotlin generic parameter bounds.
 ignoredTraitBounds:
   - "Sized MetaSized PointeeSized Unsize CoerceUnsized DispatchFromDyn"
-  - "Send Sync Unpin UnwindSafe RefUnwindSafe TrivialDrop Destruct Hasher Tuple"
+  - "Send Sync Unpin UnwindSafe RefUnwindSafe TrivialDrop Destruct Hasher Tuple Copy"
 
 fmtTraitNames: "Debug Display Octal LowerHex UpperHex Binary LowerExp UpperExp Pointer"
 
 # Additional stdlib traits (combined with `fmtTraitNames`) treated as implicit supertraits.
 rustStdImplicitSupertraitsExtra:
-  - "Clone Copy Default PartialEq Eq PartialOrd Ord Hash Drop"
+  - "Clone Copy Default PartialEq Eq PartialOrd Ord Hash Drop Borrow"
   - "Send Sync Unpin UnwindSafe RefUnwindSafe"
-  - "Iterator ExactSizeIterator DoubleEndedIterator FusedIterator FromIterator IntoIterator Extend"
+  - "Iterator ExactSizeIterator DoubleEndedIterator FusedIterator FromIterator IntoIterator"
   - "Index IndexMut Deref DerefMut From TryFrom Into TryInto FromStr"
 
 stdlibTraitSubmodules: "error fmt cmp hash ops convert iter borrow marker panic any clone default"
@@ -40,11 +40,11 @@ stdlibExplicitSupertraitsExtra: "Error Borrow"
 # Stdlib symbols (in addition to `rustStdImplicitSupertraits`) omitted from Kotlin `import` statements.
 stdlibErasedOrBuiltinImportsExtra:
   - "Hasher Formatter DebugStruct DebugTuple DebugList DebugSet DebugMap"
-  - "ManuallyDrop needs_drop PhantomData ThreadId Rc Arc VecDeque None Some Ok Err TypeId"
+  - "Cow Rc Arc VecDeque None Some"
 
-knownSelfParameterizedTraits: "Parse ParseQuote Read Write"
+knownSelfParameterizedTraits: "Parse ParseQuote Read BufRead Write Try TrivialClone AllocatorClone"
 kotlinCollectionInterfaces: "List MutableList Map MutableMap Set MutableSet ArrayDeque"
-mutatingVecMethods: "push pop clear insert remove truncate retain extend extend_from_slice append drain swap_remove"
+mutatingVecMethods: "push pop clear insert remove truncate retain extend extend_from_slice append drain swap_remove get_mut resize fill iter_mut first_mut last_mut as_mut_slice as_mut_ptr"
 
 knownOptionReturningMethods:
   - "take pop pop_front removeFirstOrNull removeLastOrNull next next_back"
@@ -54,13 +54,14 @@ knownOptionReturningMethods:
   - "checked_rem checked_neg checked_shl checked_shr checked_pow checked_abs"
   - "checked_ilog checked_ilog2 checked_ilog10 checked_next_multiple_of checked_next_power_of_two"
   - "strip_prefix strip_suffix split_once rsplit_once get_key_value as_ascii checked_signed_diff"
+  - "as_array as_mut_array split_first_chunk split_first_chunk_mut split_last_chunk split_last_chunk_mut"
 
 kotlinJvmValueTypes: "Boolean Byte Short Int Long Float Double Char UByte UShort UInt ULong"
 
 kotlinStdlibShadowedImportsExtra:
-  - "String Unit Nothing Any Result Iterator Iterable Comparable"
+  - "String Unit Nothing Any Iterator Iterable Comparable"
   - "List MutableList Map MutableMap Set MutableSet Pair Triple"
-  - "Vec Box HashMap BTreeMap HashSet BTreeSet"
+  - "Box HashMap HashSet"
 
 forwardDeserializeKeys:
   - "bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string"
@@ -135,7 +136,7 @@ synPunctTokens:
 # ==============================================================================
 
 sizedTypePropertyNames: "SIZE ALIGN ALIGNMENT IS_ZST LAYOUT MAX_SLICE_LEN"
-allocSingleDefaultGlobalTypes: "Box Vec Arc Rc RawVec VecDeque LinkedList BinaryHeap BTreeSet BoxedArrayIntoIter"
+allocSingleDefaultGlobalTypes: "Box Vec Arc Rc RawVec VecDeque LinkedList BinaryHeap BoxedArrayIntoIter"
 allocIntoIterModuleHints: "vec binary_heap linked_list vec_deque btree boxed alloc"
 
 stdlibConstPtrFirstArgCalls:
@@ -243,16 +244,16 @@ atomicSpecs:
     numericKind: I128
   - owner: AtomicUsize
     rawPrim: usize
-    ktValueType: Int
-    numericKind: I32
+    ktValueType: Usize
+    numericKind: USIZE
     alignType: Align8
-    storageType: Int
+    storageType: Usize
   - owner: AtomicIsize
     rawPrim: isize
-    ktValueType: Int
-    numericKind: I32
+    ktValueType: Isize
+    numericKind: ISIZE
     alignType: Align8
-    storageType: Int
+    storageType: Isize
   - owner: AtomicPtr
     ktValueType: MutPtr
     alignType: Align8
@@ -273,8 +274,24 @@ scannerScalarDescriptors:
   - { kind: U64, kotlinType: ULong, defaultExpr: "0uL", arrayType: ULongArray, size: 8, align: 8 }
   - { kind: I128, kotlinType: I128, defaultExpr: "I128()", size: 16, align: 16 }
   - { kind: U128, kotlinType: U128, defaultExpr: "U128()", size: 16, align: 16 }
+  # As wide as a pointer of the target: `scalarKindSizeAndAlign`.
+  - { kind: ISIZE, kotlinType: Isize, defaultExpr: "0.toIsize()" }
+  - { kind: USIZE, kotlinType: Usize, defaultExpr: "0u.toUsize()" }
+  - { kind: C_CHAR, kotlinType: CChar, defaultExpr: "0.toCChar()", size: 1, align: 1 }
+  - { kind: C_SCHAR, kotlinType: CSchar, defaultExpr: "0.toCSchar()", size: 1, align: 1 }
+  - { kind: C_UCHAR, kotlinType: CUchar, defaultExpr: "0u.toCUchar()", size: 1, align: 1 }
+  - { kind: C_SHORT, kotlinType: CShort, defaultExpr: "0.toCShort()", size: 2, align: 2 }
+  - { kind: C_USHORT, kotlinType: CUshort, defaultExpr: "0u.toCUshort()", size: 2, align: 2 }
+  - { kind: C_INT, kotlinType: CInt, defaultExpr: "0.toCInt()", size: 4, align: 4 }
+  - { kind: C_UINT, kotlinType: CUint, defaultExpr: "0u.toCUint()", size: 4, align: 4 }
+  - { kind: C_LONG, kotlinType: CLong, defaultExpr: "0.toCLong()" }
+  - { kind: C_ULONG, kotlinType: CUlong, defaultExpr: "0u.toCUlong()" }
+  - { kind: C_LONGLONG, kotlinType: CLonglong, defaultExpr: "0.toCLonglong()", size: 8, align: 8 }
+  - { kind: C_ULONGLONG, kotlinType: CUlonglong, defaultExpr: "0u.toCUlonglong()", size: 8, align: 8 }
   - { kind: F32, kotlinType: Float, defaultExpr: "0.0f", arrayType: FloatArray, size: 4, align: 4 }
   - { kind: F64, kotlinType: Double, defaultExpr: "0.0", arrayType: DoubleArray, size: 8, align: 8 }
+  - { kind: C_FLOAT, kotlinType: CFloat, defaultExpr: "0.0.toCFloat()", size: 4, align: 4 }
+  - { kind: C_DOUBLE, kotlinType: CDouble, defaultExpr: "0.0.toCDouble()", size: 8, align: 8 }
   - { kind: BOOL, kotlinType: Boolean, defaultExpr: "false", arrayType: BooleanArray, arrayFactory: booleanArrayOf, size: 1, align: 1 }
 
 scannerRustToScalarKind:
@@ -293,19 +310,19 @@ scannerRustToScalarKind:
   bool: BOOL
 
 scannerCAliasToScalarKind:
-  c_char: I8
-  c_schar: I8
-  c_uchar: U8
-  c_short: I16
-  c_ushort: U16
-  c_int: I32
-  c_uint: U32
-  c_long: I64
-  c_ulong: U64
-  c_longlong: I64
-  c_ulonglong: U64
-  c_float: F32
-  c_double: F64
+  c_char: C_CHAR
+  c_schar: C_SCHAR
+  c_uchar: C_UCHAR
+  c_short: C_SHORT
+  c_ushort: C_USHORT
+  c_int: C_INT
+  c_uint: C_UINT
+  c_long: C_LONG
+  c_ulong: C_ULONG
+  c_longlong: C_LONGLONG
+  c_ulonglong: C_ULONGLONG
+  c_float: C_FLOAT
+  c_double: C_DOUBLE
   int8_t: I8
   uint8_t: U8
   int16_t: I16

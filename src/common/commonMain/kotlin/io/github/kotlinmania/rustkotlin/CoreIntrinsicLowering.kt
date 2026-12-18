@@ -59,9 +59,9 @@ internal open class CoreIntrinsicPackageScope(
     val ptrPkg: String = "$coreNs.ptr"
     val rawAbi: Boolean get() = emitter.headerContext.rawAbiMode
 
-    fun usizeLiteral(lit: Int): String = if (rawAbi) "${lit}uL" else "$lit"
+    fun usizeLiteral(lit: Int): String = if (rawAbi) "${lit}uL" else "${lit}u.toUsize()"
 
-    fun asUsizeExpr(expr: String): String = if (rawAbi) "$expr.toULong()" else "$expr.toInt()"
+    fun asUsizeExpr(expr: String): String = if (rawAbi) "$expr.toULong()" else "$expr.toUsize()"
 
     fun importIntr(sym: String): String {
         CoreIntrinsicLowering.registerCoreImport(emitter, "$intrPkg.$sym")
@@ -140,7 +140,7 @@ internal class IntrinsicCallContext(
             "Acquire" -> "2"
             "AcqRel" -> "3"
             "SeqCst" -> "4"
-            else -> "(${emitter.renderExpr(expr, indent, selfTypeName)}).ordinal"
+            else -> "(${emitter.renderExpr(expr, indent, selfTypeName)}).value"
         }
     }
 }
@@ -193,7 +193,9 @@ private object ControlAndHintIntrinsicFamilyRule : CoreIntrinsicFamilyRule() {
         if (ctx.canonicalName == "black_box") {
             val arg0 = ctx.renderedArgs.firstOrNull() ?: return "Unit"
             val kind = ctx.callArgsList.firstOrNull()?.let { ctx.emitter.inferExprNumericKind(it, ctx.selfTypeName) }
-            return if (kind == NumericKind.U64) ctx.callIntr("kmBlackBoxU64", arg0) else arg0
+            if (kind == NumericKind.U64) return ctx.callIntr("kmBlackBoxU64", arg0)
+            CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "${ctx.coreNs}.hint.blackBox")
+            return "blackBox($arg0)"
         }
         val rule = rulesByName[ctx.canonicalName] ?: return null
         val callAction = rule.callAction ?: return null
@@ -247,9 +249,9 @@ private object LayoutAndReflectionIntrinsicFamilyRule : CoreIntrinsicFamilyRule(
                             (argRenderedTy.startsWith("ConstPtr") || argRenderedTy.startsWith("MutPtr") || ".ptr." in argRenderedTy)
                     if (isPtrArg) {
                         val atomPtr = if (ctx.emitter.isAtomicPostfixReceiver(firstArg, ptrExpr)) ptrExpr else "($ptrExpr)"
-                        "(if ($atomPtr.rawMeta > 0L) ($atomPtr.rawMeta * ($layout).sizeBytes).toInt() else ($layout).sizeBytes.toInt())"
+                        "(if ($atomPtr.rawMeta > 0L) ($atomPtr.rawMeta * ($layout).sizeBytes).toUsize() else ($layout).sizeBytes.toUsize())"
                     } else {
-                        "($layout).sizeBytes.toInt()"
+                        "($layout).sizeBytes.toUsize()"
                     }
                 }
             }
@@ -317,9 +319,9 @@ private object PointerAndMemoryIntrinsicFamilyRule : CoreIntrinsicFamilyRule() {
                 val sizeExpr = if (pointeeSynType != null) "maxOf(1L, (${ctx.layoutOf(pointeeSynType)}).sizeBytes)" else "1L"
                 val diffDiv = "((${ctx.rawAddrOf(0)} - ${ctx.rawAddrOf(1)}) / $sizeExpr)"
                 when {
-                    ctx.canonicalName == "ptr_offset_from_unsigned" && ctx.rawAbi -> "$diffDiv.toULong()"
+                    ctx.canonicalName == "ptr_offset_from_unsigned" -> ctx.asUsizeExpr(diffDiv)
                     ctx.rawAbi -> diffDiv
-                    else -> "$diffDiv.toInt()"
+                    else -> "$diffDiv.toIsize()"
                 }
             }
             "ptr_mask" -> "${ctx.importPtr("ConstPtr")}(${ctx.rawAddrOf(0)} and (${ctx.renderedArgs[1]}).toLong())"
@@ -886,6 +888,7 @@ public object CoreIntrinsicLowering {
         emitter: KotlinJ2KEmitter,
     ): List<String> {
         if (emitter.headerContext.rawAbiMode) return emptyList()
+        if (emitter.calleeIsLocalBinding(call.func)) return emptyList()
         val spec = resolveCoreIntrinsicCallSpec(call, emitter) ?: return emptyList()
         val rawName = spec.rawName
         val penultName = spec.penultName
@@ -895,7 +898,15 @@ public object CoreIntrinsicLowering {
 
         // 1. Same-file free or local function requiring `typeLayout<P>`
         if (segCount == 1) {
-            val sameFileFn = emitter.sameFileUniqueTopFn(rawName)
+            val localFileFn = emitter.localFileUniqueTopFn(rawName)
+            val sameFileFn =
+                localFileFn
+                    ?: emitter.sameFileUniqueTopFn(rawName)?.takeUnless { crossFn ->
+                        crossFn.sig.inputs.isEmpty() &&
+                            crossFn.sig.generics.params
+                                .toList()
+                                .count { it is GenericParam.TypeParam } == 1
+                    }
             if (sameFileFn != null) {
                 return resolveCalleeTypeLayoutArgs(
                     calleeSig = sameFileFn.sig,
@@ -912,8 +923,10 @@ public object CoreIntrinsicLowering {
         val isLayoutNewOrArray = penultName == "Layout" && (rawName == "new" || rawName == "array")
         val isStdlibMemOrPtrFn =
             rawName in KNOWN_STDLIB_LAYOUT_FUNCTIONS &&
-                (segCount == 1 || penultName in setOf("mem", "ptr")) &&
-                rawName !in emitter.inspector.declaredTopLevelFnRawNames
+                (
+                    (penultName in setOf("mem", "ptr") && penultName !in emitter.inspector.localInlineModuleNames) ||
+                        (segCount == 1 && emitter.isBareStdlibFunctionInScope(rawName, setOf(".mem", ".ptr", ".intrinsics")))
+                )
         if (isLayoutNewOrArray || isStdlibMemOrPtrFn) {
             if (isStdlibMemOrPtrFn &&
                 penultName != "ptr" &&
@@ -1064,7 +1077,7 @@ public object CoreIntrinsicLowering {
         val memPkg = "${resolveCoreNamespace(emitter.headerContext)}.mem"
         val clean = renderedType.trim()
         emitter.lookupInScopeTypeLayoutLocal(clean, memPkg)?.let { return it }
-        return emitter.resolveStructOrUnresolvedTypeLayoutExpr(clean, memPkg)
+        return emitter.resolveConcreteTypeLayoutExpr(clean, memPkg)
     }
 
     internal fun renderConstEvalSelectMacro(
@@ -1158,8 +1171,8 @@ public object CoreIntrinsicLowering {
                 canonicalName = parsedAtomic.baseName,
                 paramIdents = paramIdents,
                 typeParams = typeParams,
-                ord0 = constParams.getOrNull(0)?.let { "($it).ordinal" } ?: parsedAtomic.ord0 ?: "4",
-                ord1 = constParams.getOrNull(1)?.let { "($it).ordinal" } ?: parsedAtomic.ord1 ?: "4",
+                ord0 = constParams.getOrNull(0)?.let { "($it).value" } ?: parsedAtomic.ord0 ?: "4",
+                ord1 = constParams.getOrNull(1)?.let { "($it).value" } ?: parsedAtomic.ord1 ?: "4",
                 coreNs = resolveCoreNamespace(emitter.headerContext),
                 emitter = emitter,
             )
@@ -1196,7 +1209,18 @@ public object CoreIntrinsicLowering {
         val isIntrinsicsModuleCall =
             penultName == "intrinsics" ||
                 "intrinsics" in rewrittenSegNames.dropLast(1) ||
-                (segments.size == 1 && emitter.headerContext.packageName?.endsWith(".intrinsics") == true)
+                (
+                    segments.size == 1 &&
+                        (
+                            emitter.headerContext.packageName?.endsWith(".intrinsics") == true ||
+                                emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(rawName)]?.endsWith(".intrinsics") == true ||
+                                emitter.scopeBuilder
+                                    .resolveModuleBinding(rawName)
+                                    ?.importedPath
+                                    ?.substringBeforeLast('.')
+                                    ?.endsWith(".intrinsics") == true
+                        )
+                )
         val genericArgs = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
         val parsedAtomic = parseLegacyAtomicOrderingSuffix(rawName)
         return CoreIntrinsicCallSpec(
@@ -1291,9 +1315,9 @@ public object CoreIntrinsicLowering {
             if (srcSyn != null && dstSyn != null) {
                 renderFastScalarTransmute(srcSyn, dstSyn, renderedArg, "$coreNs.ptr", emitter)?.let { return it }
             }
-            val fromField = emitter.transparentPointerField(srcRendered, selfTypeName)
+            val fromField = emitter.transparentTransmuteField(srcRendered, selfTypeName)
             if (fromField != null && fromField.second == dstRendered) return "($renderedArg).${fromField.first}"
-            val toField = emitter.transparentPointerField(dstRendered, selfTypeName)
+            val toField = emitter.transparentTransmuteField(dstRendered, selfTypeName)
             if (toField != null && toField.second == srcRendered) return "$dstRendered($renderedArg)"
             val srcLayout = srcSyn?.let { resolveTypeLayoutExpression(it, selfTypeName, emitter) } ?: resolveRenderedTypeLayoutExpression(srcRendered, emitter)
             val dstLayout = dstSyn?.let { resolveTypeLayoutExpression(it, selfTypeName, emitter) } ?: resolveRenderedTypeLayoutExpression(dstRendered, emitter)
@@ -1306,8 +1330,8 @@ public object CoreIntrinsicLowering {
             if (srcRendered == null && dstRendered != null) {
                 val dstLayout = dstSyn?.let { resolveTypeLayoutExpression(it, selfTypeName, emitter) } ?: resolveRenderedTypeLayoutExpression(dstRendered, emitter)
                 registerCoreImport(emitter, "$memPkg.transmuteWithLayouts")
-                registerCoreImport(emitter, "$memPkg.UnresolvedTypeLayout")
-                return "transmuteWithLayouts<Any?, $dstRendered>($renderedArg, UnresolvedTypeLayout<Any?>(), $dstLayout)"
+                registerCoreImport(emitter, "$memPkg.NativeHandleTypeLayout")
+                return "transmuteWithLayouts<Any?, $dstRendered>($renderedArg, NativeHandleTypeLayout<Any?>(), $dstLayout)"
             }
             val fnName = if (rawTransmuteIdent == "transmute_unchecked") "transmuteUnchecked" else "transmute"
             if (emitter.headerContext.packageName != memPkg) registerCoreImport(emitter, "$memPkg.$fnName")
@@ -1342,15 +1366,17 @@ public object CoreIntrinsicLowering {
         if (spec.rawName in setOf("__rust_alloc", "__rust_alloc_zeroed", "__rust_realloc")) return "MutPtr"
         val segCount = ((call.func as? Expr.Path)?.path?.segments?.size) ?: 0
         val isCoreSimdCall = isCoreSimdCallSite(spec, segCount, emitter, allowsimdSubpath = false)
-        if (!spec.isIntrinsicsModuleCall && !isCoreSimdCall) return null
+        val isMemLayoutCall =
+            (segCount == 1 || spec.penultName == "mem") &&
+                spec.canonicalName in setOf("size_of", "size_of_val", "align_of", "align_of_val")
+        if (!spec.isIntrinsicsModuleCall && !isCoreSimdCall && !isMemLayoutCall) return null
         val canonical = spec.canonicalName
         if (canonical in setOf("ctpop", "ctlz", "ctlz_nonzero", "cttz", "cttz_nonzero")) return "UInt"
         if (canonical in setOf("needs_drop", "raw_eq", "likely", "unlikely")) return "Boolean"
         if (canonical in USIZE_RETURN_INTRINSICS) {
             return when {
-                emitter.currentExpectedNumericKind != null -> null
                 emitter.headerContext.rawAbiMode -> "ULong"
-                else -> "Int"
+                else -> "Usize"
             }
         }
         if (canonical in setOf("add_with_overflow", "sub_with_overflow", "mul_with_overflow")) {
@@ -1458,7 +1484,10 @@ public object CoreIntrinsicLowering {
                     registerCoreImport(emitter, "${resolveCoreNamespace(emitter.headerContext)}.intrinsics.kmBlackBoxU64")
                     "kmBlackBoxU64(($argRendered).toULong()).toLong()"
                 }
-                else -> argRendered
+                else -> {
+                    registerCoreImport(emitter, "${resolveCoreNamespace(emitter.headerContext)}.hint.blackBox")
+                    "blackBox($argRendered)"
+                }
             }
         }
         return null
@@ -1475,6 +1504,46 @@ public object CoreIntrinsicLowering {
         if (segCount == 0) return null
         val spec = resolveCoreIntrinsicCallSpec(call, emitter) ?: return null
         renderGlobalAllocOrHintCall(spec, emitter, indent, selfTypeName)?.let { return it }
+
+        if (spec.canonicalName in setOf("size_of", "align_of", "min_align_of", "pref_align_of") &&
+            spec.explicitTypes.size == 1 &&
+            (
+                spec.isIntrinsicsModuleCall ||
+                    spec.penultName == "mem" ||
+                    (segCount == 1 && emitter.isBareStdlibFunctionInScope(spec.rawName, setOf(".mem", ".intrinsics")))
+            )
+        ) {
+            val resolvedPointee =
+                when (val resolvedTy = emitter.resolveLayoutType(spec.explicitTypes[0], emptyMap())) {
+                    is SynType.Reference -> resolvedTy.elem to false
+                    is SynType.Ptr -> resolvedTy.elem to true
+                    else -> null
+                }
+            if (resolvedPointee != null) {
+                val (pointeeElem, requireUnsized) = resolvedPointee
+                val isUnsized =
+                    pointeeElem.let { elem ->
+                        val unwrapped = unwrapSynType(elem)
+                        unwrapped is SynType.Slice || unwrapped is SynType.TraitObject || singleUnqualifiedPathIdent(unwrapped) == "str"
+                    }
+                if (!requireUnsized || isUnsized) {
+                    val coreNs = resolveCoreNamespace(emitter.headerContext)
+                    registerCoreImport(emitter, "$coreNs.mem.PrimitiveLayouts")
+                    val metric =
+                        when {
+                            spec.canonicalName == "size_of" && isUnsized -> "(PrimitiveLayouts.USIZE.sizeBytes * 2L)"
+                            spec.canonicalName == "size_of" -> "PrimitiveLayouts.USIZE.sizeBytes"
+                            else -> "PrimitiveLayouts.USIZE.alignBytes"
+                        }
+                    return if (emitter.headerContext.rawAbiMode) {
+                        "$metric.toULong()"
+                    } else {
+                        registerCoreImport(emitter, "$coreNs.toUsize")
+                        "$metric.toUsize()"
+                    }
+                }
+            }
+        }
 
         val isCoreSimdCall = isCoreSimdCallSite(spec, segCount, emitter, allowsimdSubpath = true)
         if (!spec.isIntrinsicsModuleCall && !isCoreSimdCall) return null
@@ -1635,8 +1704,8 @@ public object CoreIntrinsicLowering {
     internal fun rustScalarToNumericKind(prim: String, emitter: KotlinJ2KEmitter): NumericKind? =
         activeRules().numericKindValMap("rustFixedScalarKinds")[prim]
             ?: when (prim) {
-                "isize" -> if (emitter.headerContext.rawAbiMode) NumericKind.I64 else NumericKind.I32
-                "usize" -> if (emitter.headerContext.rawAbiMode) NumericKind.U64 else NumericKind.U32
+                "isize" -> if (emitter.headerContext.rawAbiMode) NumericKind.I64 else NumericKind.ISIZE
+                "usize" -> if (emitter.headerContext.rawAbiMode) NumericKind.U64 else NumericKind.USIZE
                 else -> null
             }
 
@@ -1673,4 +1742,19 @@ public object CoreIntrinsicLowering {
             else -> "($countExpr).toLong()"
         }
     }
+}
+
+internal fun KotlinJ2KEmitter.isBareStdlibFunctionInScope(
+    rawName: String,
+    expectedPkgSuffixes: Set<String>,
+): Boolean {
+    if (rawName in inspector.declaredTopLevelFnRawNames) return false
+    if (activeLocalBlockItems.any { it is Item.Fn && it.sig.cleanFnName() == rawName }) return false
+    val ktName = rustFunctionIdentToKotlin(rawName)
+    val importedPkg = importedSimpleNameToPkg[ktName]
+    if (importedPkg != null) {
+        return expectedPkgSuffixes.any { importedPkg.endsWith(it) || importedPkg == it.removePrefix(".") }
+    }
+    if (resolveCrateSubpackageTargetPkg(ktName) != null) return false
+    return true
 }

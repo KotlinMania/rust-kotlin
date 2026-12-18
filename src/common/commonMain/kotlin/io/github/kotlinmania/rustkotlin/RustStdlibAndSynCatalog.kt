@@ -194,6 +194,11 @@ internal fun declaresExtraNonImplicitImplTraitBounds(
     return false
 }
 
+internal fun KotlinJ2KEmitter.hasCrateDeclaredTrait(ktTrait: String): Boolean =
+    ktTrait in headerContext.crateTraitDefaultlessAssocTypes ||
+        ktTrait in headerContext.crateSelfParameterizedTraits ||
+        (headerContext.crateTraitAstRegistryKey != null && ktTrait in CrateTraitAstRegistry.lookup(headerContext.crateTraitAstRegistryKey))
+
 internal fun KotlinJ2KEmitter.isImplicitStdlibSupertraitPath(path: Path): Boolean {
     val segs = path.cleanIdentStrings()
     val rawTrait = segs.lastOrNull() ?: return false
@@ -214,7 +219,10 @@ internal fun KotlinJ2KEmitter.isImplicitStdlibSupertraitPath(path: Path): Boolea
             return true
         }
     }
-    if (ktTrait in RUST_STD_IMPLICIT_SUPERTRAITS && ktTrait !in inspector.declaredTypeNames) {
+    if (ktTrait in FMT_TRAIT_NAMES && ktTrait !in inspector.declaredTypeNames) {
+        return true
+    }
+    if (ktTrait in RUST_STD_IMPLICIT_SUPERTRAITS && ktTrait !in inspector.declaredTypeNames && !hasCrateDeclaredTrait(ktTrait)) {
         return true
     }
     return ktTrait == "Error" && ktTrait !in inspector.declaredTraitsByName

@@ -742,6 +742,18 @@ internal open class KotlinTokenWalker(
         return nextNonTriviaIndex(first + 1) >= tokens.size
     }
 
+    fun hasUnclosedDelimiters(): Boolean {
+        var depth = 0
+        for (tok in tokens) {
+            val ch = (tok as? KotlinLexToken.Punct)?.ch ?: continue
+            when (ch) {
+                '(', '[', '{' -> depth++
+                ')', ']', '}' -> if (depth > 0) depth--
+            }
+        }
+        return depth > 0
+    }
+
     fun declaresFunctionNamed(fnName: String): Boolean {
         var idx = 0
         while (idx < tokens.size) {
@@ -833,7 +845,10 @@ internal open class KotlinTokenWalker(
             val n1 = anyPunctAt(nextIdx) ?: continue
             val n2 = anyPunctAt(nextIdx + 1)
             val isAdjacent = nextIdx + 1 < tokens.size && tokens[nextIdx].end == tokens[nextIdx + 1].start
-            if (n1 == '=' && !(isAdjacent && (n2 == '=' || n2 == '>'))) return true
+            if (n1 == '=' && !(isAdjacent && (n2 == '=' || n2 == '>'))) {
+                val pChar = anyPunctAt(prevIdx)
+                if (pChar != '(' && pChar != ',') return true
+            }
             if (n1 in "+-*/%" && isAdjacent && n2 == '=') return true
             if ((n1 == '+' || n1 == '-') && isAdjacent && n2 == n1) return true
         }
@@ -1479,13 +1494,21 @@ internal data class SingleLineLocalDecl(
  * filtering answer whole-identifier, `.member(...)` call, `.inv()`, `Atomic*`, and tuple
  * destructuring queries in O(1) without Regexes or repeated full-file re-tokenization.
  */
+
+/** A write to an element, for which Kotlin calls `set`: `a[i] = x`, `a[i] += x`. */
+private val INDEXED_WRITE = Regex("][ \\t]*[-+*/%]?=(?!=)")
+
 internal class KotlinCodeTokenIndex(
     source: String,
 ) : KotlinTokenWalker(source) {
+    val hasIndexedWrite: Boolean = INDEXED_WRITE.containsMatchIn(source)
     val identifiers: Set<String>
     val unqualifiedIdentifiers: Set<String>
     val unqualifiedCallNames: Set<String>
     val dotCallMemberNames: Set<String>
+    val dotCallMemberCounts: Map<String, Int>
+    private val dotCallOffsets: Map<String, List<Int>>
+    val nonThisDotCallMemberNames: Set<String>
     val maxTupleDestructuringArity: Int
     val hasZeroArgDotInvCall: Boolean
     val hasAtomicTypeIdent: Boolean
@@ -1495,6 +1518,9 @@ internal class KotlinCodeTokenIndex(
         val unqualifiedIdents = HashSet<String>(maxOf(16, tokens.size / 8))
         val unqualifiedCalls = HashSet<String>()
         val dotCalls = HashSet<String>()
+        val dotCallCounts = HashMap<String, Int>()
+        val dotOffsets = HashMap<String, MutableList<Int>>()
+        val nonThisDotCalls = HashSet<String>()
         var maxTuple = 0
         var sawDotInv = false
         var lastNonTriviaIdx = -1
@@ -1512,7 +1538,7 @@ internal class KotlinCodeTokenIndex(
                 val isQualified = tok !is KotlinLexToken.StringIdentTemplate && lastNonTriviaIdx >= 0 && anyPunctAt(lastNonTriviaIdx) == '.'
                 if (!isQualified) {
                     unqualifiedIdents += identName
-                    if (tok !is KotlinLexToken.StringIdentTemplate && anyIdentAt(lastNonTriviaIdx) != "fun") {
+                    if (tok !is KotlinLexToken.StringIdentTemplate && !isFunDeclarationName(lastNonTriviaIdx)) {
                         val afterIdent = nextNonTriviaIndex(idx + 1)
                         val openCh = anyPunctAt(afterIdent)
                         if (openCh == '(' || openCh == '{' || openCh == '<') {
@@ -1521,7 +1547,7 @@ internal class KotlinCodeTokenIndex(
                     }
                 }
             }
-            if (anyPunctAt(idx) == '.') {
+            if (anyPunctAt(idx) == '.' && !isExtensionFunDeclarationDot(lastNonTriviaIdx)) {
                 val memberIdx = nextNonTriviaIndex(idx + 1)
                 val member = anyIdentAt(memberIdx)
                 if (member != null) {
@@ -1529,6 +1555,11 @@ internal class KotlinCodeTokenIndex(
                     val openCh = anyPunctAt(afterMember)
                     if (openCh == '(' || openCh == '{' || openCh == '<') {
                         dotCalls += member
+                        dotCallCounts[member] = (dotCallCounts[member] ?: 0) + 1
+                        dotOffsets.getOrPut(member) { mutableListOf() }.add(tok.start)
+                        if (anyIdentAt(lastNonTriviaIdx) != "this") {
+                            nonThisDotCalls += member
+                        }
                         if (member == "inv" && openCh == '(' && anyPunctAt(nextNonTriviaIndex(afterMember + 1)) == ')') {
                             sawDotInv = true
                         }
@@ -1557,6 +1588,9 @@ internal class KotlinCodeTokenIndex(
         unqualifiedIdentifiers = unqualifiedIdents
         unqualifiedCallNames = unqualifiedCalls
         dotCallMemberNames = dotCalls
+        dotCallMemberCounts = dotCallCounts
+        dotCallOffsets = dotOffsets
+        nonThisDotCallMemberNames = nonThisDotCalls
         maxTupleDestructuringArity = maxTuple
         hasZeroArgDotInvCall = sawDotInv
         hasAtomicTypeIdent = idents.any { it in ATOMIC_TYPE_IDENT_NAMES }
@@ -1564,11 +1598,94 @@ internal class KotlinCodeTokenIndex(
 
     fun hasIdent(ident: String): Boolean = ident in identifiers
 
+    fun hasNonThisMemberCall(member: String): Boolean = member in nonThisDotCallMemberNames
+
     fun hasUnqualifiedIdent(ident: String): Boolean = ident in unqualifiedIdentifiers
 
     fun hasUnqualifiedCall(callName: String): Boolean = callName in unqualifiedCallNames
 
     fun hasMemberCall(memberName: String): Boolean = memberName in dotCallMemberNames
+
+    fun memberCallCount(memberName: String): Int = dotCallMemberCounts[memberName] ?: 0
+
+    fun allZeroArgMemberCallsMatch(memberName: String, knownCallSnippets: Set<String>): Boolean {
+        val offsets = dotCallOffsets[memberName] ?: return false
+        if (offsets.isEmpty() || knownCallSnippets.isEmpty()) return false
+        val suffix = ".$memberName()"
+        for (dotStart in offsets) {
+            val callEnd = dotStart + suffix.length
+            if (callEnd > source.length || !source.regionMatches(dotStart, suffix, 0, suffix.length)) {
+                return false
+            }
+            val matched =
+                knownCallSnippets.any { snippet ->
+                    val start = callEnd - snippet.length
+                    start >= 0 &&
+                        source.regionMatches(start, snippet, 0, snippet.length) &&
+                        (start == 0 || (source[start - 1] != '.' && !isKotlinIdentChar(source[start - 1])))
+                }
+            if (!matched) return false
+        }
+        return true
+    }
+
+    private fun isFunDeclarationName(beforeNameIdx: Int): Boolean {
+        if (beforeNameIdx < 0) return false
+        if (anyIdentAt(beforeNameIdx) == "fun") return true
+        if (anyPunctAt(beforeNameIdx) == '>') {
+            val beforeAngles = skipBalancedAnglesBackward(beforeNameIdx)
+            if (beforeAngles >= 0 && anyIdentAt(beforeAngles) == "fun") return true
+        }
+        return false
+    }
+
+    private fun isExtensionFunDeclarationDot(beforeDotIdx: Int): Boolean {
+        var cursor = beforeDotIdx
+        if (cursor < 0) return false
+        if (anyPunctAt(cursor) == '?') {
+            cursor = previousNonTriviaIndex(cursor)
+        }
+        while (cursor >= 0) {
+            if (anyPunctAt(cursor) == '>') {
+                cursor = skipBalancedAnglesBackward(cursor)
+                if (cursor < 0) return false
+            }
+            if (anyIdentAt(cursor) != null) {
+                cursor = previousNonTriviaIndex(cursor)
+                if (cursor >= 0 && anyPunctAt(cursor) == '.') {
+                    cursor = previousNonTriviaIndex(cursor)
+                    continue
+                }
+                break
+            }
+            return false
+        }
+        if (cursor >= 0 && anyPunctAt(cursor) == '>') {
+            cursor = skipBalancedAnglesBackward(cursor)
+        }
+        return cursor >= 0 && anyIdentAt(cursor) == "fun"
+    }
+
+    private fun skipBalancedAnglesBackward(closeAngleIdx: Int): Int {
+        val baseInterp = tokens[closeAngleIdx].interpolationDepth
+        var depth = 0
+        for (k in closeAngleIdx downTo 0) {
+            val tok = tokens[k]
+            if (tok.interpolationDepth == baseInterp && tok is KotlinLexToken.Punct) {
+                when (tok.ch) {
+                    '>' -> depth++
+                    '<' -> {
+                        depth--
+                        if (depth == 0) return previousNonTriviaIndex(k)
+                    }
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun isKotlinIdentChar(ch: Char): Boolean =
+        ch.isLetterOrDigit() || ch == '_' || ch == '$' || ch == '`'
 
     private fun findMatchingParenAnyDepth(openIdx: Int): Int {
         val baseInterp = tokens[openIdx].interpolationDepth

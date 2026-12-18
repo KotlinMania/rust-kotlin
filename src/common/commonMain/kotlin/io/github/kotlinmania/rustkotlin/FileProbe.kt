@@ -403,6 +403,7 @@ internal fun resolveFilesystemRulesDirectory(explicitDir: String? = TranslationS
                 KmPath("$base/rules"),
                 KmPath("$base/share/rust-kotlin/rules"),
                 KmPath("$base/src/common/commonMain/resources/$DEFAULT_RULES_RESOURCE_DIR"),
+                KmPath("$base/rust-kotlin/src/common/commonMain/resources/$DEFAULT_RULES_RESOURCE_DIR"),
             )
         for (cand in relativeCandidates) {
             if (SystemFileSystem.metadataOrNull(cand)?.isDirectory == true) {

@@ -42,12 +42,13 @@ public fun renderSingleKotlinFile(
     val recognized = recognizeRust(source)
     val emitted =
         TranslationSession.measure("emit:${source.length}") {
-            translateRustSourceToKotlinArtifacts(recognized, headerContext)
+            translateRustSourceToKotlinDetailed(recognized, headerContext)
         }
     return SingleFileTranslation(
-        text = emitted.first,
+        text = emitted.text,
         summary = "${recognized.file.items.size} items translated",
-        companionFiles = emitted.second,
+        diagnostics = emitted.diagnostics,
+        companionFiles = emitted.companionFiles,
     )
 }
 
@@ -66,7 +67,7 @@ public fun computeTargetKotlinFileName(rustFileName: String): String {
     require(stem.isNotEmpty() && !isRustModuleRootFileName(rustFileName)) {
         "crate/module root files ($rustFileName) must never be emitted as Lib.kt or Mod.kt"
     }
-    return "${KotlinNamingPolicy.Default.toTypeIdentifier(stem, allowRawAbi = false)}.kt"
+    return "${KotlinNamingPolicy.Default.toTypeIdentifier(stem.replace('-', '_'), allowRawAbi = false)}.kt"
 }
 
 public fun collectTranspilableRustFilePaths(roots: List<String>): List<String> {

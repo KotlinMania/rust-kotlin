@@ -233,7 +233,7 @@ class CandleSiblingTranspilerFixesTest {
         val kt = translateRustSourceToKotlin(recognizeRust(rust))
         assertContains(kt, "readU16TFn: (List<UByte>) -> UShort")
         assertContains(kt, "zeroTFn: () -> T")
-        assertContains(kt, "vecDotTFn: (ConstPtr, ConstPtr, T, Int) -> Unit")
+        assertContains(kt, "vecDotTFn: (ConstPtr, ConstPtr, T, Usize) -> Unit")
         assertFalse(kt.contains("(Any?) -> Any?"), "Must not fall back to unary (Any?) -> Any?:\n$kt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "crossFileTypeParamWitness")
     }
@@ -269,10 +269,11 @@ class CandleSiblingTranspilerFixesTest {
                 recognizeRust(rust),
                 FileHeaderContext(finalClasses = true),
             )
-        assertContains(kt, "var utmp = UIntArray(4) { 0u }")
+        assertContains(kt, "val utmp = UIntArray(4) { 0u }")
         assertContains(kt, "utmp.slice(1 until 3).toMutableList()")
         assertContains(kt, "utmp[(1) + subIdx0] = subSlice0[subIdx0]")
-        assertContains(kt, "v.subList(1, 3)")
+        assertContains(kt, "v.asSlice().subList(1, 3).toMutableList()")
+        assertContains(kt, "v.set(((1) + subIdx0).toUsize(), subSlice0[subIdx0])")
         assertContains(kt, "arr.sliceArray(0 until 2)")
         assertContains(kt, ".copyInto(arr, destinationOffset = 0)")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "mutableSubsliceBorrow")
@@ -487,12 +488,16 @@ class CandleSiblingTranspilerFixesTest {
                 ),
             )
         assertContains(productKt, "import io.github.kotlinmania.rustlang.core.mem.sizeOf")
-        assertContains(productKt, "import io.github.kotlinmania.rustlang.core.slice.asPtr")
-        assertContains(productKt, "import io.github.kotlinmania.rustlang.core.slice.asMutPtr")
+        assertContains(productKt, "import io.github.kotlinmania.rustlang.core.mem.withStackFrame")
+        assertContains(productKt, "localStorageL5C4.asMutPtr()")
+        assertContains(productKt, "localStorageL5C4.asPtr()")
+        assertContains(productKt, "allocMutPtr(dst)")
+        assertContains(productKt, "allocPtr(dst)")
         assertContains(productKt, "toRawBits().toUInt()")
         assertFalse(productKt.contains("var scratch by "), "Unused delegated scratch local must be omitted:\n$productKt")
         assertFalse(productKt.contains("var bits by "), "Unused delegated bits local must be omitted:\n$productKt")
-        assertContains(productKt, "val out by ")
+        assertContains(productKt, "withStackFrame { stackFrame ->")
+        assertContains(productKt, "stackFrame.alloc(")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(productKt, "batchAProductFixes")
 
         val inlineRust =
@@ -570,15 +575,16 @@ class CandleSiblingTranspilerFixesTest {
             )
         assertTrue(inlineTranslation != null, "Expected inline tests to be emitted")
         val inlineKt = inlineTranslation.text
-        assertContains(inlineKt, "MutableList(32) { 0u.toUByte() }")
+        assertContains(inlineKt, "UByteArray(32) { 0u.toUByte() }")
         assertContains(inlineKt, "listOf(I128(0x0L, 0x0uL), I128(0x0L, 0x1uL))")
         assertContains(inlineKt, "listOf(1u.toUByte(), 2u.toUByte())")
         assertContains(inlineKt, "0x0201u.toUShort()")
         assertContains(inlineKt, "public fun directOrderRoundtrip()")
-        assertFalse(inlineKt.contains("FnCallback"), "Omitted quickcheck helpers must not synthesize SAMs:\n$inlineKt")
-        assertFalse(inlineKt.contains("Wi128"), "Arbitrary-only wrapper Wi128 must be omitted transitively:\n$inlineKt")
-        assertFalse(inlineKt.contains("qcSized"), "qc_sized helper must be omitted:\n$inlineKt")
-        assertFalse(inlineKt.contains("randBytes"), "rand_bytes helper must be omitted:\n$inlineKt")
+        assertContains(inlineKt, "import io.github.kotlinmania.quickcheck.Arbitrary")
+        assertContains(inlineKt, "import io.github.kotlinmania.rand.random")
+        assertContains(inlineKt, "public open class Wi128<T>")
+        assertContains(inlineKt, "internal fun qcSized(")
+        assertContains(inlineKt, "internal fun randBytes(): UInt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(inlineKt, "batchAInlineFixes")
     }
 }

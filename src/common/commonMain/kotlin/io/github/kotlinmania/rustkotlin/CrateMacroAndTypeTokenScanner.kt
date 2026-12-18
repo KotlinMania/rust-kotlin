@@ -4,6 +4,7 @@ import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.Group
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
+import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.UseTree
@@ -20,14 +21,20 @@ private fun collectCleanScannerUseLeaves(
     }
 }
 
+internal fun shouldSkipCfgTestItemsInSession(): Boolean {
+    val profile = TranslationSession.cfgTargetProfile
+    return "test" in profile.disabledCfgFlags || "test" !in profile.enabledCfgFlags
+}
+
 private fun isPureUseInlineScannerMod(modItem: Item.Mod): Boolean {
     val content = modItem.content as? ModContent.Inline ?: return false
+    val skipCfgTest = shouldSkipCfgTestItemsInSession()
     for (sub in content.items) {
         if (itemHasDocOnlyCfg(sub)) continue
         when (sub) {
             is Item.Use -> {}
             is Item.Mod -> {
-                if (hasCfgTestModAttribute(sub.attrs) || !isPureUseInlineScannerMod(sub)) return false
+                if ((skipCfgTest && hasCfgTestModAttribute(sub.attrs)) || !isPureUseInlineScannerMod(sub)) return false
             }
             else -> return false
         }
@@ -40,25 +47,25 @@ private fun collectInlineScannerModUseLeaves(
     out: MutableList<Pair<List<String>, String?>>,
 ) {
     val content = modItem.content as? ModContent.Inline ?: return
+    val skipCfgTest = shouldSkipCfgTestItemsInSession()
     for (sub in content.items) {
         if (itemHasDocOnlyCfg(sub)) continue
         when (sub) {
             is Item.Use -> collectCleanScannerUseLeaves(sub.tree, out)
-            is Item.Mod -> if (!hasCfgTestModAttribute(sub.attrs)) collectInlineScannerModUseLeaves(sub, out)
+            is Item.Mod -> if (!(skipCfgTest && hasCfgTestModAttribute(sub.attrs))) collectInlineScannerModUseLeaves(sub, out)
             else -> {}
         }
     }
 }
 
 internal fun scanRootAliasesAndExternalReexports(
-    libText: String,
+    rootFile: File,
     byRelPath: Map<String, String>,
     selfAliases: Set<String>,
     includedSubdirModules: Map<String, String>,
     rootSelfDirModuleAliasesOut: MutableSet<String>,
     rootExternalModuleReexportsOut: MutableMap<String, String>,
 ) {
-    val recognized = recognizeRustOrNull(libText) ?: return
     val allRelKeys = byRelPath.keys
 
     fun isLocalFileModule(modName: String): Boolean =
@@ -69,9 +76,10 @@ internal fun scanRootAliasesAndExternalReexports(
 
     val externCrateAliases = linkedMapOf<String, String>()
     val externalCrateNames = linkedSetOf("core", "alloc", "std", "proc_macro")
+    val skipCfgTest = shouldSkipCfgTestItemsInSession()
     val activeRootItems =
-        recognized.file.items.filterNot { item ->
-            itemHasDocOnlyCfg(item) || (item is Item.Mod && hasCfgTestModAttribute(item.attrs))
+        rootFile.items.filterNot { item ->
+            itemHasDocOnlyCfg(item) || (skipCfgTest && item is Item.Mod && hasCfgTestModAttribute(item.attrs))
         }
 
     var pointsToRootModRs = false
@@ -86,11 +94,12 @@ internal fun scanRootAliasesAndExternalReexports(
                         ?.removePrefix("r#")
                 if (orig != "self") {
                     externalCrateNames += orig
+                    val boundCrateName = rename?.takeIf { it != "_" } ?: orig
                     if (rename != null && rename != orig && rename != "_") {
                         externCrateAliases[rename] = orig
-                        if (!isLocalFileModule(rename)) {
-                            rootExternalModuleReexportsOut[rename] = orig
-                        }
+                    }
+                    if (!isLocalFileModule(boundCrateName)) {
+                        rootExternalModuleReexportsOut[boundCrateName] = orig
                     }
                 }
             }
@@ -188,7 +197,7 @@ internal fun scanRootAliasesAndExternalReexports(
         recognizedModRs
             ?.file
             ?.items
-            ?.filterNot { itemHasDocOnlyCfg(it) || (it is Item.Mod && hasCfgTestModAttribute(it.attrs)) }
+            ?.filterNot { itemHasDocOnlyCfg(it) || (skipCfgTest && it is Item.Mod && hasCfgTestModAttribute(it.attrs)) }
             ?.forEach { item ->
                 if (item is Item.Mod && item.content is ModContent.Inline) {
                     inspectPureUseInlineMod(item)
@@ -393,7 +402,7 @@ private fun partitionCfgIfBranchBodies(innerTrees: List<TokenTree>): List<Pair<L
 private class ScannerAttrGroupInspector(
     private val attrGroups: List<List<TokenTree>>,
 ) {
-    fun hasSkippedAttrs(skipCfgTest: Boolean = true): Boolean {
+    fun hasSkippedAttrs(skipCfgTest: Boolean = shouldSkipCfgTestItemsInSession()): Boolean {
         for (attrTokens in attrGroups) {
             val cursor = RustTokenCursor(attrTokens)
             val innerGrp = if (cursor.size == 2 && cursor.identAt(0) == "cfg") cursor.groupAt(1, Delimiter.Parenthesis) else null
@@ -454,17 +463,33 @@ private class ScannerAttrGroupInspector(
             (0 until inner.size).any { idx -> inner.identAt(idx) == "transparent" }
         }
 
+    fun hasReprSimd(): Boolean =
+        reprBodies().any { inner ->
+            (0 until inner.size).any { idx -> inner.identAt(idx) == "simd" }
+        }
+
+    fun hasDeriveDefault(): Boolean =
+        attrGroups.any { attrTokens ->
+            val c = RustTokenCursor(attrTokens)
+            val grp = if (c.size == 2 && c.identAt(0) == "derive") c.groupAt(1, Delimiter.Parenthesis) else null
+            if (grp != null) {
+                val inner = RustTokenCursor(grp.stream().toList())
+                (0 until inner.size).any { idx -> inner.identAt(idx) == "Default" }
+            } else {
+                false
+            }
+        }
+
     fun extractEnumReprKind(
         rawAbiMode: Boolean,
         defaultKind: String = "U32",
     ): String {
-        val ptrWidth = TranslationSession.cfgTargetProfile.pointerWidth
         for (inner in reprBodies()) {
             for (idx in 0 until inner.size) {
                 val ident = inner.identAt(idx) ?: continue
                 when (ident) {
-                    "isize" -> return if (rawAbiMode && ptrWidth == 64) "I64" else "I32"
-                    "usize" -> return if (rawAbiMode) (if (ptrWidth == 64) "U64" else "U32") else "I32"
+                    "isize" -> return "ISIZE"
+                    "usize" -> return "USIZE"
                     else -> {
                         val kind = SCANNER_RUST_TO_SCALAR_KIND[ident]
                         if (kind != null && kind !in NON_INT_ENUM_REPR_KINDS) {
@@ -477,8 +502,14 @@ private class ScannerAttrGroupInspector(
         return defaultKind
     }
 
+    fun hasExplicitFixedWidthEnumRepr(): Boolean =
+        reprBodies().any { inner ->
+            (0 until inner.size).any { idx -> inner.identAt(idx) in FIXED_WIDTH_ENUM_REPR_IDENTS }
+        }
+
     companion object {
         private val NON_INT_ENUM_REPR_KINDS = setOf("I128", "U128", "F32", "F64", "BOOL")
+        private val FIXED_WIDTH_ENUM_REPR_IDENTS = setOf("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64")
     }
 }
 
@@ -500,17 +531,21 @@ internal fun collectFfiTokenTypeIdents(
     }
 }
 
+private val ASSOCIATED_TYPE_NAMES_IN_MACRO_BODIES = setOf("Item", "Output", "Source", "IntoIter", "Target", "Residual")
+
 internal data class PendingPubUseLeaf(
     val subpkg: String,
     val rawModSegs: List<String>,
     val exportedRawName: String,
     val targetSegs: List<String>,
     val localChildMods: Set<String>,
+    val isExternallyVisible: Boolean,
 )
 
 internal data class PendingModuleUse(
     val isPublic: Boolean,
     val leaf: UseLeaf,
+    val isExternallyVisible: Boolean,
 )
 
 internal class ModuleTokenTreeScanner(
@@ -721,7 +756,15 @@ internal class ModuleTokenTreeScanner(
             }
         }
 
-        for ((isPublic, leaf) in pendingUses) {
+        if (localUseAliases.isNotEmpty()) {
+            val scopeKey = useScopeRawModSegs.joinToString(".", transform = ::rustModuleIdentToKotlin)
+            val aliases = sink.moduleUseAliases.getOrPut(scopeKey) { linkedMapOf() }
+            for ((name, target) in localUseAliases) {
+                if (target.first() != "super" && target.first() != "self") aliases.putIfMissing(name, target)
+            }
+        }
+
+        for ((isPublic, leaf, isExternallyVisible) in pendingUses) {
             if (!isPublic || leaf.segments.isEmpty()) continue
             val resolved = resolveTargetSegs(leaf.segments)
             if (resolved.isEmpty()) continue
@@ -736,6 +779,7 @@ internal class ModuleTokenTreeScanner(
                         exportedRawName = exportedRaw,
                         targetSegs = resolved,
                         localChildMods = localChildMods.toSet(),
+                        isExternallyVisible = isExternallyVisible,
                     )
             }
         }
@@ -790,8 +834,9 @@ internal class ModuleTokenTreeScanner(
                         if (parsedTree != null) {
                             val leaves = mutableListOf<UseLeaf>()
                             collectUseLeaves(parsedTree, emptyList(), leaves)
+                            val isExternallyVisible = isPublic && baseIdx == startIdx + 1
                             for (leaf in leaves) {
-                                pendingUses += PendingModuleUse(isPublic = isPublic, leaf = leaf)
+                                pendingUses += PendingModuleUse(isPublic, leaf, isExternallyVisible)
                             }
                         }
                     }
@@ -822,13 +867,13 @@ internal class ModuleTokenTreeScanner(
             "enum" ->
                 scanEnumItem(cursor, baseIdx, isPublic = isPublic, subpkg, pendingAttrs, skippedByCfg, insideCEnumMacro)
             "type" ->
-                if (isPublic) {
-                    cursor.scanPubTypeDeclaration(baseIdx, subpkg, skippedByCfg, sink)
+                // A private alias is recorded as a public one is: a public alias often names it, as ring's
+                // `pub type Limb = bb::Word` reaches `type CompilerWord = u64`, and the chain stops where a
+                // link is missing. A `type` with no `pub` under one of these names is an associated type that
+                // a macro body carries, not an alias of the module.
+                if (isPublic || cursor.identAt(baseIdx + 1) !in ASSOCIATED_TYPE_NAMES_IN_MACRO_BODIES) {
+                    cursor.scanTypeAliasDeclaration(baseIdx, subpkg, skippedByCfg, sink)
                 } else {
-                    val rawIdent = cursor.identAt(baseIdx + 1)
-                    if (rawIdent != null && !skippedByCfg) {
-                        sink.registerSymbol(KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode), subpkg)
-                    }
                     cursor.skipAfterItemHeader(baseIdx + 1, semicolonOnly = true)
                 }
             "const" -> {
@@ -917,22 +962,29 @@ internal class ModuleTokenTreeScanner(
         val rawIdent = cursor.identAt(kwIdx + 1)
         if (rawIdent != null && !skippedByCfg) {
             val ktType = KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode)
-            sink.registerSymbol(ktType, subpkg)
+            if (isPublic) {
+                sink.registerSymbol(ktType, subpkg)
+            }
             val afterIdent = kwIdx + 2
             val headerParams = cursor.extractHeaderGenericTypeParams(afterIdent, rawAbiMode)
             val genTypeParams = headerParams.paramNames
             val afterGenericsIdx = headerParams.nextIdx
-            if (headerParams.defaultTypeArgs.any { it != null }) {
-                sink.ownerDefaultTypeArgs.putIfMissing(ktType, headerParams.defaultTypeArgs)
-                if (subpkg.isNotEmpty()) {
-                    sink.ownerDefaultTypeArgs.putIfMissing("$subpkg.$ktType", headerParams.defaultTypeArgs)
-                }
-            }
+            sink.recordOwnerDefaultTypeArgs(ktType, subpkg, headerParams.defaultTypeArgs)
             val hasAnyGenerics = afterGenericsIdx > afterIdent
             val bodyGroup = cursor.findStructOrUnionBodyGroup(afterGenericsIdx)
             if (isPublic && !hasAnyGenerics) {
+                val attrInspector = ScannerAttrGroupInspector(pendingAttrs)
+                val hasZeroArgCtor =
+                    rawAbiMode ||
+                        finalStructs ||
+                        attrInspector.hasReprSimd() ||
+                        bodyGroup == null ||
+                        bodyGroup.stream().toList().isEmpty()
                 if (rawIdent.removePrefix("r#") != "c_void") {
-                    sink.putScopedDefault(subpkg, ktType, "$ktType()")
+                    when {
+                        hasZeroArgCtor -> sink.putScopedDefault(subpkg, ktType, "$ktType()")
+                        attrInspector.hasDeriveDefault() -> sink.putScopedDefault(subpkg, ktType, "$ktType.default()")
+                    }
                 }
                 if (bodyGroup != null) {
                     val parsedFields =
@@ -943,9 +995,21 @@ internal class ModuleTokenTreeScanner(
                             ownerKtType = ktType,
                             subpkg = subpkg,
                             isUnion = isUnion,
+                            nullableStructFieldsOut = sink.nullableStructFields,
                         )
-                    val attrInspector = ScannerAttrGroupInspector(pendingAttrs)
+                    if (!isUnion) {
+                        val fieldList = parsedFields.map { it.ktName }
+                        if (subpkg.isNotEmpty()) {
+                            sink.structFieldNames.putIfMissing("$subpkg.$ktType", fieldList)
+                        }
+                        if (sink.symbolSubpackages[ktType].orEmpty().size <= 1) {
+                            sink.structFieldNames.putIfMissing(ktType, fieldList)
+                        }
+                    }
                     if (parsedFields.isNotEmpty()) {
+                        for (fieldDecl in parsedFields) {
+                            collectFfiTokenTypeIdents(fieldDecl.typeTokens, rawAbiMode, sink.ffiReferencedIdents)
+                        }
                         val decl =
                             RawRecordTokenDecl(
                                 subpkg = subpkg,
@@ -976,15 +1040,29 @@ internal class ModuleTokenTreeScanner(
                     }
                 }
             } else if (bodyGroup != null) {
-                RustItemHeaderTokenScanner.parseRecordFieldsFromGroup(
-                    bodyGroup = bodyGroup,
-                    rawAbiMode = rawAbiMode,
-                    structFieldTypesOut = sink.structFieldTypes,
-                    ownerKtType = ktType,
-                    subpkg = subpkg,
-                    isUnion = isUnion,
-                    excludedTypeParamNames = genTypeParams,
-                )
+                val parsedFields =
+                    RustItemHeaderTokenScanner.parseRecordFieldsFromGroup(
+                        bodyGroup = bodyGroup,
+                        rawAbiMode = rawAbiMode,
+                        structFieldTypesOut = sink.structFieldTypes,
+                        ownerKtType = ktType,
+                        subpkg = subpkg,
+                        isUnion = isUnion,
+                        excludedTypeParamNames = genTypeParams,
+                        nullableStructFieldsOut = sink.nullableStructFields,
+                    )
+                for (fieldDecl in parsedFields) {
+                    collectFfiTokenTypeIdents(fieldDecl.typeTokens, rawAbiMode, sink.ffiReferencedIdents)
+                }
+                if (!isUnion) {
+                    val fieldList = parsedFields.map { it.ktName }
+                    if (subpkg.isNotEmpty()) {
+                        sink.structFieldNames.putIfMissing("$subpkg.$ktType", fieldList)
+                    }
+                    if (sink.symbolSubpackages[ktType].orEmpty().size <= 1) {
+                        sink.structFieldNames.putIfMissing(ktType, fieldList)
+                    }
+                }
             }
         }
         return cursor.skipAfterItemHeader(kwIdx + 1)
@@ -1002,7 +1080,9 @@ internal class ModuleTokenTreeScanner(
         val rawIdent = cursor.identAt(kwIdx + 1)
         if (rawIdent != null && !skippedByCfg) {
             val ktType = KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode)
-            sink.registerSymbol(ktType, subpkg)
+            if (isPublic) {
+                sink.registerSymbol(ktType, subpkg)
+            }
             val afterIdent = kwIdx + 2
             cursor.scanEnumVariantTypeArities(afterIdent, subpkg, ktType, sink)
             if (isPublic) {
@@ -1026,15 +1106,20 @@ internal class ModuleTokenTreeScanner(
                             }
                         }
                     }
-                } else if (!hasGenerics &&
-                    braceGrp != null &&
-                    (rawAbiMode || finalStructs) &&
-                    RustTypeSliceInspector(braceGrp.stream().toList()).isFieldlessNonEmptyEnumBody()
-                ) {
-                    val reprKind = attrInspector.extractEnumReprKind(rawAbiMode)
-                    val scopedKey = if (subpkg.isEmpty()) ktType else "$subpkg.$ktType"
-                    sink.simpleEnumReprs.putIfMissing(scopedKey, reprKind)
-                    sink.putScopedDefault(subpkg, ktType, "$ktType.entries.first()")
+                } else if (!hasGenerics && braceGrp != null) {
+                    val enumBodyTokens = braceGrp.stream().toList()
+                    if (enumBodyTokens.isEmpty()) {
+                        sink.opaqueExternEnumDecls += subpkg to ktType
+                    } else if (RustTypeSliceInspector(enumBodyTokens).isFieldlessNonEmptyEnumBody()) {
+                        val reprKind = attrInspector.extractEnumReprKind(rawAbiMode)
+                        val scopedKey = if (subpkg.isEmpty()) ktType else "$subpkg.$ktType"
+                        if (rawAbiMode || finalStructs) {
+                            sink.simpleEnumReprs.putIfMissing(scopedKey, reprKind)
+                            sink.putScopedDefault(subpkg, ktType, "$ktType.entries.first()")
+                        } else if (attrInspector.hasExplicitFixedWidthEnumRepr()) {
+                            sink.simpleEnumReprs.putIfMissing(scopedKey, reprKind)
+                        }
+                    }
                 }
             }
         }
@@ -1143,6 +1228,14 @@ internal open class RustTypeSliceInspector(
     fun extractOptionAngleInnerTokens(): List<TokenTree>? {
         val tailIdx = findPathTailIdentIndex() ?: return null
         if (identAt(tailIdx) != "Option") return null
+        if (punctCharAt(tailIdx + 1) != '<' || punctCharAt(size - 1) != '>') return null
+        val inner = trees.subList(tailIdx + 2, size - 1)
+        return inner.takeIf { it.isNotEmpty() }
+    }
+
+    fun extractPaddingAngleInnerTokens(): List<TokenTree>? {
+        val tailIdx = findPathTailIdentIndex() ?: return null
+        if (identAt(tailIdx) != "Padding") return null
         if (punctCharAt(tailIdx + 1) != '<' || punctCharAt(size - 1) != '>') return null
         val inner = trees.subList(tailIdx + 2, size - 1)
         return inner.takeIf { it.isNotEmpty() }
@@ -1321,6 +1414,16 @@ internal open class RustTypeSliceInspector(
                 ) ?: "*"
             return "Result<$okKt, $errKt>"
         }
+        val paddingInner = extractPaddingAngleInnerTokens()
+        if (paddingInner != null) {
+            return RustTypeSliceInspector(paddingInner).mapFieldTypeQuick(
+                rawAbiMode = rawAbiMode,
+                selfOwnerKt = selfOwnerKt,
+                insideExternBlock = insideExternBlock,
+                numericKinds = numericKinds,
+                subpkg = subpkg,
+            )
+        }
         if (punctCharAt(0) == '*') {
             if (rawAbiMode) return "Long"
             val mutOrConst = identAt(1)
@@ -1342,7 +1445,8 @@ internal open class RustTypeSliceInspector(
             val pointeeKt =
                 when (pointeeLeaf) {
                     "c_void" -> "CVoid"
-                    "usize", "isize" -> "Int"
+                    "usize" -> "Usize"
+                    "isize" -> "Isize"
                     "Self" -> selfOwnerKt ?: "CVoid"
                     else -> {
                         val kind = SCANNER_RUST_TO_SCALAR_KIND[pointeeLeaf] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[pointeeLeaf]
@@ -1352,8 +1456,32 @@ internal open class RustTypeSliceInspector(
                 }
             return "$ptrWrapper<$pointeeKt>"
         }
+        if (identAt(0) == "impl" || identAt(0) == "dyn") {
+            if (size <= 1) return null
+            val rawBounds =
+                RustTokenCursor(trees.subList(1, size)).splitByTopLevelPunct('+').filter { bound ->
+                    val bc = RustTokenCursor(bound)
+                    bc.size > 0 &&
+                        bc.punctCharAt(0) != '\'' &&
+                        bc.identAt(0) !in setOf("Send", "Sync", "Unpin", "Sized", "use")
+                }
+            if (rawBounds.isEmpty()) return null
+            val chosenBound =
+                rawBounds.firstOrNull { bound ->
+                    val bc = RustTokenCursor(bound)
+                    bc.findPathTailIdentIndex()?.let { bc.cleanIdentAt(it) } == "AsRef"
+                } ?: rawBounds.first()
+            return RustTypeSliceInspector(chosenBound).mapFieldTypeQuick(
+                rawAbiMode = rawAbiMode,
+                selfOwnerKt = selfOwnerKt,
+                insideExternBlock = insideExternBlock,
+                numericKinds = numericKinds,
+                subpkg = subpkg,
+            )
+        }
         val arraySpec = if (size == 1) extractBracketArrayTypeAndLen(0) else null
         if (arraySpec != null) {
+            val innerInspector = RustTypeSliceInspector(arraySpec.first)
             val elemLeaf = RustTokenCursor(arraySpec.first).simplePathLeafIdent()
             val elemKt = elemLeaf?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = rawAbiMode) }
             val resolvedElemKind =
@@ -1363,31 +1491,95 @@ internal open class RustTypeSliceInspector(
                     null
                 }
             if (resolvedElemKind != null && resolvedElemKind != "BOOL") {
-                return SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.arrayType
+                SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.arrayType?.let { return it }
+                if (!rawAbiMode) {
+                    SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.kotlinType?.let { return "MutableList<$it>" }
+                }
             }
             return when (elemLeaf) {
-                "c_char" -> if (rawAbiMode) "ByteArray" else "UByteArray"
-                "usize" -> if (rawAbiMode) "ULongArray" else "IntArray"
-                "isize" -> if (rawAbiMode) "LongArray" else "IntArray"
+                "usize" -> if (rawAbiMode) "ULongArray" else "MutableList<Usize>"
+                "isize" -> if (rawAbiMode) "LongArray" else "MutableList<Isize>"
                 else -> {
                     val kind = elemLeaf?.let { SCANNER_RUST_TO_SCALAR_KIND[it] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[it] }
-                    kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.arrayType }
+                    kind?.let { k ->
+                        SCANNER_SCALAR_DESCRIPTORS_BY_KIND[k]?.arrayType
+                            ?: if (!rawAbiMode) SCANNER_SCALAR_DESCRIPTORS_BY_KIND[k]?.kotlinType?.let { "MutableList<$it>" } else null
+                    }
+                        ?: if (!rawAbiMode) {
+                            innerInspector
+                                .mapFieldTypeQuick(
+                                    rawAbiMode = false,
+                                    selfOwnerKt = selfOwnerKt,
+                                    insideExternBlock = insideExternBlock,
+                                    numericKinds = numericKinds,
+                                    subpkg = subpkg,
+                                )?.let { "List<$it>" }
+                        } else {
+                            null
+                        }
+                }
+            }
+        }
+        if (size == 1) {
+            groupAt(0, Delimiter.Bracket)?.let { bracketGrp ->
+                val elemKt =
+                    RustTypeSliceInspector(bracketGrp.stream().toList()).mapFieldTypeQuick(
+                        rawAbiMode = rawAbiMode,
+                        selfOwnerKt = selfOwnerKt,
+                        insideExternBlock = insideExternBlock,
+                        numericKinds = numericKinds,
+                        subpkg = subpkg,
+                    )
+                return elemKt?.let { "List<$it>" }
+            }
+            groupAt(0, Delimiter.Parenthesis)?.let { parenGrp ->
+                val innerToks = parenGrp.stream().toList()
+                val rawElems = RustTokenCursor(innerToks).splitByTopLevelPunct(',')
+                if (rawElems.size in 2..3) {
+                    val mappedElems =
+                        rawElems.map { elemToks ->
+                            RustTypeSliceInspector(elemToks).mapFieldTypeQuick(
+                                rawAbiMode = rawAbiMode,
+                                selfOwnerKt = selfOwnerKt,
+                                insideExternBlock = insideExternBlock,
+                                numericKinds = numericKinds,
+                                subpkg = subpkg,
+                            ) ?: return@let null
+                        }
+                    return when (mappedElems.size) {
+                        2 -> "Pair<${mappedElems[0]}, ${mappedElems[1]}>"
+                        3 -> "Triple<${mappedElems[0]}, ${mappedElems[1]}, ${mappedElems[2]}>"
+                        else -> null
+                    }
                 }
             }
         }
         val tailIdx = findPathTailIdentIndex() ?: return null
+        if (tailIdx + 1 < size && punctCharAt(tailIdx + 1) != '<') return null
+        val pathIdents = extractLeadingPathIdents(0).first
         val leaf = cleanIdentAt(tailIdx) ?: return null
         if (leaf == "Self") return selfOwnerKt
         val baseKt =
             when (leaf) {
-                "usize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "ULong" else "UInt") else "Int"
-                "isize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "Long" else "Int") else "Int"
+                "usize" -> "Usize"
+                "isize" -> "Isize"
                 else -> {
                     val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf]
                     kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.kotlinType }
                         ?: KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode).takeIf { it.isNotEmpty() }
                 }
             } ?: return null
+        if (pathIdents.size >= 2 &&
+            punctCharAt(tailIdx + 1) != '<' &&
+            SCANNER_RUST_TO_SCALAR_KIND[leaf] == null &&
+            baseKt == selfOwnerKt &&
+            pathIdents.first().firstOrNull()?.isLowerCase() == true &&
+            pathIdents.first() !in setOf("crate", "super", "self", "core", "std", "alloc")
+        ) {
+            val relMod = pathIdents.dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.replace('-', '_')) }
+            val fullMod = if (subpkg.isEmpty()) relMod else "$subpkg.$relMod"
+            return "$fullMod.$baseKt"
+        }
         if (leaf !in setOf("usize", "isize") &&
             SCANNER_RUST_TO_SCALAR_KIND[leaf] == null &&
             punctCharAt(tailIdx + 1) == '<' &&
@@ -1487,6 +1679,7 @@ internal class RustItemHeaderTokenScanner(
         selfOwnerKt: String? = null,
         insideExternBlock: Boolean = false,
         implAssocTypes: Map<String, List<TokenTree>> = emptyMap(),
+        subpkg: String = "",
     ): String? {
         val fnIdx = skipFnQualifiersToFnKeyword(startIdx, endIdx) ?: return null
         var afterIdent = fnIdx + 2
@@ -1514,6 +1707,7 @@ internal class RustItemHeaderTokenScanner(
                         rawAbiMode = rawAbiMode,
                         selfOwnerKt = selfOwnerKt,
                         insideExternBlock = insideExternBlock,
+                        subpkg = subpkg,
                     )
                 }
             }
@@ -1559,6 +1753,7 @@ internal class RustItemHeaderTokenScanner(
         val clauses = RustTokenCursor(inner).splitByTopLevelPunct(',', unconditionalAngles = true)
         val typeParams = linkedSetOf<String>()
         val defaultTypeArgs = mutableListOf<String?>()
+        val names = mutableListOf<String>()
         var typeArity = 0
         for (clause in clauses) {
             val stripped = RustTypeSliceInspector(clause).stripLeadingScannerAttrs()
@@ -1589,7 +1784,9 @@ internal class RustItemHeaderTokenScanner(
                 } else {
                     null
                 }
-            defaultTypeArgs += defaultMapped
+            // A default that is a parameter before it is kept by its place: the `$0` of `Components<Public, Private = Public>`.
+            defaultTypeArgs += defaultMapped?.let { substituteTypeParamsLexical(it, names.withIndex().associate { (at, name) -> name to "$$at" }) }
+            names += ktParam
         }
         return HeaderGenericTypeParams(typeParams, typeArity, afterCloseIdx, defaultTypeArgs)
     }
@@ -1660,12 +1857,7 @@ internal class RustItemHeaderTokenScanner(
         val out = sink.enumVariantTypeArity
         val unitEnumVariants = sink.unitEnumVariants
         val headerParams = extractHeaderGenericTypeParams(afterIdentIdx, rawAbiMode)
-        if (headerParams.defaultTypeArgs.any { it != null }) {
-            sink.ownerDefaultTypeArgs.putIfMissing(ktEnum, headerParams.defaultTypeArgs)
-            if (subpkg.isNotEmpty()) {
-                sink.ownerDefaultTypeArgs.putIfMissing("$subpkg.$ktEnum", headerParams.defaultTypeArgs)
-            }
-        }
+        sink.recordOwnerDefaultTypeArgs(ktEnum, subpkg, headerParams.defaultTypeArgs)
         val braceIdx = findEnumBodyBraceIndex(headerParams.nextIdx) ?: return
         val braceGrp = groupAt(braceIdx, Delimiter.Brace) ?: return
         val headerSlice = if (braceIdx > afterIdentIdx) trees.subList(afterIdentIdx, braceIdx) else emptyList()
@@ -1749,6 +1941,7 @@ internal class RustItemHeaderTokenScanner(
                     val fnRaw = bodyScanner.identAt(j + 1)
                     var k = j + 2
                     var arrowIdx = -1
+                    var whereIdx = -1
                     var endIdx = bodyScanner.size
                     while (k < bodyScanner.size) {
                         if (bodyScanner.isRArrowStartAt(k)) {
@@ -1756,15 +1949,41 @@ internal class RustItemHeaderTokenScanner(
                             k += 2
                             continue
                         }
+                        if (arrowIdx >= 0 && whereIdx < 0 && bodyScanner.identAt(k) == "where") {
+                            whereIdx = k
+                        }
                         if (bodyScanner.punctCharAt(k) == ';' || bodyScanner.groupAt(k, Delimiter.Brace) != null) {
                             endIdx = k
                             break
                         }
                         k++
                     }
-                    if (!skipped && fnRaw != null && arrowIdx in 0 until endIdx) {
-                        if (RustTypeSliceInspector(bodyScanner.trees.subList(arrowIdx, endIdx)).isResultReturnSlice()) {
-                            resultMethods += rustFunctionIdentToKotlin(fnRaw)
+                    if (!skipped && fnRaw != null) {
+                        val ktFn = rustFunctionIdentToKotlin(fnRaw)
+                        val retEndIdx = if (whereIdx in (arrowIdx + 1)..<endIdx) whereIdx else endIdx
+                        val retTy =
+                            if (arrowIdx in 0 until retEndIdx) {
+                                val retSlice = bodyScanner.trees.subList(arrowIdx, retEndIdx)
+                                if (RustTypeSliceInspector(retSlice).isResultReturnSlice()) {
+                                    resultMethods += ktFn
+                                }
+                                val unwrappedRet = RustTypeSliceInspector(retSlice).unwrapPaddingOrMaybeUninit()
+                                RustTypeSliceInspector(unwrappedRet).mapFieldTypeQuick(
+                                    rawAbiMode = sink.rawAbiMode,
+                                    selfOwnerKt = ktTrait,
+                                    subpkg = subpkg,
+                                )
+                            } else {
+                                "Unit"
+                            }
+                        if (!retTy.isNullOrEmpty()) {
+                            sink.registerFnSig(
+                                subpkg = subpkg,
+                                key = "$ktTrait.$ktFn",
+                                paramTokensList = null,
+                                returnType = retTy,
+                                insideExternBlock = false,
+                            )
                         }
                     }
                     j = endIdx + 1
@@ -1803,7 +2022,7 @@ internal class RustItemHeaderTokenScanner(
         return bodies.firstOrNull()?.takeIf { it.isNotEmpty() }
     }
 
-    fun scanPubTypeDeclaration(
+    fun scanTypeAliasDeclaration(
         typeKwIdx: Int,
         subpkg: String,
         skippedByCfg: Boolean,
@@ -1904,16 +2123,83 @@ internal class RustItemHeaderTokenScanner(
         return endIdx
     }
 
+    private fun collectSingleBoundConvertibleTargets(
+        clauses: List<List<TokenTree>>,
+        out: MutableMap<String, List<TokenTree>>,
+    ) {
+        val markerTraits = setOf("Sized", "Send", "Sync", "Unpin", "Copy", "Clone")
+        val convertibleTraits = setOf("AsRef", "Into", "Borrow")
+        for (clause in clauses) {
+            val stripped = RustTypeSliceInspector(clause).stripLeadingScannerAttrs()
+            val c = RustTokenCursor(stripped)
+            val tpName = c.cleanIdentAt(0) ?: continue
+            if (tpName == "const" || tpName.firstOrNull()?.isUpperCase() != true) continue
+            if (c.punctCharAt(1) != ':' || stripped.size <= 2) continue
+            val boundsToks = stripped.subList(2, stripped.size).takeWhile { (it as? TokenTree.Punct)?.value?.asChar() != '=' }
+            val nonMarkerBounds =
+                RustTokenCursor(boundsToks).splitByTopLevelPunct('+').filter { b ->
+                    val bc = RustTokenCursor(b)
+                    val firstIdent = bc.cleanIdentAt(0)
+                    b.isNotEmpty() &&
+                        bc.punctCharAt(0) != '\'' &&
+                        !(bc.punctCharAt(0) == '?' && bc.cleanIdentAt(1) == "Sized") &&
+                        firstIdent !in markerTraits
+                }
+            if (nonMarkerBounds.size != 1) continue
+            val bound = nonMarkerBounds[0]
+            val bc = RustTokenCursor(bound)
+            val ltIdx = (0 until bc.size).firstOrNull { bc.punctCharAt(it) == '<' } ?: continue
+            val closeIdx = bc.skipBalancedAngles(ltIdx) ?: continue
+            if (closeIdx != bound.size || ltIdx <= 0) continue
+            val traitIdent = bc.cleanIdentAt(ltIdx - 1) ?: continue
+            if (traitIdent !in convertibleTraits) continue
+            val innerArgs =
+                RustTokenCursor(bound.subList(ltIdx + 1, closeIdx - 1))
+                    .splitByTopLevelPunct(',')
+                    .filter { it.isNotEmpty() && (it.firstOrNull() as? TokenTree.Punct)?.value?.asChar() != '\'' }
+            if (innerArgs.size == 1 && innerArgs[0].isNotEmpty()) {
+                out[tpName] = innerArgs[0]
+            }
+        }
+    }
+
     fun extractNonMethodFnParamTokenLists(
         startIdx: Int,
         skipLeadingSelfReceiver: Boolean = false,
     ): List<List<TokenTree>>? {
         val fnIdx = skipFnQualifiersToFnKeyword(startIdx) ?: return null
         var afterIdent = fnIdx + 2
+        val convertibleParamTargets = linkedMapOf<String, List<TokenTree>>()
         if (punctCharAt(afterIdent) == '<') {
-            afterIdent = skipBalancedAngles(afterIdent) ?: return null
+            val closeAngles = skipBalancedAngles(afterIdent) ?: return null
+            if (closeAngles > afterIdent + 1) {
+                collectSingleBoundConvertibleTargets(
+                    RustTokenCursor(trees.subList(afterIdent + 1, closeAngles - 1)).splitByTopLevelPunct(','),
+                    convertibleParamTargets,
+                )
+            }
+            afterIdent = closeAngles
         }
         val paramsGrp = groupAt(afterIdent, Delimiter.Parenthesis) ?: return null
+        var scan = afterIdent + 1
+        while (scan < size) {
+            if (punctCharAt(scan) == ';' || groupAt(scan, Delimiter.Brace) != null) break
+            if (identAt(scan) == "where") {
+                val whereStart = scan + 1
+                var whereEnd = whereStart
+                while (whereEnd < size && punctCharAt(whereEnd) != ';' && groupAt(whereEnd, Delimiter.Brace) == null) {
+                    whereEnd++
+                }
+                if (whereEnd > whereStart) {
+                    collectSingleBoundConvertibleTargets(
+                        RustTokenCursor(trees.subList(whereStart, whereEnd)).splitByTopLevelPunct(','),
+                        convertibleParamTargets,
+                    )
+                }
+                break
+            }
+            scan++
+        }
         val clauses =
             RustTokenCursor(paramsGrp.stream().toList())
                 .splitByTopLevelPunct(',')
@@ -1929,7 +2215,9 @@ internal class RustItemHeaderTokenScanner(
                 if (skipLeadingSelfReceiver && clauseIdx == 0) continue
                 return null
             }
-            paramTypes += RustTypeSliceInspector(stripped).extractBareFnParamTypeTokens()
+            val rawParamToks = RustTypeSliceInspector(stripped).extractBareFnParamTypeTokens()
+            val singleTp = if (rawParamToks.size == 1) RustTokenCursor(rawParamToks).cleanIdentAt(0) else null
+            paramTypes += if (singleTp != null) convertibleParamTargets[singleTp] ?: rawParamToks else rawParamToks
         }
         return paramTypes
     }
@@ -2136,14 +2424,20 @@ internal class RustItemHeaderTokenScanner(
                             rawAbiMode,
                             effectiveSelfOwnerKt,
                             implAssocTypes = implAssocTypes,
+                            subpkg = subpkg,
                         )
                     val retTy = sanitizeUnboundTypeParamsForCrateReturn(rawRetTy, unboundTypeParams)
                     if (pLists != null || retTy != null) {
                         sink.registerFnSig(subpkg, "$ownerKt.$ktMethod", pLists, retTy, false)
                     }
+                    val isReceiverMethod = bodyScanner.extractNonMethodFnParamTokenLists(kwIdx, skipLeadingSelfReceiver = false) == null
+                    val fnOwnConstSpecs = bodyScanner.extractFnConstParamSpecsFromHeader(kwIdx)
                     val combinedSpecs =
-                        (implConstSpecs + bodyScanner.extractFnConstParamSpecsFromHeader(kwIdx))
-                            .distinctBy { it.second }
+                        if (isReceiverMethod && ownerKt !in setOf("List", "MutableList", "Array")) {
+                            fnOwnConstSpecs
+                        } else {
+                            (implConstSpecs + fnOwnConstSpecs).distinctBy { it.second }
+                        }
                     if (pLists != null && combinedSpecs.isNotEmpty()) {
                         val combinedConsts = combinedSpecs.map { it.second }
                         val arrBindings = computeScannerConstArrayBindings(combinedSpecs, pLists)
@@ -2209,6 +2503,7 @@ internal class RustItemHeaderTokenScanner(
             subpkg: String = "",
             isUnion: Boolean = false,
             excludedTypeParamNames: Set<String> = emptySet(),
+            nullableStructFieldsOut: MutableSet<String>? = null,
         ): List<RawFieldTokenSpec> {
             val clauses = RustTokenCursor(bodyGroup.stream().toList()).splitByTopLevelPunct(',')
             val specs = mutableListOf<RawFieldTokenSpec>()
@@ -2216,6 +2511,12 @@ internal class RustItemHeaderTokenScanner(
             val makeNullableForUnion = isUnion && !rawAbiMode && !TranslationSession.finalStructs
 
             fun recordFieldQuickType(ktField: String, rhsSlice: RustTypeSliceInspector) {
+                if (nullableStructFieldsOut != null && rhsSlice.extractOptionAngleInnerTokens() != null) {
+                    nullableStructFieldsOut += "$ownerKtType.$ktField"
+                    if (subpkg.isNotEmpty()) {
+                        nullableStructFieldsOut += "$subpkg.$ownerKtType.$ktField"
+                    }
+                }
                 if (rhsSlice.containsExcludedTypeParam(excludedTypeParamNames)) return
                 rhsSlice.mapFieldTypeQuick(rawAbiMode)?.let { mappedTy ->
                     val recordedTy = if (makeNullableForUnion && !mappedTy.endsWith("?")) "$mappedTy?" else mappedTy

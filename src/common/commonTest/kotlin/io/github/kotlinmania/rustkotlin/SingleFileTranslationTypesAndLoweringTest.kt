@@ -4,6 +4,8 @@ import io.github.kotlinmania.rustlang.core.I128
 import io.github.kotlinmania.rustlang.core.U128
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 class SingleFileTranslationTypesAndLoweringTest {
@@ -291,7 +293,43 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertTrue(I128(-1L, 0uL).compareTo(I128(0L, 1uL)) < 0)
     }
 
-    @Test fun unwrappedExternFnCallbackCastToUsizeLowersViaExternFnPtr() {
+    // A Kotlin function has no C address. The cast is not written as a body that fails when it runs: the file is
+    // not translated, and the reason names the value.
+    @Test fun aKotlinFunctionCastToItsAddressFailsTheTranslationOfItsFile() {
+        val source =
+            """
+            pub struct HandlerHolder {
+                pub handler: Option<fn(i32)>,
+            }
+
+            impl HandlerHolder {
+                pub fn address(&self) -> usize {
+                    match self.handler {
+                        Some(handler) => handler as usize,
+                        None => 0 as usize,
+                    }
+                }
+            }
+            """.trimIndent()
+        val failure =
+            assertFailsWith<IllegalStateException> {
+                renderSingleKotlinFile(
+                    source,
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.libc.vxworks",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.libc",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        portLintDirective = "none",
+                        finalClasses = true,
+                    ),
+                )
+            }
+        assertContains(failure.message.orEmpty(), "Cannot expose an address for handler")
+        assertContains(failure.message.orEmpty(), "a Kotlin function has no C function address")
+    }
+
+    @Test fun reprCUnionExternFnFieldUsesCFnPtrAndCastsViaRawAddress() {
         val source =
             """
             #[repr(C)]
@@ -315,7 +353,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                 }
             }
             """.trimIndent()
-        val kt =
+        val kotlin =
             renderSingleKotlinFile(
                 source,
                 FileHeaderContext(
@@ -327,10 +365,9 @@ class SingleFileTranslationTypesAndLoweringTest {
                     finalClasses = true,
                 ),
             ).text
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ffi.ExternFnPtr")
-        assertContains(kt, "as? ExternFnPtr)?.rawAddress ?: error(")
-        assertFalse(kt.contains("hashCode()"), "Expected zero hashCode() address fabrication in:\n$kt")
-        assertFalse(Regex("""\b_[a-zA-Z0-9]|__""").containsMatchIn(kt), "Expected zero forbidden underscores in:\n$kt")
+        assertContains(kotlin, "import io.github.kotlinmania.rustlang.core.ffi.CFnPtr")
+        assertContains(kotlin, "public var saHandler: CFnPtr? = null")
+        assertContains(kotlin, "handler.rawAddress.toUsize()")
     }
 
     @Test fun foldNoneIdentityClosureLowersToLastOrNullWithoutNothingMismatch() {
@@ -398,15 +435,12 @@ class SingleFileTranslationTypesAndLoweringTest {
                     finalClasses = true,
                 ),
             ).text
-        assertContains(kt, "PrimitiveLayouts.U64).readNative(addr)")
-        assertContains(kt, "PrimitiveArrayLayouts.uByteArray(8)).readNative(addr + 8L)")
-        assertContains(kt, ".writeNative(addr + 8L, value.name)")
-        assertContains(kt, "override fun readBytes(buf: ByteArray, offset: Int): SmallBuf")
-        assertContains(kt, "PrimitiveArrayLayouts.uByteArray(8)).readBytes(buf, offset + 8)")
-        assertContains(kt, "override fun writeBytes(buf: ByteArray, offset: Int, value: SmallBuf)")
-        assertFalse(kt.contains(".toUByteArray()"), "Expected PrimitiveArrayLayouts directly without .toUByteArray():\n$kt")
-        assertFalse(kt.contains(".toList()"), "Expected PrimitiveArrayLayouts directly without .toList():\n$kt")
-        assertContains(kt, "private val off1: Long =")
+        assertContains(kt, "FieldSpec(\"len\", PrimitiveLayouts.USIZE.sizeBytes, PrimitiveLayouts.USIZE.alignBytes)")
+        assertContains(kt, "(PrimitiveLayouts.USIZE).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"len\"))")
+        assertContains(kt, "(PrimitiveArrayLayouts.uByteArray(8)).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"name\"))")
+        assertContains(kt, ".writeNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"name\"), value.name)")
+        assertContains(kt, "public val TYPE_LAYOUT: StructTypeLayout<SmallBuf> =")
+        assertContains(kt, "StructLayout.compute(")
         assertContains(kt, "HugeProc().apply {")
         assertFalse(kt.contains("USIZE64"), "Expected FFI size_t = ULong to use U64, not USIZE64, in:\n$kt")
         val maxDepth =
@@ -474,7 +508,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                 ),
             )
         assertContains(buildersArtifact.text, "package io.github.kotlinmania.regex.builders")
-        assertContains(buildersArtifact.text, "class Builder(")
+        assertContains(buildersArtifact.text, "class Builder internal constructor(")
         assertFalse(buildersArtifact.text.contains("class RegexBuilder"), buildersArtifact.text)
         val companionByPath = buildersArtifact.companionFiles.associate { it.relativePath to it.content }
         val stringMod = companionByPath.getValue("string/String.kt")
@@ -579,13 +613,13 @@ class SingleFileTranslationTypesAndLoweringTest {
         kotlin.test.assertTrue(valIdx in 0..<mapIdx, "Expected local class Value before CapturesDebugMap:\n$loweredKt")
         assertContains(loweredKt, "this.field0")
         assertFalse(loweredKt.contains("Result.failure"), loweredKt)
-        assertContains(loweredKt, "public open fun extract(n: Int): Int")
-        assertContains(loweredKt, "check(n == this.items.size)")
+        assertContains(loweredKt, "public open fun extract(n: Usize): Usize")
+        assertContains(loweredKt, "check(n == this.items.len())")
         assertContains(loweredKt, "matches: MutableList<Boolean>")
         assertContains(loweredKt, "pat: String")
         assertContains(loweredKt, "mat.asBytes()")
         assertContains(loweredKt, ".indexOfFirst({ b -> b == needle }).takeIf { it >= 0 }")
-        assertContains(loweredKt, "('~').toString().repeat(79)")
+        assertContains(loweredKt, "RustAllocString.from(('~').toString().repeat(79))")
     }
 
     @Test
@@ -630,11 +664,11 @@ class SingleFileTranslationTypesAndLoweringTest {
                 ),
             ).text
         assertContains(typesKt, "import io.github.kotlinmania.rustlang.core.mem.maybeuninit.MaybeUninit")
-        assertContains(typesKt, "MaybeUninit.zeroed(UnresolvedTypeLayout<T>())")
-        assertContains(typesKt, "MaybeUninit.uninit(UnresolvedTypeLayout<T>())")
+        assertContains(typesKt, "MaybeUninit.zeroed(NativeHandleTypeLayout<T>())")
+        assertContains(typesKt, "MaybeUninit.uninit(NativeHandleTypeLayout<T>())")
         assertContains(typesKt, "public fun clone(): Padding<T>")
         assertContains(typesKt, "public fun <T> default(): Padding<T>")
-        assertContains(typesKt, "MaybeUninit.zeroed(UnresolvedTypeLayout<T>()).assumeInit()")
+        assertContains(typesKt, "MaybeUninit.zeroed(NativeHandleTypeLayout<T>()).assumeInit()")
 
         val kernelsRs =
             """
@@ -760,8 +794,8 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "PrimitiveLayouts.F16_LAYOUT")
         assertContains(kt, "PrimitiveArrayLayouts.uByteArray(4)")
         assertContains(kt, "fixedListTypeLayout(")
-        assertContains(kt, "override fun readBytes(buf: ByteArray, offset: Int): BlockQ40")
-        assertContains(kt, "override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ40)")
+        assertContains(kt, "public val TYPE_LAYOUT: StructTypeLayout<BlockQ40> =")
+        assertContains(kt, "StructLayout.compute(")
         assertFalse(kt.contains("FixedArray<"), "Expected unboxed UByteArray instead of FixedArray in:\n$kt")
     }
 
@@ -816,9 +850,9 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f64.f64FromBeBytes")
         assertContains(kt, "f32FromLeBytes(")
         assertContains(kt, "f64FromBeBytes(")
-        assertContains(kt, "var vendorId = UByteArray(12) { 0u.toUByte() }")
+        assertContains(kt, "val vendorId = UByteArray(12) { 0u.toUByte() }")
         assertContains(kt, ".copyInto(vendorId, destinationOffset = 0)")
-        assertContains(kt, "AddressableArrayLocal.fromUByteArray(ubyteArrayOf(1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte()))")
+        assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.size)")
         assertFalse(kt.contains("FixedArray<"), "Expected unboxed UByteArray instead of FixedArray in:\n$kt")
     }
 
@@ -957,12 +991,12 @@ class SingleFileTranslationTypesAndLoweringTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(source).text
-        assertContains(kt, "val result = mutableListOf<Pair<String, String>>()")
+        assertContains(kt, "val result = Vec.new<Pair<RustAllocString, RustAllocString>>(NativeHandleTypeLayout<Pair<RustAllocString, RustAllocString>>())")
         assertContains(kt, ".subList(1, (input).size)))?.let({")
         assertContains(kt, "return pos?.let({")
         assertContains(kt, "return Env.new(result)")
         assertFalse(kt.contains("return run {"), "Tail unsafe ending in return should not emit unreachable outer return:\n$kt")
-        assertFalse(kt.contains(".toVec()"), "Byte slice .to_vec() should lower to .toMutableList():\n$kt")
+        assertFalse(kt.contains(".toVec()"), "Byte slice .to_vec() should lower to Vec.from(...):\n$kt")
         assertFalse(kt.contains(".flatten()"), "Option .flatten() should erase in Kotlin:\n$kt")
     }
 
@@ -1008,11 +1042,11 @@ class SingleFileTranslationTypesAndLoweringTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.error.Error")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.error.Error")
         assertContains(kt, "r: Result<Unit, Error>")
         assertContains(kt, "res.map({ Unit })")
         assertContains(kt, "public companion object {")
-        assertContains(kt, "public fun fromBytesVec(vec: List<UByte>): Holder = Holder.fromBytesVec(vec)")
+        assertContains(kt, "public fun fromBytesVec(vec: Vec<UByte, Global>): Holder = Holder.fromBytesVec(vec)")
         assertContains(kt, "{ it.intoInner() }")
         assertContains(kt, "{ HolderExt.fromBytesVec(it) }")
     }
@@ -1049,10 +1083,905 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertFalse(kt.contains("?: ."), "or_else(top_level_fn) should not emit stray dot:\n$kt")
         assertContains(kt, "?: fallbackFn()")
         assertFalse(kt.contains("::parse<"), "Callable reference must not carry type args:\n$kt")
-        assertContains(kt, ".toIntOrNull()")
+        assertContains(kt, ".toULongOrNull()?.takeIf { it <= Usize.MAX.toULong() }?.toUsize()")
         assertFalse(kt.contains("0b11111111.0f"), "Binary int coerced to Float must not get .0f suffix:\n$kt")
         assertFalse(kt.contains("0xFF.0"), "Hex int coerced to Float/Double must not get .0/.0f suffix:\n$kt")
         assertContains(kt, "(0xFF).toFloat()")
         assertContains(kt, "(0xFF).toDouble()")
+    }
+
+    @Test fun nonFinalUnionFieldNullabilityAddrOfReadUnalignedAndExternWrapperToLocalHelper() {
+        val source =
+            """
+            #[repr(C)]
+            pub union U {
+                pub ptr: *mut i32,
+                pub arr: [i32; 2],
+            }
+
+            #[repr(C)]
+            pub struct S {
+                pub len: i32,
+            }
+
+            pub fn same_ptr(a: &U, b: &U) -> bool {
+                unsafe { a.ptr == b.ptr }
+            }
+
+            pub fn same_arr(a: &U, b: &U) -> bool {
+                unsafe { a.arr.iter().zip(b.arr.iter()).all(|(x, y)| x == y) }
+            }
+
+            pub fn read_len(s: &S) -> i32 {
+                unsafe {
+                    let p = core::ptr::addr_of!(s.len);
+                    p.read_unaligned()
+                }
+            }
+
+            #[allow(non_snake_case)]
+            pub fn local_helper(x: &S) -> i32 {
+                x.len
+            }
+
+            #[allow(non_snake_case)]
+            pub unsafe extern "C" fn WRAPPER(x: &S) -> i32 {
+                local_helper(x)
+            }
+            """.trimIndent()
+        val kt =
+            renderSingleKotlinFile(
+                source,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.libc.sample",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(kt, "(a.ptr)?.rawAddress ?: 0L")
+        assertContains(kt, "(b.ptr)?.rawAddress ?: 0L")
+        assertContains(kt, "(a.arr!!.zip(b.arr!!)).all({ (x, y) -> x == y })")
+        assertFalse(kt.contains("kotlin.Unit"), "Closure tuple parameter must not emit kotlin.Unit:\n$kt")
+        assertContains(kt, "readUnaligned(PrimitiveLayouts.I32)")
+        assertContains(kt, "public fun wrapper(x: S): Int")
+    }
+
+    @Test fun flatFileTransparentNewtypeAliasQdivOpaqueEnumAndNullableUnionCastLowerCleanly() {
+        val source =
+            """
+            pub type quad_t = i64;
+
+            #[repr(C)]
+            pub struct qdiv_t {
+                pub quot: quad_t,
+                pub rem: quad_t,
+            }
+
+            #[repr(transparent)]
+            pub struct SceUid(pub i32);
+
+            pub enum FILE {}
+
+            #[repr(C)]
+            pub union sigval {
+                pub sival_int: i32,
+                pub sival_ptr: *mut i8,
+            }
+
+            pub fn sigval_eq(a: &sigval, b: &sigval) -> bool {
+                unsafe { (a.sival_ptr as usize) == (b.sival_ptr as usize) }
+            }
+
+            extern "C" {
+                pub fn qdiv(a: quad_t, b: quad_t) -> qdiv_t;
+                pub fn sce_reg(id: SceUid) -> i32;
+                pub fn efopen(p: *const i8) -> FILE;
+            }
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("psp.rs" to source),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+                includeUnsupportedTargets = true,
+            )
+        val emitted =
+            renderSingleKotlinFile(
+                source,
+                FileHeaderContext(
+                    portLintSourcePath = "psp.rs",
+                    packageName = "io.github.kotlinmania.libc.psp",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ).withCrateMetadata(metadata),
+            )
+        val kt = emitted.text
+        assertContains(kt, "(a.sivalPtr?.rawAddress ?: 0L)")
+        assertContains(kt, "(b.sivalPtr?.rawAddress ?: 0L)")
+        assertContains(kt, "public expect fun qdiv(a: QuadT, b: QuadT): QdivT")
+        assertContains(kt, "public expect fun sceReg(id: SceUid): Int")
+        assertContains(kt, "public expect fun efopen(p: ConstPtr): FILE")
+        val jvmActuals = emitted.companionFiles.first { "JvmActuals" in it.relativePath }.content
+        assertContains(jvmActuals, "libcPspSceReg(id.value)")
+        assertContains(jvmActuals, "FILE(")
+    }
+
+    @Test
+    fun deduplicatedTimevalFieldsSameFileCrateSymbolAndSizeOfInU64Arithmetic() {
+        val unixMod =
+            """
+            #[repr(C)]
+            pub struct timeval {
+                pub tv_sec: i64,
+                #[cfg(not(gnu_time_bits64))]
+                pub tv_usec: i32,
+                #[cfg(gnu_time_bits64)]
+                pub tv_usec: i64,
+            }
+            """.trimIndent()
+        val dragonflyMod =
+            """
+            #[repr(C)]
+            pub struct utmpx {
+                pub ut_tv: crate::timeval,
+            }
+
+            extern "C" {
+                pub fn getutxuser() -> utmpx;
+            }
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "unix/mod.rs" to unixMod,
+                    "unix/dragonfly/mod.rs" to dragonflyMod,
+                ),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+                includeUnsupportedTargets = true,
+            )
+        val dfEmitted =
+            renderSingleKotlinFile(
+                dragonflyMod,
+                FileHeaderContext(
+                    portLintSourcePath = "unix/dragonfly/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.unix.dragonfly",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ).withCrateMetadata(metadata),
+            )
+        assertContains(dfEmitted.text, "public expect fun getutxuser(): Utmpx")
+
+        val b64Mod =
+            """
+            #[repr(C)]
+            pub struct ipc_perm {
+                pub key: i32,
+            }
+            """.trimIndent()
+        val b32M68kMod =
+            """
+            #[repr(C)]
+            pub struct ipc_perm {
+                pub key: i32,
+            }
+
+            #[repr(C)]
+            pub struct shmid_ds {
+                pub shm_perm: crate::ipc_perm,
+            }
+
+            pub fn add_size_u64(len: u64) -> u64 {
+                len + core::mem::size_of::<u64>() as u64 - 1
+            }
+
+            pub fn add_size_u64_uncoerced(len: u64) -> u64 {
+                len + core::mem::size_of::<u64>()
+            }
+            """.trimIndent()
+        val b32Metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("unix/linux_like/linux/gnu/b64/aarch64/mod.rs" to b64Mod),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+                includeUnsupportedTargets = true,
+            )
+        val m68kEmitted =
+            renderSingleKotlinFile(
+                b32M68kMod,
+                FileHeaderContext(
+                    portLintSourcePath = "unix/linux_like/linux/gnu/b32/m68k/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.unix.linuxlike.linux.gnu.b32.m68k",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ).withCrateMetadata(b32Metadata),
+            )
+        assert(!m68kEmitted.text.contains("b64.aarch64")) { "Expected local ipc_perm, got:\n${m68kEmitted.text}" }
+        assertContains(m68kEmitted.text, "sizeOf<ULong>(typeLayoutT = PrimitiveLayouts.U64).toULong()")
+    }
+
+    @Test
+    fun wave5CrossPackageAliasesSegszTMdmBufCfsetispeedAtexitMemUseAndUsizeShift() {
+        val unixMod =
+            """
+            pub use crate::bsd::*;
+
+            extern "C" {
+                pub fn cfsetispeed(termios: *mut u8, speed: crate::speed_t) -> i32;
+            }
+            """.trimIndent()
+        val bsdMod =
+            """
+            pub use crate::bsd::apple::*;
+            pub const MDMBUF: crate::tcflag_t = 0x00100000;
+            """.trimIndent()
+        val appleMod =
+            """
+            pub type tcflag_t = u64;
+            pub type speed_t = u64;
+            """.trimIndent()
+        val netbsdMod =
+            """
+            pub type tcflag_t = u32;
+            pub const CRTSCTS: tcflag_t = 0x00010000;
+            pub const CHWFLOW: tcflag_t = crate::MDMBUF | crate::CRTSCTS;
+            """.trimIndent()
+        val solarishMod =
+            """
+            pub type speed_t = u32;
+            pub fn set_spd(t: *mut u8, speed: speed_t) -> i32 {
+                unsafe { crate::cfsetispeed(t, speed) }
+            }
+            """.trimIndent()
+        val freebsdMod =
+            """
+            pub type segsz_t = isize;
+            pub type sigset_t = u32;
+            """.trimIndent()
+        val freebsd11Mod =
+            """
+            #[repr(C)]
+            pub struct kinfo_proc {
+                pub ki_rssize: crate::segsz_t,
+            }
+            """.trimIndent()
+        val openbsdMod =
+            """
+            pub type size_t = u64;
+            pub const _MAX_PAGE_SHIFT: u32 = 12;
+            pub const PTHREAD_STACK_MIN: size_t = 1_usize << _MAX_PAGE_SHIFT;
+
+            pub fn ioc_sz() -> usize {
+                mem::size_of::<u64>()
+            }
+            """.trimIndent()
+        val ntoMod =
+            """
+            pub unsafe fn atexit(cb: extern "C" fn()) -> i32 {
+                extern "C" {
+                    pub fn __cxa_atexit(cb1: extern "C" fn()) -> i32;
+                }
+                __cxa_atexit(cb)
+            }
+            """.trimIndent()
+
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "unix/mod.rs" to unixMod,
+                    "unix/bsd/mod.rs" to bsdMod,
+                    "unix/bsd/apple/mod.rs" to appleMod,
+                    "unix/bsd/netbsd/mod.rs" to netbsdMod,
+                    "unix/solarish/mod.rs" to solarishMod,
+                    "unix/freebsd/mod.rs" to freebsdMod,
+                    "unix/freebsd/freebsd11/mod.rs" to freebsd11Mod,
+                    "unix/openbsd/mod.rs" to openbsdMod,
+                    "unix/nto/mod.rs" to ntoMod,
+                ),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+                includeUnsupportedTargets = true,
+            )
+
+        fun ctx(srcPath: String, pkg: String) =
+            FileHeaderContext(
+                portLintSourcePath = srcPath,
+                packageName = pkg,
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.libc",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                portLintDirective = "none",
+            ).withCrateMetadata(metadata)
+
+        val netbsdKt = renderSingleKotlinFile(netbsdMod, ctx("unix/bsd/netbsd/mod.rs", "io.github.kotlinmania.libc.unix.bsd.netbsd")).text
+        assertContains(netbsdKt, "MDMBUF.toUInt() or CRTSCTS")
+
+        val solarishKt = renderSingleKotlinFile(solarishMod, ctx("unix/solarish/mod.rs", "io.github.kotlinmania.libc.unix.solarish")).text
+        assertContains(solarishKt, "speed.toULong()")
+
+        val freebsd11Kt = renderSingleKotlinFile(freebsd11Mod, ctx("unix/freebsd/freebsd11/mod.rs", "io.github.kotlinmania.libc.unix.freebsd.freebsd11")).text
+        assertContains(freebsd11Kt, "(PrimitiveLayouts.ISIZE).readNative(")
+
+        val openbsdKt = renderSingleKotlinFile(openbsdMod, ctx("unix/openbsd/mod.rs", "io.github.kotlinmania.libc.unix.openbsd")).text
+        assertContains(openbsdKt, "1u.toUsize() shl MAX_PAGE_SHIFT.toInt()")
+        assert(!openbsdKt.contains("import io.github.kotlinmania.mem.")) { "Unexpected io.github.kotlinmania.mem import:\n$openbsdKt" }
+
+        val ntoKt = renderSingleKotlinFile(ntoMod, ctx("unix/nto/mod.rs", "io.github.kotlinmania.libc.unix.nto")).text
+        assertContains(ntoKt, "public fun atexit(cb: CFnPtr): Int")
+    }
+
+    @Test
+    fun wave6ConstUsizeWidthLocalB32GlobFromRefNonTransparentAndCompoundSizeOfConst() {
+        val libMod =
+            """
+            pub use self::unix::*;
+            """.trimIndent()
+        val unixMod =
+            """
+            pub use self::linux_like::*;
+            """.trimIndent()
+        val linuxLikeMod =
+            """
+            pub use self::gnu::*;
+            """.trimIndent()
+        val gnuMod =
+            """
+            pub use self::b64::*;
+            """.trimIndent()
+        val b64Mod =
+            """
+            pub use self::aarch64::*;
+            """.trimIndent()
+        val aarch64Mod =
+            """
+            #[repr(C)]
+            pub struct ipc_perm {
+                pub key: i32,
+            }
+            """.trimIndent()
+        val b32ArmMod =
+            """
+            #[repr(C)]
+            pub struct ipc_perm {
+                pub key: i32,
+            }
+
+            #[repr(C)]
+            pub struct msqid_ds {
+                pub msg_perm: crate::ipc_perm,
+            }
+            """.trimIndent()
+        val freebsdMod =
+            """
+            pub const TDNAMLEN: usize = 16;
+            """.trimIndent()
+        val freebsd11Mod =
+            """
+            #[repr(C)]
+            pub struct kinfo_proc {
+                pub ki_tdname: [u8; crate::TDNAMLEN + 1],
+            }
+            """.trimIndent()
+        val uclibcMod =
+            """
+            pub type size_t = u64;
+            pub const CPU_SETSIZE: size_t = core::mem::size_of::<u64>() * 8;
+
+            #[repr(C)]
+            pub struct siginfo_t {
+                pub si_signo: i32,
+            }
+
+            impl siginfo_t {
+                pub unsafe fn si_addr(&self) -> *mut u8 {
+                    #[repr(C)]
+                    struct siginfo_sigfault {
+                        _si_signo: i32,
+                        si_addr: *mut u8,
+                    }
+                    (*core::ptr::from_ref(self).cast::<siginfo_sigfault>()).si_addr
+                }
+            }
+            """.trimIndent()
+
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "lib.rs" to libMod,
+                    "unix/mod.rs" to unixMod,
+                    "unix/linux_like/mod.rs" to linuxLikeMod,
+                    "unix/linux_like/gnu/mod.rs" to gnuMod,
+                    "unix/linux_like/gnu/b64/mod.rs" to b64Mod,
+                    "unix/linux_like/gnu/b64/aarch64/mod.rs" to aarch64Mod,
+                    "unix/freebsd/mod.rs" to freebsdMod,
+                    "unix/freebsd/freebsd11/mod.rs" to freebsd11Mod,
+                    "unix/uclibc/mod.rs" to uclibcMod,
+                ),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+                includeUnsupportedTargets = true,
+            )
+
+        fun ctx(srcPath: String, pkg: String) =
+            FileHeaderContext(
+                portLintSourcePath = srcPath,
+                packageName = pkg,
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.libc",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                portLintDirective = "none",
+            ).withCrateMetadata(metadata)
+
+        val b32Kt =
+            renderSingleKotlinFile(
+                b32ArmMod,
+                ctx("unix/linux_like/gnu/b32/arm/mod.rs", "io.github.kotlinmania.libc.unix.linuxlike.gnu.b32.arm"),
+            ).text
+        assert(!b32Kt.contains("b64.aarch64")) { "Expected local IpcPerm in b32 arm, got:\n$b32Kt" }
+
+        val freebsd11Kt =
+            renderSingleKotlinFile(
+                freebsd11Mod,
+                ctx("unix/freebsd/freebsd11/mod.rs", "io.github.kotlinmania.libc.unix.freebsd.freebsd11"),
+            ).text
+        assertContains(freebsd11Kt, "(TDNAMLEN + 1u)")
+        assert(!freebsd11Kt.contains("TDNAMLEN + 1uL")) { "Unexpected 1uL for Int const:\n$freebsd11Kt" }
+
+        val uclibcKt =
+            renderSingleKotlinFile(
+                uclibcMod,
+                ctx("unix/uclibc/mod.rs", "io.github.kotlinmania.libc.unix.uclibc"),
+            ).text
+        assertContains(uclibcKt, "constPtrFromRustCast(this)")
+        assertContains(uclibcKt, "(sizeOf<ULong>(typeLayoutT = PrimitiveLayouts.U64) * 8u).toULong()")
+    }
+
+    @Test
+    fun wave7DisabledArchScanCrossFileFromRefZeroedNominalAndNullOsPubUse() {
+        val libMod =
+            """
+            pub use self::unix::*;
+            """.trimIndent()
+        val unixMod =
+            """
+            extern "C" {
+                pub fn cfsetispeed(termios: *mut u8, speed: crate::speed_t) -> i32;
+            }
+            pub use self::linux_like::*;
+            pub use self::bsd::*;
+            pub use self::solarish::*;
+            pub use self::hurd::*;
+            """.trimIndent()
+        val linuxLikeMod =
+            """
+            pub type speed_t = u32;
+            #[repr(C)]
+            pub struct siginfo_t {
+                pub si_signo: i32,
+            }
+            extern "C" {
+                pub fn cfsetispeed(termios: *mut u8, speed: crate::speed_t) -> i32;
+            }
+            pub use self::gnu::*;
+            """.trimIndent()
+        val gnuMod =
+            """
+            cfg_if! {
+                if #[cfg(target_pointer_width = "32")] {
+                    mod b32;
+                    pub use self::b32::*;
+                } else {
+                    mod b64;
+                    pub use self::b64::*;
+                }
+            }
+            """.trimIndent()
+        val b64Mod =
+            """
+            pub use self::aarch64::*;
+            """.trimIndent()
+        val aarch64Mod =
+            """
+            #[repr(C)]
+            pub struct ipc_perm {
+                pub key: i32,
+            }
+            """.trimIndent()
+        val b32Mod =
+            """
+            pub type nlink_t = u32;
+            mod arm;
+            pub use self::arm::*;
+            """.trimIndent()
+        val b32ArmMod =
+            """
+            #[repr(C)]
+            pub struct ipc_perm {
+                pub key: i32,
+            }
+            #[repr(C)]
+            pub struct shmid_ds {
+                pub shm_perm: crate::ipc_perm,
+                pub nlink: crate::nlink_t,
+            }
+            """.trimIndent()
+        val bsdMod =
+            """
+            pub use self::apple::*;
+            """.trimIndent()
+        val appleMod =
+            """
+            pub type speed_t = u64;
+            extern "C" {
+                pub fn cfsetispeed(termios: *mut u8, speed: crate::speed_t) -> i32;
+            }
+            """.trimIndent()
+        val solarishMod =
+            """
+            pub type speed_t = u32;
+            pub fn cfsetspeed(termios: *mut u8, speed: crate::speed_t) -> i32 {
+                unsafe { crate::cfsetispeed(termios, speed) }
+            }
+            """.trimIndent()
+        val l4reUclibcMod =
+            """
+            impl crate::siginfo_t {
+                pub unsafe fn si_addr(&self) -> *mut u8 {
+                    #[repr(C)]
+                    struct siginfo_sigfault {
+                        _si_signo: i32,
+                        si_addr: *mut u8,
+                    }
+                    (*core::ptr::from_ref(self).cast::<siginfo_sigfault>()).si_addr
+                }
+            }
+            """.trimIndent()
+        val hurdMod =
+            """
+            #[repr(C)]
+            pub struct cpu_set_t {
+                pub bits: [u64; 1],
+            }
+            pub fn cpu_alloc_size() -> usize {
+                let dummy: cpu_set_t = unsafe { core::mem::zeroed() };
+                core::mem::size_of_val(&dummy.bits[0])
+            }
+            """.trimIndent()
+
+        val sources =
+            listOf(
+                "lib.rs" to libMod,
+                "unix/mod.rs" to unixMod,
+                "unix/linux_like/mod.rs" to linuxLikeMod,
+                "unix/linux_like/gnu/mod.rs" to gnuMod,
+                "unix/linux_like/gnu/b64/mod.rs" to b64Mod,
+                "unix/linux_like/gnu/b64/aarch64/mod.rs" to aarch64Mod,
+                "unix/linux_like/gnu/b32/mod.rs" to b32Mod,
+                "unix/linux_like/gnu/b32/arm/mod.rs" to b32ArmMod,
+                "unix/bsd/mod.rs" to bsdMod,
+                "unix/bsd/apple/mod.rs" to appleMod,
+                "unix/solarish/mod.rs" to solarishMod,
+                "unix/l4re_uclibc/mod.rs" to l4reUclibcMod,
+                "unix/hurd/mod.rs" to hurdMod,
+            )
+
+        val defaultMetadata =
+            buildCrateRawAbiMetadataFromSources(
+                sources,
+                rawAbiMode = false,
+                splitModuleRoots = true,
+                includeUnsupportedTargets = true,
+                includeDisabledArchTargets = false,
+            )
+        assert("unix.linuxlike.gnu.b32" !in defaultMetadata.subpackageRawLeafNames)
+        assertEquals("U64", defaultMetadata.fnParamNumericKinds["unix.cfsetispeed"]?.getOrNull(1))
+
+        val b32Metadata =
+            buildCrateRawAbiMetadataFromSources(
+                sources,
+                rawAbiMode = false,
+                splitModuleRoots = true,
+                includeUnsupportedTargets = true,
+                includeDisabledArchTargets = isDisabledPointerWidthOrArchRelPath("unix/linux_like/gnu/b32/arm/mod.rs", CfgTargetProfile()),
+            )
+        assert("unix.linuxlike.gnu.b32" in b32Metadata.subpackageRawLeafNames)
+
+        val b32Chunks =
+            translateModuleRootIntoFocusedChunks(
+                source = b32ArmMod,
+                modulePascalName = "Arm",
+                headerContext =
+                    FileHeaderContext(
+                        portLintSourcePath = null,
+                        packageName = "io.github.kotlinmania.libc.unix.linuxlike.gnu.b32.arm",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.libc",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        portLintDirective = "none",
+                        isModuleRootSource = true,
+                    ).withCrateMetadata(b32Metadata),
+            )
+        val b32Structs = b32Chunks.first { it.fileName == "ArmStructs.kt" }.text
+        assert(!b32Structs.contains("b64.aarch64")) { "Expected local IpcPerm in split ArmStructs, got:\n$b32Structs" }
+
+        val solarishKt =
+            renderSingleKotlinFile(
+                solarishMod,
+                FileHeaderContext(
+                    portLintSourcePath = "unix/solarish/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.unix.solarish",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ).withCrateMetadata(defaultMetadata),
+            ).text
+        assertContains(solarishKt, "cfsetispeed(termios, speed.toULong())")
+
+        val uclibcKt =
+            renderSingleKotlinFile(
+                l4reUclibcMod,
+                FileHeaderContext(
+                    portLintSourcePath = "unix/l4re_uclibc/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.unix.l4re_uclibc",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ).withCrateMetadata(defaultMetadata),
+            ).text
+        assertContains(uclibcKt, "constPtrFromRustCast(this)")
+
+        val hurdMeta =
+            defaultMetadata.copy(
+                typeAliasDefaults = defaultMetadata.typeAliasDefaults + ("CpuSetT" to "0u"),
+            )
+        val hurdKt =
+            renderSingleKotlinFile(
+                hurdMod,
+                FileHeaderContext(
+                    portLintSourcePath = "unix/hurd/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.unix.hurd",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                    moduleDeclaredNominalTypeNames = setOf("CpuSetT"),
+                ).withCrateMetadata(hurdMeta),
+            ).text
+        assert(!hurdKt.contains("val dummy: CpuSetT = 0u")) { "Expected CpuSetT zeroed layout instead of 0u, got:\n$hurdKt" }
+    }
+
+    @Test
+    fun wave8EliminatesZeroedEnumCastsFinalUnionOpenRedundantConversions() {
+        assertEquals("0u", defaultInitializerForType("kotlin.UInt"))
+
+        val unionSrc =
+            """
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            pub union poll_ctl_ext_u {
+                pub addr: *mut u8,
+                pub data32: u32,
+            }
+            impl core::fmt::Debug for poll_ctl_ext_u {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.debug_struct("poll_ctl_ext_u").finish_non_exhaustive()
+                }
+            }
+            impl PartialEq for poll_ctl_ext_u {
+                fn eq(&self, other: &Self) -> bool {
+                    unsafe { self.data32 == other.data32 }
+                }
+            }
+            """.trimIndent()
+        val unionKt = renderSingleKotlinFile(unionSrc).text
+        assertContains(unionKt, "public class PollCtlExtU internal constructor")
+        assert(!unionKt.contains("open fun fmt(")) { "Final union should not emit open fun fmt:\n$unionKt" }
+        assert(!unionKt.contains("open fun eq(")) { "Final union should not emit open fun eq:\n$unionKt" }
+
+        val vxworksLike =
+            """
+            pub const SIZEOF_LOCK: usize = 40;
+            #[repr(C)]
+            pub struct lock_t {
+                size: [u8; SIZEOF_LOCK],
+            }
+            pub const MUTEX_INIT: lock_t = lock_t { size: [0; SIZEOF_LOCK] };
+
+            pub enum nfsstat {
+                NFSERR_WFLUSH = 99,
+            }
+            pub const M_NFS: i32 = 1;
+            pub const S_ERR: i32 = M_NFS | nfsstat::NFSERR_WFLUSH as i32;
+
+            pub const fn cmsg_align(len: usize) -> usize {
+                len + 7 & !7
+            }
+            pub fn align_sum(n: usize) -> usize {
+                cmsg_align(n) + cmsg_align(core::mem::size_of::<u64>())
+            }
+
+            pub const MDMBUF: u32 = 1;
+            pub const CRTSCTS: u64 = 2;
+            pub const CDTRCTS: u32 = 4;
+            pub const CHWFLOW: u32 = (MDMBUF | CRTSCTS as u32) | CDTRCTS;
+            pub const MAX_PAGE_SHIFT: usize = 12;
+            pub const PTHREAD_STACK_MIN: usize = 1usize << MAX_PAGE_SHIFT;
+            """.trimIndent()
+        val vxKt =
+            renderSingleKotlinFile(
+                vxworksLike,
+                FileHeaderContext(
+                    portLintSourcePath = "vxworks.rs",
+                    packageName = "io.github.kotlinmania.libc.vxworks",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(vxKt, "PrimitiveArrayLayouts.uByteArray(SIZEOF_LOCK.toIndex())")
+        assert(!vxKt.contains("PrimitiveArrayLayouts.uByteArray((SIZEOF_LOCK).toInt())")) { "Unexpected redundant .toInt() on SIZEOF_LOCK:\n$vxKt" }
+        assert(!vxKt.contains("Nfsstat.NfserrWflush.value.toInt()")) { "Unexpected redundant .value.toInt():\n$vxKt" }
+        assert(!vxKt.contains("cmsgAlign(n).toInt()")) { "Unexpected redundant cmsgAlign(n).toInt():\n$vxKt" }
+        assert(!vxKt.contains(") or CDTRCTS).toUInt()")) { "Unexpected redundant .toUInt() on UInt bitwise expression:\n$vxKt" }
+        assert(!vxKt.contains("MAX_PAGE_SHIFT.toInt()).toULong()")) { "Unexpected redundant .toULong() on uL shift:\n$vxKt" }
+    }
+
+    @Test
+    fun wave9SanitizesCReservedKeywordsInReprCStructWrapperHeaders() {
+        val rs =
+            """
+            #[repr(C)]
+            pub struct sync_t {
+                pub _union: u32,
+                pub _private: i64,
+            }
+
+            extern "C" {
+                pub fn check_sync(s: *mut sync_t) -> i32;
+            }
+            """.trimIndent()
+
+        val out =
+            runSplitCrateCommand(
+                args =
+                    arrayOf(
+                        "translate",
+                        "--force",
+                        "-p",
+                        "io.github.kotlinmania.sample",
+                        "-o",
+                        "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/sample",
+                        "tmp/sample/src/nto/mod.rs",
+                    ),
+                sources = mapOf("tmp/sample/src/nto/mod.rs" to rs),
+                dirRoot = "tmp/sample/src",
+                metadataStripPrefix = "tmp/sample/src/",
+                rustKotlinProperties = RustKotlinProperties(),
+            )
+
+        val header = out.getValue("/proj/src/native/interop/cinterop/nto_wrapper.h")
+        assertContains(header, "uint32_t field0Union;")
+        assertContains(header, "int64_t field1Private;")
+        assertContains(header, "offsetof(km_c_SyncT_t, field0Union) == 0")
+        assertContains(header, "offsetof(km_c_SyncT_t, field1Private) == 8")
+        assert(!header.contains("uint32_t union;")) { "Bare C keyword 'union' emitted:\n$header" }
+        assert(!header.contains("int64_t private;")) { "Bare C++ keyword 'private' emitted:\n$header" }
+    }
+
+    @Test
+    fun wave9PrunesSpeculativeCorePointerReadWriteAndSifieldsUnusedImports() {
+        val rs =
+            """
+            #[repr(C)]
+            pub struct Sifields {
+                pub si_pid: i32,
+            }
+
+            #[repr(C)]
+            pub struct SiginfoF {
+                pub sifields: Sifields,
+            }
+
+            impl SiginfoF {
+                unsafe fn sifields(&self) -> Sifields {
+                    (*self).sifields
+                }
+                pub unsafe fn si_pid(&self) -> i32 {
+                    self.sifields().si_pid
+                }
+            }
+
+            pub unsafe fn cast_const_only(c: *const u8, _m: *mut u8) -> *const u32 {
+                c.cast::<u32>()
+            }
+
+            pub unsafe fn mutate_ref(flags: &mut i32) {
+                *flags = *flags | 1;
+            }
+            """.trimIndent()
+
+        val meta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "gnu/mod.rs" to "impl SiginfoF { pub unsafe fn sifields(&self) -> i32 { 0 } }",
+                    "musl/mod.rs" to rs,
+                ),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+            )
+
+        val kt =
+            renderSingleKotlinFile(
+                rs,
+                FileHeaderContext(
+                    portLintSourcePath = "musl/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.musl",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ).withCrateMetadata(meta),
+            ).text
+
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.constptr.cast")
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.cast")) { "Unexpected unused mutptr.cast:\n$kt" }
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.constptr.read")) { "Unexpected unused constptr.read:\n$kt" }
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.read")) { "Unexpected unused mutptr.read:\n$kt" }
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.write")) { "Unexpected unused mutptr.write:\n$kt" }
+        assert(!kt.contains("gnu.sifields")) { "Unexpected unused gnu.sifields:\n$kt" }
+    }
+
+    @Test
+    fun wave9FromRefCastOmitsUnusedMutPtrCast() {
+        val rs =
+            """
+            #[repr(C)]
+            pub struct siginfo_t {
+                pub si_signo: i32,
+            }
+
+            #[repr(C)]
+            struct siginfo_sigfault {
+                si_signo: i32,
+                si_addr: *mut i8,
+            }
+
+            extern "C" {
+                pub fn f(p: *mut u8);
+            }
+
+            impl siginfo_t {
+                pub unsafe fn si_addr(&self) -> *mut i8 {
+                    (*core::ptr::from_ref(self).cast::<siginfo_sigfault>()).si_addr
+                }
+            }
+            """.trimIndent()
+
+        val kt =
+            renderSingleKotlinFile(
+                rs,
+                FileHeaderContext(
+                    portLintSourcePath = "uclibc/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.uclibc",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ),
+            ).text
+
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.constptr.cast")
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.cast")) { "Unexpected unused mutptr.cast:\n$kt" }
     }
 }

@@ -827,6 +827,7 @@ internal class DeclarativeTypePathPatternRule(
         declaredTypeNames: Set<String>,
         crateDeclaredTypes: Set<String> = emptySet(),
         coreNs: String,
+        allocNs: String = CoreIntrinsicLowering.DEFAULT_ALLOC_NAMESPACE,
         onImport: (String) -> Unit,
     ): String? {
         if (rawName !in names) return null
@@ -840,6 +841,7 @@ internal class DeclarativeTypePathPatternRule(
             when (key) {
                 "rawName" -> rawName
                 "coreNs" -> coreNs
+                "allocNs" -> allocNs
                 "last" -> typeArgs.lastOrNull()
                 "args" -> typeArgs.joinToString(", ")
                 else -> key.toIntOrNull()?.let { typeArgs.getOrNull(it) }
@@ -972,6 +974,7 @@ internal class DeclarativeCalleePatternRule(
     val maxArity: Int?,
     val calleeGuard: String?,
     val unlessDeclaredTypes: Set<String>,
+    val unlessCrateTypes: Set<String>,
     val unlessDeclaredTopFns: Set<String>,
     val unlessTopSignatures: Set<String>,
     val action: DeclarativeReplacementAction,
@@ -983,6 +986,7 @@ internal class DeclarativeCalleePatternRule(
         declaredTypeNames: Set<String>,
         declaredTopLevelFnRawNames: Set<String>,
         topLevelSignatureCounts: Map<String, Int>,
+        crateDeclaredTypes: Set<String> = emptySet(),
         guardPredicate: (String) -> Boolean = { true },
     ): Boolean {
         if (arity != null && argCount != arity) return false
@@ -995,6 +999,7 @@ internal class DeclarativeCalleePatternRule(
                 (exactCallees.isEmpty() && suffixCallees.isEmpty() && calleeGuard != null)
         if (!nameMatched) return false
         if (unlessDeclaredTypes.any { it in declaredTypeNames }) return false
+        if (unlessCrateTypes.any { it in declaredTypeNames || it in crateDeclaredTypes }) return false
         if (unlessDeclaredTopFns.any { it in declaredTopLevelFnRawNames }) return false
         if (unlessTopSignatures.any { it in topLevelSignatureCounts }) return false
         if (calleeGuard != null && !guardPredicate(calleeGuard)) return false
@@ -1013,6 +1018,7 @@ internal class DeclarativeCalleePatternRule(
                 maxArity = node.optionalInt("maxArity"),
                 calleeGuard = node.optionalString("calleeGuard"),
                 unlessDeclaredTypes = node.optionalWordSet("unlessDeclaredTypes"),
+                unlessCrateTypes = node.optionalWordSet("unlessCrateTypes"),
                 unlessDeclaredTopFns = node.optionalWordSet("unlessDeclaredTopFns"),
                 unlessTopSignatures = node.optionalWordSet("unlessTopSignatures"),
                 action = DeclarativeReplacementAction.fromYaml(node),
@@ -1146,6 +1152,7 @@ internal class DeclarativeItemWrapperMacroRule(
     val superAttr: String?,
     val superCtorTemplate: YamlTemplate?,
     val forceOpenClass: Boolean,
+    val synthesizeProtocolTypeImpl: Boolean = false,
 ) {
     companion object {
         fun fromYaml(node: YamlNode.Mapping): DeclarativeItemWrapperMacroRule =
@@ -1155,6 +1162,7 @@ internal class DeclarativeItemWrapperMacroRule(
                 superAttr = node.optionalString("superAttr"),
                 superCtorTemplate = node.optionalString("superCtorTemplate")?.let(YamlTemplate::compile),
                 forceOpenClass = node.bool("forceOpenClass", default = false),
+                synthesizeProtocolTypeImpl = node.bool("synthesizeProtocolTypeImpl", default = false),
             )
     }
 }

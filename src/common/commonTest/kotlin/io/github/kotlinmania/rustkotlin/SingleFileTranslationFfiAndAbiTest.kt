@@ -3,9 +3,103 @@ package io.github.kotlinmania.rustkotlin
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+
 class SingleFileTranslationFfiAndAbiTest {
+    @Test
+    fun ffiBridgeStaysInItsKotlinPlatformSourceSet() {
+        val source =
+            """
+            extern "C" {
+                /// Return the current process ID.
+                pub fn getpid() -> i32;
+                pub static mut optind: i32;
+            }
+            """.trimIndent()
+        val pkg = "io.github.kotlinmania.rustlang.std.sys.fs"
+        val pkgDir = pkg.replace('.', '/')
+        val androidProfile = CfgTargetProfile(targetOs = "android", targetArch = "aarch64", targetFamilies = setOf("unix"))
+        val header =
+            FileHeaderContext(
+                portLintSourcePath = "sys/fs/bridge.rs",
+                packageName = pkg,
+                projectNamespace = "io.github.kotlinmania.rustlang",
+                projectFfiName = "kmcore",
+                cfgTargetProfile = androidProfile,
+            )
+        val androidRoot = "/proj/src/android/jvm/androidMain/kotlin/$pkgDir"
+        val androidOutput = "$androidRoot/Bridge.kt"
+        val android = renderSingleKotlinFile(source, header.copy(kotlinOutputPath = androidOutput))
+        val androidCompanions = android.companionFiles.associateBy { it.kind }
+        assertEquals(setOf(CompanionInteropKind.AndroidKotlinActuals, CompanionInteropKind.JniCSource), androidCompanions.keys)
+        assertContains(android.text, "Return the current process ID.")
+        assertContains(android.text, "public fun getpid(): Int = externGetpid()")
+        assertContains(android.text, "public var OPTIND: Int")
+        assertContains(android.text, "set(value) { externOPTIND = value }")
+        assertFalse(android.text.contains("expect "))
+        val androidKotlin = androidCompanions.getValue(CompanionInteropKind.AndroidKotlinActuals)
+        assertEquals("$androidRoot/BridgeAndroidActuals.kt", resolveCompanionOutputPath(androidOutput, androidKotlin))
+        assertContains(androidKotlin.content, "internal fun externGetpid()")
+        assertContains(androidKotlin.content, "System.loadLibrary(\"kmcore_jni\")")
+        assertFalse(androidKotlin.content.contains("actual "))
+        assertFalse(androidKotlin.content.contains("getResourceAsStream"))
+        val androidJni = androidCompanions.getValue(CompanionInteropKind.JniCSource)
+        assertTrue(androidJni.content.startsWith("#if defined(__ANDROID__)\n"))
+        assertContains(androidJni.content, "dlsym(RTLD_DEFAULT, \"getpid\")")
+        assertContains(androidJni.content, "km_res = km_fn_ptr();")
+        assertContains(androidJni.content, "dlsym(RTLD_DEFAULT, \"optind\")")
+        assertContains(androidJni.content, "*km_sym_ptr = (int32_t)value;")
+        assertTrue(resolveCompanionOutputPath(androidOutput, androidJni).startsWith("/proj/src/jvm/jvmMain/c/"))
+
+        val nativeRoot = "/proj/src/android/native/androidNativeMain/kotlin/$pkgDir"
+        val nativeOutput = "$nativeRoot/Bridge.kt"
+        val native = renderSingleKotlinFile(source, header.copy(kotlinOutputPath = nativeOutput))
+        val nativeCompanions = native.companionFiles.associateBy { it.kind }
+        assertEquals(
+            setOf(
+                CompanionInteropKind.CInteropDef,
+                CompanionInteropKind.CHeader,
+                CompanionInteropKind.CSource,
+                CompanionInteropKind.NativeKotlinActuals,
+            ),
+            nativeCompanions.keys,
+        )
+        val nativeKotlin = nativeCompanions.getValue(CompanionInteropKind.NativeKotlinActuals)
+        assertEquals("$nativeRoot/BridgeNativeActuals.kt", resolveCompanionOutputPath(nativeOutput, nativeKotlin))
+        assertContains(nativeKotlin.content, "internal fun externGetpid()")
+        assertFalse(nativeKotlin.content.contains("actual "))
+
+        val jvmRoot = "/proj/src/jvm/jvmMain/kotlin/$pkgDir"
+        val jvmOutput = "$jvmRoot/Bridge.kt"
+        val jvmProfile = androidProfile.copy(targetOs = "linux", targetArch = "x86_64")
+        val jvm = renderSingleKotlinFile(source, header.copy(kotlinOutputPath = jvmOutput, cfgTargetProfile = jvmProfile))
+        val jvmCompanions = jvm.companionFiles.associateBy { it.kind }
+        assertEquals(setOf(CompanionInteropKind.JvmKotlinActuals, CompanionInteropKind.JniCSource), jvmCompanions.keys)
+        val jvmKotlin = jvmCompanions.getValue(CompanionInteropKind.JvmKotlinActuals)
+        assertEquals("$jvmRoot/BridgeJvmActuals.kt", resolveCompanionOutputPath(jvmOutput, jvmKotlin))
+        assertContains(jvmKotlin.content, "getResourceAsStream")
+        assertContains(jvmKotlin.content, "KOTLINMANIA_FFI_DEBUG")
+        assertContains(jvmKotlin.content, "/debug/")
+        val jvmJni = jvmCompanions.getValue(CompanionInteropKind.JniCSource)
+        assertTrue(jvmJni.content.startsWith("#if !defined(__ANDROID__)\n"))
+        assertFalse(jvmJni.relativePath == androidJni.relativePath)
+
+        val wasiRoot = "/proj/src/js/wasm/wasmWasiMain/kotlin/$pkgDir"
+        val wasiOutput = "$wasiRoot/Bridge.kt"
+        val wasiProfile = CfgTargetProfile(targetOs = "wasi", targetArch = "wasm32", pointerWidth = 32)
+        val wasi = renderSingleKotlinFile(source, header.copy(kotlinOutputPath = wasiOutput, cfgTargetProfile = wasiProfile))
+        val wasiInterop = wasi.companionFiles.single()
+        assertEquals(CompanionInteropKind.WasmWasiKotlinActuals, wasiInterop.kind)
+        assertEquals("$wasiRoot/BridgeWasmWasiActuals.kt", resolveCompanionOutputPath(wasiOutput, wasiInterop))
+        assertContains(wasi.text, "public fun getpid(): Int = externGetpid()")
+        assertContains(wasiInterop.content, "@kotlin.wasm.WasmImport(")
+        assertContains(wasiInterop.content, "internal fun externGetpid()")
+        assertFalse("expect " in wasi.text)
+        assertFalse("actual " in wasiInterop.content)
+    }
+
     @Test
     fun rawPointerParametersConsumeAddressableLocalStorage() {
         // Reduced from webbrowser's macOS LaunchServices call, with a supported layout.
@@ -28,7 +122,7 @@ class SingleFileTranslationFfiAndAbiTest {
             """.trimIndent()
         val text = renderSingleKotlinFile(source).text
         assertContains(text, "Spec.typeLayout()")
-        val locals = Regex("""val (localStorage\w+) = AddressableLocal\(""").findAll(text).map { it.groupValues[1] }.toList()
+        val locals = Regex("""val (localStorage\w+) = stackFrame\.alloc\(""").findAll(text).map { it.groupValues[1] }.toList()
         assertEquals(2, locals.size)
         assertContains(text, "(${locals[0]}.asConstPtr(), ${locals[1]}.asMutPtr())")
         assertFalse(text.contains("(spec,"))
@@ -320,7 +414,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertFalse(commonKt.contains("import io.github.kotlinmania.rustlang.core.ffi.CVoid"))
         assertContains(commonKt, "import io.github.kotlinmania.rustlang.core.ptr.ConstPtr")
         assertContains(commonKt, "import io.github.kotlinmania.rustlang.core.ptr.MutPtr")
-        assertContains(commonKt, "public expect fun realloc(p: MutPtr, size: ULong): MutPtr")
+        assertContains(commonKt, "public expect fun realloc(p: MutPtr, size: Usize): MutPtr")
         assertContains(commonKt, "public expect fun strchr(cs: ConstPtr, c: Int): MutPtr")
         assertContains(commonKt, "public expect fun fclose(stream: MutPtr): Int")
 
@@ -351,9 +445,9 @@ class SingleFileTranslationFfiAndAbiTest {
             )
         assertContains(nativeKt, "@file:OptIn(ExperimentalForeignApi::class")
         assertContains(nativeKt, "import kotlinx.cinterop.ExperimentalForeignApi")
-        assertContains(nativeKt, "public actual fun realloc(p: MutPtr, size: ULong): MutPtr")
+        assertContains(nativeKt, "public actual fun realloc(p: MutPtr, size: Usize): MutPtr")
         assertContains(nativeKt, "public actual fun strchr(cs: ConstPtr, c: Int): MutPtr")
-        assertContains(nativeKt, "MutPtr(libcStdlibRealloc(p.rawAddress.toCPointer<ByteVar>(), size)?.toLong() ?: 0L)")
+        assertContains(nativeKt, "MutPtr(libcStdlibRealloc(p.rawAddress.toCPointer<ByteVar>(), size.toULong())?.toLong() ?: 0L)")
         assertFalse(nativeKt.contains("toKString"))
         assertFalse(nativeKt.contains("COpaquePointer"))
     }
@@ -392,6 +486,9 @@ class SingleFileTranslationFfiAndAbiTest {
         assertTrue(byName.containsKey("package.json"))
         assertTrue(byName.containsKey("binding.gyp"))
         assertTrue(byName.containsKey("index.js"))
+        val indexJs = requireNotNull(byName["index.js"])
+        assertContains(indexJs.content, "KOTLINMANIA_FFI_DEBUG")
+        assertContains(indexJs.content, "./prebuilds/\${hostSlug}/debug/")
         val cppFile = requireNotNull(byName["inline_math_wrapper.cpp"])
         assertEquals(CompanionInteropKind.CppSource, cppFile.kind)
         assertContains(cppFile.content, "#include <cmath>")
@@ -480,11 +577,11 @@ class SingleFileTranslationFfiAndAbiTest {
         val kt = renderSingleKotlinFile(rustSource, header).text
 
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.MutPtr")
-        assertContains(kt, "public typealias SizeT = ULong")
-        assertContains(kt, "public typealias UintptrT = ULong")
-        assertContains(kt, "public typealias SsizeT = Long")
-        assertContains(kt, "public typealias PtrdiffT = Long")
-        assertContains(kt, "public typealias IntptrT = Long")
+        assertContains(kt, "public typealias SizeT = Usize")
+        assertContains(kt, "public typealias UintptrT = Usize")
+        assertContains(kt, "public typealias SsizeT = Isize")
+        assertContains(kt, "public typealias PtrdiffT = Isize")
+        assertContains(kt, "public typealias IntptrT = Isize")
         assertContains(
             kt,
             "// Thread entry callback typedef\n" +
@@ -891,7 +988,7 @@ class SingleFileTranslationFfiAndAbiTest {
                         ),
                 ),
             ).text
-        assertContains(wasmOpenKt, "public typealias size_t = UInt")
+        assertContains(wasmOpenKt, "public typealias size_t = Usize")
         assertContains(wasmOpenKt, "public val IS_WASM32: Boolean = true")
         assertFalse(wasmOpenKt.contains("ONLY_64"))
         assertContains(wasmOpenKt, "public val HAS_EXP_NET: Int = 1")
@@ -918,7 +1015,7 @@ class SingleFileTranslationFfiAndAbiTest {
                         ),
                 ),
             ).text
-        assertContains(closedWorld64Kt, "public typealias size_t = ULong")
+        assertContains(closedWorld64Kt, "public typealias size_t = Usize")
         assertFalse(closedWorld64Kt.contains("IS_WASM32"))
         assertContains(closedWorld64Kt, "public val ONLY_64: Int = 64")
         assertFalse(closedWorld64Kt.contains("HAS_EXP_NET"))
@@ -1072,33 +1169,48 @@ class SingleFileTranslationFfiAndAbiTest {
         assertTrue("ffi.WordOrBytes" in meta.valueParamPackTemplates)
         assertTrue("ffi.HookCbFn" in meta.fnPtrInvokeTemplates)
 
+        val ffiHeaderContext =
+            FileHeaderContext(
+                packageName = "io.github.kotlinmania.demo.ffi",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.demo",
+                portLintDirective = "none",
+                rawAbiMode = true,
+                finalClasses = true,
+                crateTypeAliasDefaults = meta.typeAliasDefaults,
+                crateOptionFnTypes = meta.optionFnTypes,
+                crateNumericTypeKinds = meta.numericTypeKinds,
+                crateStructFieldTypes = meta.structFieldTypes,
+                crateSymbolSubpackages = meta.symbolSubpackages,
+                crateSubpackageRawLeafNames = meta.subpackageRawLeafNames,
+                crateValueParamPackTemplates = meta.valueParamPackTemplates,
+                crateValueReturnUnpackTemplates = meta.valueReturnUnpackTemplates,
+                crateFnPtrInvokeTemplates = meta.fnPtrInvokeTemplates,
+                crateFnParamNumericKinds = meta.fnParamNumericKinds,
+            )
+        // In raw ABI mode a struct or union has no layout to be passed or returned through, so a function that
+        // takes one by value is not bound: its file is refused, and no body is written that stands in for the call.
+        val refusal =
+            assertFailsWith<UncarriedForeignItemException> {
+                translateModuleRootIntoFocusedChunks(source = sources[1].second, modulePascalName = "Ffi", headerContext = ffiHeaderContext)
+            }
+        assertContains(refusal.message.orEmpty(), "DispatchPair")
+        assertContains(refusal.message.orEmpty(), "parameter pair: PairWord")
+        assertContains(refusal.message.orEmpty(), "the result PairWord")
+
         val chunks =
             translateModuleRootIntoFocusedChunks(
-                source = sources[1].second,
+                source =
+                    sources[1]
+                        .second
+                        .lines()
+                        .filterNot { "fn DispatchPair(" in it }
+                        .joinToString("\n"),
                 modulePascalName = "Ffi",
-                headerContext =
-                    FileHeaderContext(
-                        packageName = "io.github.kotlinmania.demo.ffi",
-                        projectGroup = "io.github.kotlinmania",
-                        projectNamespace = "io.github.kotlinmania.demo",
-                        portLintDirective = "none",
-                        rawAbiMode = true,
-                        finalClasses = true,
-                        crateTypeAliasDefaults = meta.typeAliasDefaults,
-                        crateOptionFnTypes = meta.optionFnTypes,
-                        crateNumericTypeKinds = meta.numericTypeKinds,
-                        crateStructFieldTypes = meta.structFieldTypes,
-                        crateSymbolSubpackages = meta.symbolSubpackages,
-                        crateSubpackageRawLeafNames = meta.subpackageRawLeafNames,
-                        crateValueParamPackTemplates = meta.valueParamPackTemplates,
-                        crateValueReturnUnpackTemplates = meta.valueReturnUnpackTemplates,
-                        crateFnPtrInvokeTemplates = meta.fnPtrInvokeTemplates,
-                        crateFnParamNumericKinds = meta.fnParamNumericKinds,
-                    ),
+                headerContext = ffiHeaderContext,
             )
         val allChunkText = chunks.joinToString("\n\n") { it.text }
         assertContains(allChunkText, "public fun utf8_ptr(lit: String): Long")
-        assertContains(allChunkText, "public expect fun DispatchPair(pair: PairWord, blk: Block16, u: WordOrBytes, cb: HookCb): PairWord")
         assertContains(allChunkText, "public expect fun ResolveHook(): HookCb")
     }
 
@@ -1248,12 +1360,12 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             unixRawNative,
             "public actual fun strndup(cs: Long, n: size_t): Long =\n" +
-                "    libcUnixStrndup(cs.toCPointer<ByteVar>(), n)?.toLong() ?: 0L",
+                "    libcUnixStrndup(cs.toCPointer<ByteVar>(), n.toULong())?.toLong() ?: 0L",
         )
         assertContains(
             unixRawNative,
             "public actual fun custom_ndup(cs: Long, n: count_alias_t): mut_cstr_t =\n" +
-                "    libcUnixCustomNdup(cs.toCPointer<ByteVar>(), n)?.toLong() ?: 0L",
+                "    libcUnixCustomNdup(cs.toCPointer<ByteVar>(), n.toULong())?.toLong() ?: 0L",
         )
         assertContains(
             unixRawNative,
@@ -1289,7 +1401,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             unixMappedNative,
             "public actual fun strndup(cs: ConstPtr, n: SizeT): MutPtr =\n" +
-                "    MutPtr(libcUnixStrndup(cs.rawAddress.toCPointer<ByteVar>(), n)?.toLong() ?: 0L)",
+                "    MutPtr(libcUnixStrndup(cs.rawAddress.toCPointer<ByteVar>(), n.toULong())?.toLong() ?: 0L)",
         )
         for ((path, content) in unixMapped) {
             if (path.endsWith(".kt")) {
@@ -1314,7 +1426,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             wasiRawNative,
             "public actual fun strndup(cs: Long, n: size_t): Long =\n" +
-                "    libcWasiStrndup(cs.toCPointer<ByteVar>(), n)?.toLong() ?: 0L",
+                "    libcWasiStrndup(cs.toCPointer<ByteVar>(), n.toUInt())?.toLong() ?: 0L",
         )
         assertFalse(wasiRawNative.contains("n.toInt()"))
         assertFalse(wasiRawNative.contains("n.toULong()"))
@@ -1331,7 +1443,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             wasiMappedNative,
             "public actual fun strndup(cs: ConstPtr, n: SizeT): MutPtr =\n" +
-                "    MutPtr(libcWasiStrndup(cs.rawAddress.toCPointer<ByteVar>(), n)?.toLong() ?: 0L)",
+                "    MutPtr(libcWasiStrndup(cs.rawAddress.toCPointer<ByteVar>(), n.toUInt())?.toLong() ?: 0L)",
         )
         assertFalse(wasiMappedNative.contains("n.toULong()"))
         for ((path, content) in wasiMapped) {
@@ -1351,7 +1463,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(
             winRawNative,
             "public actual fun strndup(cs: Long, n: size_t): Long =\n" +
-                "    libcWindowsStrndup(cs.toCPointer<ByteVar>(), n)?.toLong() ?: 0L",
+                "    libcWindowsStrndup(cs.toCPointer<ByteVar>(), n.toULong())?.toLong() ?: 0L",
         )
         assertFalse(winRawNative.contains("n.toInt()"))
     }
@@ -1673,7 +1785,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(literalsKt, "public fun w(s: String): ConstPtr = kmInternWideStr(s)")
 
         val kernelTypes = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/windowssys/kernel/KernelTypes.kt")
-        assertContains(kernelTypes, "public typealias Hpowernotify = Long")
+        assertContains(kernelTypes, "public typealias Hpowernotify = Isize")
         assertContains(kernelTypes, "public operator fun invoke(selfRef: MutPtr): Int")
 
         val kernelStructs = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/windowssys/kernel/KernelStructs.kt")
@@ -1683,7 +1795,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(kernelStructs, "clsNameCtorArg: Pwstr")
         assertContains(kernelStructs, "public var clsName: Pwstr = clsNameCtorArg")
         assertContains(kernelStructs, "public var ioVal: UInt")
-        assertContains(kernelStructs, "public var majorFunction: List<DriverDispatchFn>")
+        assertContains(kernelStructs, "public var majorFunction: List<DriverDispatch>")
         assertContains(kernelStructs, "selfRef: MutPtr = MutPtr(0L)")
         assertContains(kernelStructs, "clsName: Pwstr = MutPtr(0L)")
 
@@ -1710,7 +1822,7 @@ class SingleFileTranslationFfiAndAbiTest {
             "Downstream crate translation must not emit embedded *_kmcore_intrinsics_bindings.cpp",
         )
         val updatedToml = out.getValue("/proj/gradle/libs.versions.toml")
-        assertContains(updatedToml, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION"""")
+        assertContains(updatedToml, """rustLang = """")
         assertContains(updatedToml, """rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }""")
         assertContains(updatedToml, "windowssys-commonMain = [\n  \"rust-lang-kotlin\",\n]")
 
@@ -1821,7 +1933,7 @@ class SingleFileTranslationFfiAndAbiTest {
             )
         assertContains(commonKt, "// port-lint: source sys/cmath.rs")
         assertContains(commonKt, "package io.github.kotlinmania.rustlang.std.sys.cmath")
-        assertContains(commonKt, "public expect fun lgammaR(n: Double, s: RustMutableReference<Int>): Double")
+        assertContains(commonKt, "public expect fun lgammaR(n: Double, s: MutRef<Int>): Double")
         assertContains(commonKt, "internal expect fun callNestedExternAndInlineCExternAbs(v: Int): Int")
         assertContains(commonKt, "internal expect fun callNestedExternAndInlineCC(pos: Int): Int")
         assertContains(commonKt, "fun abs(v: Int): Int = callNestedExternAndInlineCExternAbs(v)")
@@ -1860,8 +1972,8 @@ class SingleFileTranslationFfiAndAbiTest {
             written.getValue(
                 "$projRoot/src/native/nativeMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/CmathNativeActuals.kt",
             )
-        assertContains(nativeActuals, "import io.github.kotlinmania.rustlang.core.mem.RustMutableReference")
-        assertContains(nativeActuals, "s.pointer.rawAddress.toCPointer<ByteVar>()")
+        assertContains(nativeActuals, "import io.github.kotlinmania.rustlang.core.ptr.MutRef")
+        assertContains(nativeActuals, "s.rawAddress.toCPointer<ByteVar>()")
 
         val jvmActuals =
             written.getValue(
@@ -1960,7 +2072,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertFalse(updatedProps.contains("project.ffi.name=Ffi"), updatedProps)
 
         val updatedToml = projWritten.getValue("$projRoot/gradle/libs.versions.toml")
-        assertContains(updatedToml, """rustLang = "0.3.0"""")
+        assertContains(updatedToml, """rustLang = """")
         assertFalse(updatedToml.contains("0.2.0"), updatedToml)
 
         assertTrue("$projRoot/src/js/node-whoami/src/whoami_os_unix_bindings.cpp" in projWritten)

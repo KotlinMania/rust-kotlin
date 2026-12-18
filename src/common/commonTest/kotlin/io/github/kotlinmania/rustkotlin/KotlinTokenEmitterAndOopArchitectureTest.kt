@@ -6,6 +6,7 @@ import io.github.kotlinmania.syn.parseFile
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -232,7 +233,7 @@ class KotlinTokenEmitterAndOopArchitectureTest {
             """rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }""",
         )
         assertContains(updated, """sample-commonMain = ["demo", "rust-lang-kotlin"] # keep trailing comment""")
-        assertContains(updated, "rust-lang-commonMain = [")
+        assertFalse(updated.contains("rust-lang-commonMain"))
     }
 
     @Test

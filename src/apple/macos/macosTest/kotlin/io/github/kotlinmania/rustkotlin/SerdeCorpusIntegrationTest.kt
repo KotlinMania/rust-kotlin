@@ -240,7 +240,7 @@ class SerdeCorpusIntegrationTest {
 
             val exportKt = translateStdout("export")
             assertContains(exportKt, "public typealias Formatter = StringBuilder")
-            assertContains(exportKt, "public typealias FmtResult = Unit")
+            assertContains(exportKt, "public typealias FmtResult = Result<Unit, Error>")
             assertContains(exportKt, "public typealias TokenStream2 = TokenStream")
             assertContains(exportKt, "public open class Private(internal var value: Unit)")
             assertFalse(exportKt.contains("= Any"))
@@ -276,7 +276,7 @@ class SerdeCorpusIntegrationTest {
             val parseKt = translateStdout("parse")
             assertContains(parseKt, "public interface Parse<T>")
             assertContains(parseKt, "public fun parse(input: ParseStream): Result<T>")
-            assertContains(parseKt, "public interface Parser<out Output>")
+            assertContains(parseKt, "public interface Parser<Output>")
             assertContains(parseKt, "public fun <T> ((ParseStream) -> Result<T>).parse2(")
             assertFalse(parseKt.contains("typealias Output<T> = T"))
 

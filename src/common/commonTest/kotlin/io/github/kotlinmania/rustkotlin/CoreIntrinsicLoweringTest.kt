@@ -18,6 +18,7 @@ import io.github.kotlinmania.rustlang.core.mem.linearMutSliceView
 import io.github.kotlinmania.rustlang.core.mem.linearSliceView
 import io.github.kotlinmania.rustlang.core.ptr.ConstPtr
 import io.github.kotlinmania.rustlang.core.ptr.MutPtr
+import io.github.kotlinmania.rustlang.core.toUsize
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -165,8 +166,8 @@ class CoreIntrinsicLoweringTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(rustSource).text
-        assertContains(kt, "fun cloneFixed(): Int")
-        assertContains(kt, "AddressableArrayLocal")
+        assertContains(kt, "fun cloneFixed(): Usize")
+        assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.size)")
         assertContains(kt, "s.encodeToByteArray().asPtr()")
         assertContains(kt, "ConstPtr(ptrSrc.rawAddress, ptrSrc.rawMeta)")
         assertFalse(kt.contains("__"))
@@ -228,7 +229,7 @@ class CoreIntrinsicLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.nonnull.NonNull")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.nonnull.NonNull as StdNonNull")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.cell.once.OnceCell")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.io.borrowedbuf.BorrowedBuf")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.borrowedbuf.BorrowedBuf")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.error.ErrorKind")
         assertFalse(kt.contains("core.mem.MaybeUninit"))
         assertFalse(kt.contains("core.cell.OnceCell"))
@@ -386,8 +387,9 @@ class CoreIntrinsicLoweringTest {
         assertFalse(archKt.contains("$coreArchNs.arch."))
         assertContains(archKt, "Unit")
         assertFalse(archKt.contains("asm("))
-        assertContains(archKt, "(f).let { }")
-        assertContains(archKt, "(b).let { }")
+        assertContains(archKt, "import $coreNs.mem.drop")
+        assertContains(archKt, "drop(f)")
+        assertContains(archKt, "drop(b)")
 
         val coreHeader =
             FileHeaderContext(
@@ -432,7 +434,7 @@ class CoreIntrinsicLoweringTest {
                 crateNamespaces = mapOf("core" to coreNs),
                 isBatchCrateOutput = true,
             )
-        assertNull(FfiInteropCollector.resolveLibcNamespace(headerWithoutLibc))
+        assertEquals("io.github.kotlinmania.libc", FfiInteropCollector.resolveLibcNamespace(headerWithoutLibc))
 
         val libcFallbackSource =
             """
@@ -441,8 +443,8 @@ class CoreIntrinsicLoweringTest {
             pub fn noop(_p: *const c_void) {}
             """.trimIndent()
         val libcFallbackKt = renderSingleKotlinFile(libcFallbackSource, headerWithoutLibc).text
-        assertFalse(libcFallbackKt.contains("import io.github.kotlinmania.libc"))
-        assertFalse(libcFallbackKt.contains("import io.github.kotlinmania.rustlang.libc"))
+        assertContains(libcFallbackKt, "import io.github.kotlinmania.libc.SizeT")
+        assertContains(libcFallbackKt, "public typealias Sz = SizeT")
     }
 
     @Test
@@ -550,8 +552,8 @@ class CoreIntrinsicLoweringTest {
         assertFalse(stdKt.contains("backtracers"))
         assertFalse(stdKt.contains("wasip2"))
         assertContains(stdKt, "PidfdInfo()")
-        assertContains(stdKt, "AddressableLocal(")
-        assertContains(stdKt, ".asMutPtr().rawAddress")
+        assertContains(stdKt, "stackFrame.alloc(NativeHandleTypeLayout<PidfdInfo>(), PidfdInfo())")
+        assertContains(stdKt, ".rawAddress")
     }
 
     @Test
@@ -663,8 +665,8 @@ class CoreIntrinsicLoweringTest {
         assertFalse(numConstKt.contains("io.github.kotlinmania.cuint"), numConstKt)
         assertFalse(numConstKt.contains("io.github.kotlinmania.f16"), numConstKt)
         assertFalse(numConstKt.contains("io.github.kotlinmania.f128"), numConstKt)
-        assertContains(numConstKt, "Int.MAX_VALUE")
-        assertContains(numConstKt, "UInt.MAX_VALUE")
+        assertContains(numConstKt, "CInt.MAX_VALUE.toUsize()")
+        assertContains(numConstKt, "CUint.MAX_VALUE.toUsize()")
         assertContains(numConstKt, "F16.SIGN_MASK")
         assertContains(numConstKt, "F128.SIGN_MASK")
     }
@@ -673,12 +675,12 @@ class CoreIntrinsicLoweringTest {
     fun rustLangCoreProvidesLayoutAndLinearSliceSupportDirectly() {
         val addr = kmAlloc(32L, 8L)
         try {
-            val mutSlice = linearMutSliceView(MutPtr(addr), 4, PrimitiveLayouts.I32)
+            val mutSlice = linearMutSliceView(MutPtr(addr), 4.toUsize(), PrimitiveLayouts.I32)
             mutSlice[0] = 10
             mutSlice[1] = 20
             mutSlice[2] = 30
             mutSlice[3] = 40
-            val roSlice = linearSliceView(ConstPtr(addr), 4, PrimitiveLayouts.I32)
+            val roSlice = linearSliceView(ConstPtr(addr), 4.toUsize(), PrimitiveLayouts.I32)
             assertEquals(listOf(10, 20, 30, 40), roSlice.toList())
             assertTrue(kmCompareValues(10, 20) < 0)
         } finally {
@@ -730,7 +732,8 @@ class CoreIntrinsicLoweringTest {
                     rawAbiMode = false,
                 ),
             ).text
-        assertContains(kt, ": Int = 0")
+        assertContains(kt, "public val n: Usize = data.size.toUsize(),")
+        assertContains(kt, "fun typeLayout(n: Usize): StructTypeLayout<Buf>")
         assertContains(kt, ".subList(")
     }
 
@@ -749,13 +752,21 @@ class CoreIntrinsicLoweringTest {
               "km-io",
             ]
             """.trimIndent() + "\n"
-        assertEquals("0.3.0", DEFAULT_RUST_LANG_KOTLIN_VERSION)
+        assertEquals("0.3.5", DEFAULT_RUST_LANG_KOTLIN_VERSION)
         val updated = ensureRustLangInLibsVersionsToml(initialToml, commonMainBundleName = "demo-commonMain")
-        assertContains(updated, """rustLang = "0.3.0"""")
+        assertContains(updated, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION"""")
         assertContains(updated, """rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }""")
         assertContains(updated, "demo-commonMain = [\n  \"km-io\",\n  \"rust-lang-kotlin\",\n]")
-        assertContains(updated, "rust-lang-commonMain = [\n  \"rust-lang-kotlin\",\n]")
+        assertFalse(updated.contains("rust-lang-commonMain"))
         assertEquals(updated, ensureRustLangInLibsVersionsToml(updated, commonMainBundleName = "demo-commonMain"))
+
+        val noBundleToml =
+            """
+            [versions]
+            kotlin = "2.4.21"
+            """.trimIndent() + "\n"
+        val withFallbackBundle = ensureRustLangInLibsVersionsToml(noBundleToml)
+        assertContains(withFallbackBundle, "rust-lang-commonMain = [\n  \"rust-lang-kotlin\",\n]")
 
         val staleToml =
             """
@@ -771,13 +782,13 @@ class CoreIntrinsicLoweringTest {
             rust-lang-commonMain = ["rust-lang-kotlin"]
             """.trimIndent() + "\n"
         val upgradedFrom020 = ensureRustLangInLibsVersionsToml(staleToml, commonMainBundleName = "demo-commonMain")
-        assertContains(upgradedFrom020, """rustLang = "0.3.0" # pin comment""")
+        assertContains(upgradedFrom020, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION" # pin comment""")
         assertFalse(upgradedFrom020.contains("0.2.0"))
         assertEquals(upgradedFrom020, ensureRustLangInLibsVersionsToml(upgradedFrom020, commonMainBundleName = "demo-commonMain"))
 
         val veryOldToml = staleToml.replace("""rustLang = "0.2.0"""", """rustLang = "0.1.4"""")
         val upgradedFrom014 = ensureRustLangInLibsVersionsToml(veryOldToml, commonMainBundleName = "demo-commonMain")
-        assertContains(upgradedFrom014, """rustLang = "0.3.0" # pin comment""")
+        assertContains(upgradedFrom014, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION" # pin comment""")
 
         val newerToml = staleToml.replace("""rustLang = "0.2.0"""", """rustLang = "0.4.0"""")
         assertEquals(newerToml, ensureRustLangInLibsVersionsToml(newerToml, commonMainBundleName = "demo-commonMain"))

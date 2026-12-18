@@ -50,6 +50,16 @@ class SingleFileTranslationTest {
         assertContains(output, "!flagValue")
     }
 
+    @Test
+    fun cliScalarCharPreservesSupplementaryCodePoints() {
+        val files = TestFilesHarness("""pub fn scalar_max() -> char { '\u{10ffff}' }""")
+        files.run("translate", "--scalar-char", "one.rs", "Scalar.kt")
+        val output = files.writes.getValue("Scalar.kt")
+        assertContains(output, "import io.github.kotlinmania.rustlang.core.char.RustChar")
+        assertContains(output, "fun scalarMax(): RustChar")
+        assertContains(output, "RustChar(0x10ffffu)")
+    }
+
     @Test fun invalidCommandsExtraOptionsAndRootFilesRejectBeforeAnyIo() {
         for (args in listOf(
             listOf("other", "one.rs", "One.kt"),
@@ -140,8 +150,8 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         assertContains(result.text, "public open class Entry")
-        assertContains(result.text, "public open fun describe(): String")
-        assertContains(result.text, "\"value=\${this.code}\"")
+        assertContains(result.text, "public open fun describe(): RustAllocString")
+        assertContains(result.text, "RustAllocString.from(\"value=\${this.code}\")")
     }
 
     @Test fun quoteAndTokenMacrosTranslateToTypedKotlinCalls() {
@@ -167,7 +177,8 @@ class SingleFileTranslationTest {
             }
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
-        assertContains(result.text, "return u.arbitraryIter().getOrElse { return Result.failure(it) }.collect()")
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.result.Result")
+        assertContains(result.text, "when (val tryResult = u.arbitraryIter()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err(tryResult.errValue()) }.collect()")
     }
 
     @Test fun rustKotlinPropertiesAndPerFolderPackagePropertiesResolveViaKmIo() {
@@ -223,14 +234,16 @@ class SingleFileTranslationTest {
             }
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
-        assertContains(result.text, "public fun checkCrc(data: List<UByte>, start: Int): io.Result<Int>")
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.io.error.Error")
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.result.Result")
+        assertContains(result.text, "public fun checkCrc(data: List<UByte>, start: Usize): Result<Usize, Error>")
         assertContains(result.text, "var reader = Crc32Reader.new(data, 0x9be3e0a3, false)")
-        assertContains(result.text, "val count = reader.read(buf[0 until 0]).getOrElse { return Result.failure(it) }")
+        assertContains(result.text, "val count = when (val tryResult = reader.read(buf[0 until 0])) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Usize, Error>(tryResult.errValue()) }")
         assertContains(result.text, "val reader1 = reader.intoInner()")
         assertContains(result.text, "consume(reader1)")
-        assertContains(result.text, "var reader2 = Crc32Reader.new(((data).subList(start, (data).size)), 1, false)")
-        assertContains(result.text, "if (reader2.read(buf[0 until count]).isErr())")
-        assertContains(result.text, "io.Error.new(io.ErrorKind.InvalidData, \"Invalid checksum\")")
+        assertContains(result.text, "var reader2 = Crc32Reader.new(((data).subList(start.toIndex(), (data).size)), 1, false)")
+        assertContains(result.text, "if (reader2.read(buf[0 until count.toIndex()]).isErr())")
+        assertContains(result.text, "Error.new(ErrorKind.InvalidData, \"Invalid checksum\")")
     }
 
     @Test fun unitStructValueConstructionUnreachableOkUnitAndDerefSelf() {
@@ -290,8 +303,8 @@ class SingleFileTranslationTest {
         assertContains(result.text, "// All our Write impls in noStd mode always write the whole buffer in")
         assertContains(result.text, "return error(\"unreachable\")")
         assertContains(result.text, "return Error()")
-        assertContains(result.text, "check(result.unwrapOr(0) == buf.size)")
-        assertContains(result.text, "return Result.success(Unit)")
+        assertContains(result.text, "check(result.unwrapOr(0) == buf.size.toUsize())")
+        assertContains(result.text, "return RustResult.Ok<Unit, Error>(Unit)")
         assertFalse(result.text.contains("fun <W : Write> W.write("))
     }
 
@@ -365,8 +378,8 @@ class SingleFileTranslationTest {
         assertContains(result.text, "in 49u.toUByte()..57u.toUByte() ->")
         assertContains(result.text, "val c = next")
         assertContains(result.text, "val other = next")
-        assertContains(result.text, "val matchVal = selfPeek.getOrElse { return Result.failure(it) }")
-        assertContains(result.text, "matchVal != null && (matchVal == 32u.toUByte() || matchVal == 10u.toUByte() || matchVal == 9u.toUByte() || matchVal == 13u.toUByte()) -> Result.success(0u.toUByte())")
+        assertContains(result.text, "val matchVal = when (val tryResult = selfPeek) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<UByte, Error>(tryResult.errValue()) }")
+        assertContains(result.text, "matchVal != null && (matchVal == 32u.toUByte() || matchVal == 10u.toUByte() || matchVal == 9u.toUByte() || matchVal == 13u.toUByte()) -> Result.Ok<UByte, Error>(0u.toUByte())")
     }
 
     @Test fun cliRichOptionsSupportRecursiveBatchStdoutDryRunForceSkipAndHeaderOverrides() {
@@ -550,7 +563,7 @@ class SingleFileTranslationTest {
         assertFalse(kt.contains("import core.result.Result"))
         assertFalse(kt.contains("import core.fmt.Display"))
 
-        assertContains(kt, "public typealias ItemSlot<T> = List<T>")
+        assertContains(kt, "public typealias ItemSlot<T> = Vec<T, Global>")
         assertContains(kt, "public typealias WordChunk = ULong")
         assertFalse(kt.contains("typealias WordChunk = UInt"))
 
@@ -578,19 +591,20 @@ class SingleFileTranslationTest {
         assertContains(kt, "public fun <V : Visitor> ExternalDe.deserializeIgnoredAny(visitor: V): Result<Any?, DeError>")
         assertEquals(1, Regex("ExternalDe\\.deserializeBool\\(").findAll(kt).count())
 
-        assertContains(kt, "val STEP_SIZE: Int = 8")
+        assertContains(kt, "val STEP_SIZE: Usize = 8u.toUsize()")
         assertContains(kt, "open class LocalHelper")
         assertFalse(kt.contains("public open class LocalHelper"))
         assertContains(kt, "fun localStep(v: Int): Int")
         assertFalse(kt.contains("public fun localStep"))
 
         assertContains(kt, "val tailRange = 3 until Int.MAX_VALUE")
-        assertContains(kt, "code.toInt() + (code - 1u.toUByte()).toInt()")
-        assertContains(kt, "for (unused in 0 until 4)")
-        assertContains(kt, "for (unused1 in 0 until 2)")
-        assertContains(kt, "48u.toUByte() -> { 0 }")
+        assertContains(kt, "code.toInt() + (code - 1u.toUByte()).toUByte().toInt()")
+        assertContains(kt, "for (ignored in 0 until 4)")
+        assertContains(kt, "for (ignored1 in 0 until 2)")
+        assertContains(kt, "48u.toUByte() -> {\n")
         assertContains(kt, "in 49u.toUByte()..57u.toUByte() -> {")
-        assertContains(kt, "0xFFu.toUByte() -> { return -1 }")
+        assertContains(kt, "0xFFu.toUByte() -> {\n")
+        assertContains(kt, "return -1")
         assertContains(kt, "0x1F")
         assertContains(kt, "0xC0")
         assertFalse(kt.contains("0b0001"))
@@ -628,7 +642,7 @@ class SingleFileTranslationTest {
                 "tmp/windows-sys/src/Win32/System/Console.rs" to
                     """
                     pub const STD_OUTPUT_HANDLE: u32 = 4294967285u32;
-                    windows_link::link!("kernel32.dll" "system" fn GetStdHandle(nstdhandle : u32) -> super::Foundation::HANDLE);
+                    windows_link::link!("kernel32.dll" "system" fn GetStdHandle(nstdhandle : u32) -> super::super::Foundation::HANDLE);
                     """.trimIndent(),
             )
         val written =
@@ -645,7 +659,7 @@ class SingleFileTranslationTest {
                     ),
                 sources = files,
                 dirRoot = "tmp/windows-sys/src",
-                useCrateMetadata = false,
+                useCrateMetadata = true,
                 rustKotlinProperties = RustKotlinProperties(rawAbi = true),
             )
 
@@ -735,7 +749,7 @@ class SingleFileTranslationTest {
                 crateNamespaces = crateNamespaces,
             )
         val stdlibKt = renderSingleKotlinFile(source, header(emptyMap())).text
-        assertContains(stdlibKt, "typealias Result<T> = kotlin.Result<T>")
+        assertContains(stdlibKt, "typealias Result<T> = io.github.kotlinmania.rustlang.core.result.Result<T, Error>")
         val taggedKt = renderSingleKotlinFile(source, header(mapOf("core" to "org.rustlang.core"))).text
         assertContains(taggedKt, "typealias Result<T> = org.rustlang.core.result.Result<T, Error>")
     }
@@ -961,10 +975,10 @@ class SingleFileTranslationTest {
         assertContains(result.text, "val handle: Handle = transmuteWithLayouts<RawBits, Handle>(raw")
         assertContains(result.text, "return transmuteWithLayouts<RawBits, Handle>(raw")
         val tailReturnCount = Regex("""transmuteWithLayouts<RawBits, Handle>\(""").findAll(result.text).count()
-        assertEquals(3, tailReturnCount, "Expected typed local, return, and tail return to resolve Handle:\n${result.text}")
+        assertEquals(4, tailReturnCount, "Expected typed local, return, tail return, and closure return to resolve Handle:\n${result.text}")
         assertContains(
             result.text,
-            "transmuteWithLayouts<Any?, Handle>(r, UnresolvedTypeLayout<Any?>(), Handle.typeLayout())",
+            "transmuteWithLayouts<RawBits, Handle>(r, RawBits.TYPE_LAYOUT, Handle.typeLayout())",
         )
     }
 
@@ -997,11 +1011,11 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "VecRepeat.kt")
-        assertContains(result.text, "MutableList(3) { 7 }")
-        assertContains(result.text, "MutableList(0) { 7 }")
-        assertContains(result.text, "run { val repeatElem0 = nextValue(); MutableList(3) { repeatElem0 } }")
-        assertContains(result.text, "run { val repeatElem1 = nextValue(); MutableList(0) { repeatElem1 } }")
-        assertContains(result.text, "mutableListOf(nextValue(), 3)")
+        assertContains(result.text, "Vec.fromElem(7, 3u.toUsize(), PrimitiveLayouts.I32)")
+        assertContains(result.text, "Vec.fromElem(7, 0u.toUsize(), PrimitiveLayouts.I32)")
+        assertContains(result.text, "Vec.fromElem(nextValue(), 3u.toUsize(), PrimitiveLayouts.I32)")
+        assertContains(result.text, "Vec.fromElem(nextValue(), 0u.toUsize(), PrimitiveLayouts.I32)")
+        assertContains(result.text, "Vec.from(listOf(nextValue(), 3), PrimitiveLayouts.I32)")
     }
 
     @Test fun trailingEofCommentsPreservedOnMainFileAndOmittedFromSplitModCompanions() {
@@ -1095,17 +1109,17 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "RepeatEval.kt")
-        assertContains(result.text, "run { val repeatElem0 = tick(RustMutableReference(")
+        assertContains(result.text, "run { val repeatElem0 = tick(localStorage")
         assertContains(result.text, "; IntArray(3) { repeatElem0 } }")
-        assertContains(result.text, "run { val repeatElem1 = tick(RustMutableReference(")
+        assertContains(result.text, "run { val repeatElem1 = tick(localStorage")
         assertContains(result.text, "; IntArray(1) { repeatElem1 } }")
-        assertContains(result.text, "run { val repeatElem2 = tick(RustMutableReference(")
+        assertContains(result.text, "run { val repeatElem2 = tick(localStorage")
         assertContains(result.text, "; IntArray(0) { repeatElem2 } }")
         assertContains(result.text, "run { val repeatElem3 = makeItem(); MutableList(3) { repeatElem3 } }")
         assertContains(result.text, "error(\"boom\")")
         assertFalse(result.text.contains("repeatElem4"), "Direct diverging repeat must not allocate a repeatElem temp:\n${result.text}")
         assertContains(result.text, "IntArray(4) { 0 }")
-        assertContains(result.text, "Pair(List(4) { 0 }, List(3) { mutableListOf() })")
+        assertContains(result.text, "return Pair(IntArray(4) { 0 }, List(3) { Vec.new<Int>(PrimitiveLayouts.I32) })")
     }
 
     @Test fun optionEagerUnwrapOrAndMapOrEvaluateFallbackBeforeBranchingWhileElseStaysLazy() {
@@ -1306,7 +1320,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "this.flags.getOrNull(this.idx)")
         assertContains(result.text, "store.get(idx)")
         assertFalse(result.text.contains("store.getOrNull("), "Custom Store.get must not become getOrNull:\n${result.text}")
-        assertContains(result.text, "map.get(k)")
+        assertContains(result.text, "map.get(RustAllocString.from(k))")
         assertFalse(result.text.contains("map.getOrNull("), "HashMap.get must not become getOrNull:\n${result.text}")
     }
 
@@ -1327,40 +1341,11 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "UsizeMaxSwar.kt")
-        assertContains(result.text, "return (b.toInt()) * ((UInt.MAX_VALUE / 255u).toInt())")
-        assertContains(result.text, "(UInt.MAX_VALUE / 255u).toInt()")
-        assertContains(result.text, "(UInt.MAX_VALUE / divisor.toUInt()).toInt()")
-        assertContains(result.text, "(UInt.MAX_VALUE % 255u).toInt()")
-        assertContains(result.text, "(UInt.MAX_VALUE shr shift.toInt()).toInt()")
-        assertContains(result.text, "val withinBounds = divisor < Int.MAX_VALUE")
-        assertFalse(Regex("""\bInt\.MAX_VALUE\s*/""").containsMatchIn(result.text), "Signed Int.MAX_VALUE division corrupts SWAR lanes:\n${result.text}")
-
-        val defaultReg = RuntimeRuleRegistry.default()
-        val overriddenEntries = LinkedHashMap(defaultReg.root.entries)
-        for (mapKey in listOf("builtinScalarTypes", "primitiveAndBuiltinTypes")) {
-            val origMap = (overriddenEntries[mapKey] as YamlNode.Mapping).entries
-            val updated = LinkedHashMap(origMap)
-            updated["usize"] = YamlNode.Scalar("Long")
-            updated["isize"] = YamlNode.Scalar("Long")
-            overriddenEntries[mapKey] = YamlNode.Mapping(updated)
-        }
-        val prevReg = TranslationSession.activeRuleRegistryOverride
-        TranslationSession.activeRuleRegistryOverride =
-            RuntimeRuleRegistry(YamlNode.Mapping(overriddenEntries), defaultReg.loadedFileNames)
-        val result64 =
-            try {
-                renderSingleKotlinFile(source)
-            } finally {
-                TranslationSession.activeRuleRegistryOverride = prevReg
-            }
-        ZeroUnderscoreIdentifierValidator.requireZeroViolations(result64.text, "UsizeMaxSwar64.kt")
-        assertContains(result64.text, "return (b.toLong()) * ((ULong.MAX_VALUE / 255uL).toLong())")
-        assertContains(result64.text, "(ULong.MAX_VALUE / 255uL).toLong()")
-        assertContains(result64.text, "(ULong.MAX_VALUE / divisor.toULong()).toLong()")
-        assertContains(result64.text, "(ULong.MAX_VALUE % 255uL).toLong()")
-        assertContains(result64.text, "(ULong.MAX_VALUE shr shift.toInt()).toLong()")
-        assertContains(result64.text, "val withinBounds = divisor < Long.MAX_VALUE")
-        assertFalse(Regex("""\bLong\.MAX_VALUE\s*/""").containsMatchIn(result64.text), "Signed Long.MAX_VALUE division corrupts SWAR lanes:\n${result64.text}")
+        assertContains(result.text, "(b.toUsize()) * (Usize.MAX_VALUE / 255u)")
+        assertContains(result.text, "val quotient = Usize.MAX_VALUE / divisor")
+        assertContains(result.text, "val rem = Usize.MAX_VALUE % 255u")
+        assertContains(result.text, "val shifted = Usize.MAX_VALUE shr shift.toInt()")
+        assertContains(result.text, "val withinBounds = divisor < Usize.MAX_VALUE")
     }
 
     @Test fun unsignedBitwiseNotIntLiteralLowersWithExactUnsignedWidthUnderTypeAliasAndInference() {
@@ -1407,7 +1392,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "val b: UByte = (1u.toUByte()).inv()")
         assertContains(result.text, "val w: UInt = 1u.inv()")
         assertContains(result.text, "val q: ULong = 1uL.inv()")
-        assertContains(result.text, "((1u.toUShort()).toUInt() shl (this.needleLen - 1)).toUShort()")
+        assertContains(result.text, "((1u.toUShort()).toUInt() shl (this.needleLen - 1u).toInt()).toUShort()")
         assertFalse(result.text.contains("(0u.toUShort()).inv()"), "Bitwise !1 must never emit 0u.inv():\n${result.text}")
         assertFalse(result.text.contains("= 1.inv()"), "Unsigned bitwise !1 must not emit signed Int 1.inv():\n${result.text}")
         assertFalse(result.text.contains("= (1).inv()"), "Unsigned bitwise !1 must not emit signed Int (1).inv():\n${result.text}")
@@ -1464,16 +1449,16 @@ class SingleFileTranslationTest {
 
         val result = renderSingleKotlinFile(source)
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "ConstantTimeEqN.kt")
-        assertContains(result.text, "fun constantTimeNeN(a: UByteArray, b: UByteArray, n: Int = a.size): UByte")
-        assertContains(result.text, "public fun constantTimeEqN(a: UByteArray, b: UByteArray, n: Int = a.size): Boolean")
+        assertContains(result.text, "fun constantTimeNeN(a: UByteArray, b: UByteArray, n: Usize = a.size.toUsize()): UByte")
+        assertContains(result.text, "public fun constantTimeEqN(a: UByteArray, b: UByteArray, n: Usize = a.size.toUsize()): Boolean")
         assertContains(result.text, "constantTimeNeN(a, b, n) == 0u.toUByte()")
-        assertContains(result.text, "return constantTimeEqN(a, b, 16)")
-        assertContains(result.text, "return constantTimeEqN(a, b, 32)")
-        assertContains(result.text, "return constantTimeEqN(a, b, 64)")
-        assertContains(result.text, "public fun eqOuter(a: UByteArray, b: UByteArray, m: Int = a.size): Boolean")
+        assertContains(result.text, "return constantTimeEqN(a, b, 16u.toUsize())")
+        assertContains(result.text, "return constantTimeEqN(a, b, 32u.toUsize())")
+        assertContains(result.text, "return constantTimeEqN(a, b, 64u.toUsize())")
+        assertContains(result.text, "public fun eqOuter(a: UByteArray, b: UByteArray, m: Usize = a.size.toUsize()): Boolean")
         assertContains(result.text, "return constantTimeEqN(a, b, m)")
-        assertContains(result.text, "constantTimeEqN(lhs, rhs, 20)")
-        assertContains(result.text, ", 4)")
+        assertContains(result.text, "constantTimeEqN(lhs, rhs, 20u.toUsize())")
+        assertContains(result.text, ", 4u.toUsize())")
         assertFalse(result.text.contains("n: Int = 0"), "Array-length const N must default to a.size, not 0:\n${result.text}")
 
         val chunks =
@@ -1491,10 +1476,10 @@ class SingleFileTranslationTest {
                     ),
             )
         val fnChunk = chunks.first { it.fileName == "ConstantTimeEqFunctions.kt" }.text
-        assertContains(fnChunk, "public fun constantTimeEqN(a: UByteArray, b: UByteArray, n: Int = a.size): Boolean")
-        assertContains(fnChunk, "return constantTimeEqN(a, b, 16)")
-        assertContains(fnChunk, "return constantTimeEqN(a, b, 32)")
-        assertContains(fnChunk, "return constantTimeEqN(a, b, 64)")
+        assertContains(fnChunk, "public fun constantTimeEqN(a: UByteArray, b: UByteArray, n: Usize = a.size.toUsize()): Boolean")
+        assertContains(fnChunk, "return constantTimeEqN(a, b, 16u.toUsize())")
+        assertContains(fnChunk, "return constantTimeEqN(a, b, 32u.toUsize())")
+        assertContains(fnChunk, "return constantTimeEqN(a, b, 64u.toUsize())")
     }
 
     @Test

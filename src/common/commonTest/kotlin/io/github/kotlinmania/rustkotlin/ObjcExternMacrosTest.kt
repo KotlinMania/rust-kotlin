@@ -74,9 +74,9 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "public interface MTLBuffer : MTLResource")
         assertContains(rendered, "public fun length(): NSUInteger")
         assertContains(rendered, "public fun newTextureWithDescriptorOffsetBytesPerRow(")
-        assertContains(rendered, "): MTLTexture?")
-        assertFalse(rendered.contains("ProtocolObject"))
-        assertFalse(rendered.contains("Retained<"))
+        assertContains(rendered, "import io.github.kotlinmania.objc2.rc.retained.Retained")
+        assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.protocolobject.ProtocolObject")
+        assertContains(rendered, "): Retained<ProtocolObject<MTLTexture>>?")
     }
 
     @Test
@@ -126,13 +126,13 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcMsgSend")
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcMsgSendError")
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcMsgSendUnit")
-        assertContains(rendered, "return objcClassMsgSend<MTLCaptureManager>(\"MTLCaptureManager\", \"sharedCaptureManager\")")
-        assertContains(rendered, "return objcInitMsgSend<MTLCaptureManager>(thisRef, \"init\")")
-        assertContains(rendered, "public open fun outputURL(): Nsurl?")
-        assertContains(rendered, "return objcMsgSend<Nsurl?>(this, \"outputURL\")")
-        assertFalse(rendered.contains("Retained?"))
+        assertContains(rendered, "import io.github.kotlinmania.objc2.rc.retained.Retained")
+        assertContains(rendered, "return objcClassMsgSend<Retained<MTLCaptureManager>>(\"MTLCaptureManager\", \"sharedCaptureManager\")")
+        assertContains(rendered, "return objcInitMsgSend<Retained<MTLCaptureManager>>(thisRef, \"init\")")
+        assertContains(rendered, "public open fun outputURL(): Retained<Nsurl>?")
+        assertContains(rendered, "return objcMsgSend<Retained<Nsurl>?>(this, \"outputURL\")")
         assertContains(rendered, "return objcMsgSend<Boolean>(this, \"supportsDestination:\", destination)")
-        assertContains(rendered, "return objcMsgSendError<Unit, NSError>(this, \"startCaptureWithDescriptor:error:\", descriptor)")
+        assertContains(rendered, "return objcMsgSendError<Unit, Retained<NSError>>(this, \"startCaptureWithDescriptor:error:\", descriptor)")
         assertContains(rendered, "objcMsgSendUnit(this, \"stopCapture\")")
     }
 
@@ -335,10 +335,10 @@ class ObjcExternMacrosTest {
         assertFalse(helperKt.contains("import io.github.kotlinmania.sample.helper.Primitive.*"))
         assertFalse(helperKt.contains("import io.github.kotlinmania.sample.helper.Helper.*"))
         assertFalse(userKt.contains("import io.github.kotlinmania.sample.helper.Helper.*"))
-        assertContains(helperKt, "is Helper.Primitive<*>")
-        assertContains(helperKt, "is Helper.BitField<*>")
+        assertContains(helperKt, "is Helper.Primitive")
+        assertContains(helperKt, "is Helper.BitField")
         assertContains(helperKt, "val (size, _) =")
-        assertContains(userKt, "is Helper.BitField<*>")
+        assertContains(userKt, "is Helper.BitField")
         assertContains(userKt, "val (sz, _) =")
     }
 
@@ -424,7 +424,12 @@ class ObjcExternMacrosTest {
         assertContains(nativeActuals, "name.ptr.rawAddress.toCPointer<ByteVar>()")
         assertContains(nativeActuals, "Bool(objc2FfiClsClassClassRespondsToSelector")
         assertContains(nativeActuals, "Sel(NonNull.newUnchecked(MutPtr(objc2FfiClsClassSelRegisterName")
-        assertContains(nativeActuals, "run { objc2FfiClsClassClassReplaceMethod")
+        // A method's implementation is handed to C as its address, and the one C returns is that address.
+        assertContains(nativeActuals, "public actual fun classAddMethod(cls: MutPtr, name: Sel, imp: CFnPtr, types: ConstPtr): Bool")
+        assertContains(nativeActuals, "imp.rawAddress.toCPointer<ByteVar>()")
+        assertContains(nativeActuals, "public actual fun classReplaceMethod(cls: MutPtr, name: Sel, imp: CFnPtr, types: ConstPtr): CFnPtr? =")
+        assertContains(nativeActuals, ".let { if (it == 0L) null else CFnPtr.fromRawAddress(it) }")
+        assertFalse(nativeActuals.contains("Imp { }"), nativeActuals)
         assertContains(jvmActuals, "sel.ptr.rawAddress")
         assertContains(jvmActuals, "Bool(FfiClsClassJniBridge.objc2FfiClsClassClassAddMethod")
         assertContains(jsActuals, "Bool((ffiClsClassNapiAddon.objc2FfiClsClassClassRespondsToSelector")
@@ -464,7 +469,7 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcSel")
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcClass")
         assertContains(rendered, "objcMsgSend<Boolean>(this, \"isEqual:\", other)")
-        assertContains(rendered, "objcMsgSend<Int>(this, \"hash\")")
+        assertContains(rendered, "objcMsgSend<Usize>(this, \"hash\")")
         assertContains(rendered, "objcSel(\"setFoo:bar:\")")
         assertContains(rendered, "objcClass(\"NSObject\")")
         assertContains(rendered, "objcMsgSendSuper<UInt>(thisRef, cls, \"foo\")")
@@ -570,11 +575,11 @@ class ObjcExternMacrosTest {
 
         assertContains(runtimeKt, "public open class OpaqueHandle(\n    public val fieldStorage: MutPtr,")
         assertContains(runtimeKt, "public fun typeLayout(): TypeLayout<OpaqueHandle>")
-        assertContains(runtimeKt, "cOffset(this.fieldStorage.asConstPtr()).toInt()")
+        assertContains(runtimeKt, "cOffset(this.fieldStorage.asConstPtr())")
         assertContains(runtimeKt, "cLookup(this.fieldStorage.asConstPtr()).asRef<OpaqueHandle>(typeLayoutT = OpaqueHandle.typeLayout())")
         assertContains(runtimeKt, "DerivedTarget<OpaqueHandle>")
         assertFalse(runtimeKt.contains("DerivedTarget<Any>"), "DerivedTarget must inherit Super=OpaqueHandle, not Any:\n$runtimeKt")
-        assertContains(runtimeNativeActuals, "public actual fun cOffset(handle: ConstPtr): Long")
+        assertContains(runtimeNativeActuals, "public actual fun cOffset(handle: ConstPtr): Isize")
     }
 
     @Test
@@ -688,6 +693,6 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "dropOffsetTFn: () -> Int")
         assertContains(rendered, "nameTVal: String = \"\"")
         assertContains(rendered, "flagOffset<Ivars, Super, T>(ptr, dropOffsetTFn)")
-        assertContains(rendered, "{ arg0: NonNull, arg1: UInt -> callbackFn<Ivars, Super, T>(arg0, arg1, dropOffsetTFn, nameTVal) }")
+        assertContains(rendered, "{ arg0: NonNull, arg1: UInt -> callbackFn<Ivars, Super, T>(arg0, arg1, nameTVal, dropOffsetTFn) }")
     }
 }

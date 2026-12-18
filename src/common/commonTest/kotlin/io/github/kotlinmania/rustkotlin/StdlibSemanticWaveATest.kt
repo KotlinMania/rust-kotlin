@@ -110,9 +110,9 @@ class StdlibSemanticWaveATest {
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                 ),
             ).text
-        assertContains(kt, "typeLayoutT: TypeLayout<T> = UnresolvedTypeLayout()")
-        assertContains(kt, "= UnresolvedTypeLayout()")
-        assertFalse(Regex("""override fun make\([^)]*= UnresolvedTypeLayout\(\)""").containsMatchIn(kt), "Override methods must not declare default parameter values:\n$kt")
+        assertContains(kt, "typeLayoutT: TypeLayout<T> = NativeHandleTypeLayout()")
+        assertContains(kt, "= NativeHandleTypeLayout()")
+        assertFalse(Regex("""override fun make\([^)]*= NativeHandleTypeLayout\(\)""").containsMatchIn(kt), "Override methods must not declare default parameter values:\n$kt")
     }
 
     @Test fun defaultTypeArgsNonZeroAlignmentAndMutToConstPtrCoercion() {

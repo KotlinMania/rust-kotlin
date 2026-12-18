@@ -10,25 +10,25 @@
 
 # `core::f32::consts` and `core::f64::consts` mathematical constants.
 rustFloatMathConstants:
-  - { name: PI, f32: "3.1415927f", f64: "kotlin.math.PI" }
-  - { name: TAU, f32: "6.2831855f", f64: "6.283185307179586" }
-  - { name: FRAC_PI_2, f32: "1.5707964f", f64: "1.5707963267948966" }
-  - { name: FRAC_PI_3, f32: "1.0471976f", f64: "1.0471975511965979" }
-  - { name: FRAC_PI_4, f32: "0.7853982f", f64: "0.7853981633974483" }
-  - { name: FRAC_PI_6, f32: "0.5235988f", f64: "0.5235987755982989" }
-  - { name: FRAC_PI_8, f32: "0.3926991f", f64: "0.39269908169872414" }
-  - { name: FRAC_1_PI, f32: "0.31830987f", f64: "0.3183098861837907" }
-  - { name: FRAC_2_PI, f32: "0.63661975f", f64: "0.6366197723675814" }
-  - { name: FRAC_2_SQRT_PI, f32: "1.1283792f", f64: "1.1283791670955126" }
-  - { name: SQRT_2, f32: "1.4142135f", f64: "1.4142135623730951" }
-  - { name: FRAC_1_SQRT_2, f32: "0.70710677f", f64: "0.7071067811865476" }
-  - { name: E, f32: "2.7182817f", f64: "kotlin.math.E" }
-  - { name: LOG2_E, f32: "1.442695f", f64: "1.4426950408889634" }
-  - { name: LOG2_10, f32: "3.321928f", f64: "3.321928094887362" }
-  - { name: LOG10_E, f32: "0.4342945f", f64: "0.4342944819032518" }
-  - { name: LOG10_2, f32: "0.30103f", f64: "0.3010299956639812" }
-  - { name: LN_2, f32: "0.6931472f", f64: "0.6931471805599453" }
-  - { name: LN_10, f32: "2.3025851f", f64: "2.302585092994046" }
+  - { name: PI, f32: "{coreNs}.num.f32.PI", f64: "{coreNs}.num.f64.PI" }
+  - { name: TAU, f32: "{coreNs}.num.f32.TAU", f64: "{coreNs}.num.f64.TAU" }
+  - { name: FRAC_PI_2, f32: "{coreNs}.num.f32.FRAC_PI_2", f64: "{coreNs}.num.f64.FRAC_PI_2" }
+  - { name: FRAC_PI_3, f32: "{coreNs}.num.f32.FRAC_PI_3", f64: "{coreNs}.num.f64.FRAC_PI_3" }
+  - { name: FRAC_PI_4, f32: "{coreNs}.num.f32.FRAC_PI_4", f64: "{coreNs}.num.f64.FRAC_PI_4" }
+  - { name: FRAC_PI_6, f32: "{coreNs}.num.f32.FRAC_PI_6", f64: "{coreNs}.num.f64.FRAC_PI_6" }
+  - { name: FRAC_PI_8, f32: "{coreNs}.num.f32.FRAC_PI_8", f64: "{coreNs}.num.f64.FRAC_PI_8" }
+  - { name: FRAC_1_PI, f32: "{coreNs}.num.f32.FRAC_1_PI", f64: "{coreNs}.num.f64.FRAC_1_PI" }
+  - { name: FRAC_2_PI, f32: "{coreNs}.num.f32.FRAC_2_PI", f64: "{coreNs}.num.f64.FRAC_2_PI" }
+  - { name: FRAC_2_SQRT_PI, f32: "{coreNs}.num.f32.FRAC_2_SQRT_PI", f64: "{coreNs}.num.f64.FRAC_2_SQRT_PI" }
+  - { name: SQRT_2, f32: "{coreNs}.num.f32.SQRT_2", f64: "{coreNs}.num.f64.SQRT_2" }
+  - { name: FRAC_1_SQRT_2, f32: "{coreNs}.num.f32.FRAC_1_SQRT_2", f64: "{coreNs}.num.f64.FRAC_1_SQRT_2" }
+  - { name: E, f32: "{coreNs}.num.f32.E", f64: "{coreNs}.num.f64.E" }
+  - { name: LOG2_E, f32: "{coreNs}.num.f32.LOG2_E", f64: "{coreNs}.num.f64.LOG2_E" }
+  - { name: LOG2_10, f32: "{coreNs}.num.f32.LOG2_10", f64: "{coreNs}.num.f64.LOG2_10" }
+  - { name: LOG10_E, f32: "{coreNs}.num.f32.LOG10_E", f64: "{coreNs}.num.f64.LOG10_E" }
+  - { name: LOG10_2, f32: "{coreNs}.num.f32.LOG10_2", f64: "{coreNs}.num.f64.LOG10_2" }
+  - { name: LN_2, f32: "{coreNs}.num.f32.LN_2", f64: "{coreNs}.num.f64.LN_2" }
+  - { name: LN_10, f32: "{coreNs}.num.f32.LN_10", f64: "{coreNs}.num.f64.LN_10" }
 
 intBitsByPrim:
   u8: "8u"
@@ -88,19 +88,29 @@ selfTypeToRustPrim:
   Float: f32
   kotlin.Float: f32
   Double: f64
+  kotlin.Double: f64
   F16: f16
   F128: f128
   Byte: i8
+  kotlin.Byte: i8
   UByte: u8
+  kotlin.UByte: u8
   Short: i16
+  kotlin.Short: i16
   UShort: u16
+  kotlin.UShort: u16
   Int: i32
+  kotlin.Int: i32
   UInt: u32
+  kotlin.UInt: u32
   Long: i64
+  kotlin.Long: i64
   ULong: u64
+  kotlin.ULong: u64
   I128: i128
   U128: u128
   Char: char
+  kotlin.Char: char
 
 # Optional `syn::ParseStream::parse::<Option<T>>()` peek-token mappings.
 synOptionalParsePeekTokenAliases:
@@ -124,7 +134,7 @@ stdlibCoreUnitStructs:
 # ==============================================================================
 
 externalReexportSearchCrates: [core, alloc, libm]
-coreRootPrimitiveWrapperSymbols: "U128 I128 F16 F128"
+coreRootPrimitiveWrapperSymbols: "U128 I128 Usize Isize F16 F128"
 coreMemSubpkgSymbols: "sizeOf sizeOfVal alignOf alignOfVal transmute transmuteUnchecked needsDrop forget drop take replace swap"
 
 defaultKotlinmaniaCrateAliases:
@@ -146,10 +156,7 @@ wasipVersionSegs: "wasip1 wasip2 wasip3"
 kotlinBuiltinQualifySimpleTypeNames: "String Boolean Char Byte Short Int Long UByte UShort UInt ULong Float Double Unit Nothing Any"
 
 stdlibUnimportedSubmodules:
-  - "alloc any arch ascii bool borrow boxed cell char clone cmp collections convert core default"
-  - "env error f32 f64 ffi fmt fs hash hint i128 i16 i32 i64 i8 io isize iter marker mem net num"
-  - "ops option panic path pin process ptr rc result slice std str string sync task thread time"
-  - "u128 u16 u32 u64 u8 usize vec"
+  - "bool char collections f16 f128 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize option prelude"
 
 coreMemIntrinsics: "transmute transmute_unchecked size_of size_of_val align_of align_of_val needs_drop forget"
 
@@ -158,16 +165,14 @@ stdlibCoreSubmodules:
   - "any arch cell hint num panic pin sync task time char borrow error"
 
 coreIntrinsicOrPreludeLeaves:
-  - "Option Some None Result Ok Err Vec Box Rc Arc Cow PhantomData ManuallyDrop MaybeUninit"
-  - "Cell RefCell OnceCell Iter IterMut IntoIter Range RangeInclusive min max once empty drop"
-  - "transmute transmute_unchecked size_of size_of_val align_of align_of_val needs_drop forget"
+  - "Option Some None Box Rc Arc Cow ManuallyDrop MaybeUninit"
+  - "Cell RefCell OnceCell Iter IterMut IntoIter Range RangeInclusive once empty"
+  - "transmute transmute_unchecked size_of size_of_val align_of align_of_val forget"
 
 stdlibCellTypes: "Cell RefCell Ref RefMut"
-stdlibPrimitiveOrPreludeSecondSegs: "f32 f64 f16 f128 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize consts prelude"
-stdlibUnindexedSkipSecondSegs: "convert marker default clone hash borrow iter option hint panic pin task error fmt"
-stdlibAllowedWildcardSubmodules: "alloc cell cmp ffi mem num ops ptr result sync atomic"
+stdlibPrimitiveOrPreludeSecondSegs: "f16 f128 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize consts prelude"
 
-unloweredStdModules: "env fs process net path time collections"
+unloweredStdModules: "collections"
 windowsOsPreludeSyms: [OsStrExt, OsStringExt, encode_wide]
 unixOsPreludeSyms: [OsStrExt, OsStringExt, as_bytes, into_vec, from_bytes, from_vec]
 floatOrConstsSegs: "f16 f32 f64 f128 consts"
@@ -210,7 +215,7 @@ coreAutoImportRoutes:
   # Always-available core pointer, layout, extended-scalar, and debug-builder types
   - { condition: always, subpkg: "ptr", symbols: "ConstPtr MutPtr" }
   - { condition: always, subpkg: "mem", symbols: "TypeLayout PrimitiveLayouts PrimitiveArrayLayouts fixedListTypeLayout" }
-  - { condition: always, subpkg: "", symbols: "U128 I128 F16 F128 RustAny RustTypeId" }
+  - { condition: always, subpkg: "", symbols: "U128 I128 Usize Isize F16 F128 RustAny RustTypeId" }
   - { condition: always, subpkg: "fmt", symbols: "DebugStruct DebugTuple DebugList DebugSet DebugMap" }
 
   # External `core` crate types and memory/pointer helper functions
@@ -232,7 +237,8 @@ coreAutoImportRoutes:
   # Interior mutability (`Cell` / `RefCell` / `OnceCell`) and `RustChar` / ASCII helpers
   - { condition: coreOrScalarChar, subpkg: "cell", symbols: "Cell RefCell Ref RefMut" }
   - { condition: coreOrScalarChar, subpkg: "cell.once", symbols: "OnceCell" }
-  - { condition: coreOrScalarChar, subpkg: "char", symbols: "RustChar CharTryFromError RustCharIndex rustChars rustCharIndices" }
+  - { condition: coreOrScalarChar, subpkg: "char", symbols: "RustChar CharTryFromError RustCharIndex rustCharIndices" }
+  - { condition: coreOrScalarChar, subpkg: "str", symbols: "rustChars" }
   - condition: coreOrScalarChar
     subpkg: "char.methods"
     symbols:
@@ -252,15 +258,20 @@ coreEnumVariantImports:
   - { ownerSubpkg: "cmp.Ordering", variants: "Less Equal Greater" }
 
 coreExtensionImportRoutes:
+  - { condition: always, subpkg: "", symbols: "toUsize toIsize" }
+  - { condition: always, subpkg: "ffi.primitives", symbols: "toCChar toCSchar toCUchar toCShort toCUshort toCInt toCUint toCLong toCUlong toCLonglong toCUlonglong toCFloat toCDouble" }
   - { condition: always, subpkg: "clone", symbols: "clone cloneToUninit" }
   - { condition: always, subpkg: "cmp", symbols: "cmp" }
   - { condition: asciiCharIdent, subpkg: "ascii.asciichar", symbols: "asStr" }
   - condition: always
     subpkg: "slice"
-    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut getMut getUnchecked getUncheckedMut copyFromSlice asAscii"
+    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut splitFirstChunk splitFirstChunkMut splitLastChunk splitLastChunkMut getMut getUnchecked getUncheckedMut copyFromSlice cloneFromSlice asAscii asPtr asMutPtr asArray asMutArray binarySearch binarySearchBy binarySearchByKey partitionPoint swap"
   - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
-  - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitRef assumeInitMut writeCopyOfSlice writeDefault" }
-  - { condition: always, subpkg: "fmt", symbols: "width precision fmt writeFmt" }
+  - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitDrop assumeInitRef assumeInitMut writeCopyOfSlice writeDefault" }
+  - { condition: formatterIdent, subpkg: "fmt", symbols: "width precision" }
+  - { condition: always, subpkg: "fmt", symbols: "fmt" }
+  # `writeFmt` is a runtime `StringBuilder`/`Appendable` extension; a transliterated `core::fmt::Formatter` declares it as a member.
+  - { condition: stringBuilderFormatter, subpkg: "fmt", symbols: "writeFmt" }
   - condition: atomicIdent
     subpkg: "sync.atomic"
     symbols:
@@ -273,28 +284,34 @@ coreExtensionImportRoutes:
       - "checkedAddUnsigned checkedSubUnsigned checkedAddSigned checkedSubSigned checkedSignedDiff"
       - "overflowingAdd overflowingSub overflowingMul overflowingAddUnsigned overflowingSubUnsigned"
       - "overflowingAddSigned overflowingSubSigned wrappingAddUnsigned wrappingSubUnsigned"
+      - "wrappingAdd wrappingSub wrappingMul wrappingDiv wrappingRem wrappingShl wrappingShr"
+      - "checkedShl checkedShr overflowingShl overflowingShr"
       - "wrappingAddSigned wrappingSubSigned saturatingAdd saturatingSub saturatingMul"
       - "saturatingAddUnsigned saturatingSubUnsigned carryingAdd borrowingSub carryingMul carryingMulAdd"
       - "wideningMul absDiff divCeil nextMultipleOf checkedNextMultipleOf isMultipleOf midpoint"
       - "castSigned castUnsigned isPowerOfTwo nextPowerOfTwo checkedNextPowerOfTwo wrappingNextPowerOfTwo"
       - "ilog ilog2 ilog10 checkedIlog checkedIlog2 checkedIlog10 isqrt checkedIsqrt"
+      - "pow checkedPow saturatingPow wrappingPow overflowingPow saturatingDiv saturatingAddSigned saturatingSubSigned"
+      - "abs signum unsignedAbs isNegative isPositive checkedAbs wrappingAbs saturatingAbs overflowingAbs"
+      - "checkedNeg wrappingNeg saturatingNeg overflowingNeg divEuclid remEuclid checkedDivEuclid checkedRemEuclid"
+      - "wrappingDivEuclid wrappingRemEuclid overflowingDivEuclid overflowingRemEuclid overflowingDiv overflowingRem"
   - condition: mutPtrIdent
     subpkg: "ptr.mutptr"
     symbols:
       - "isNull cast add sub offset byteAdd byteSub byteOffset"
       - "wrappingAdd wrappingSub wrappingOffset wrappingByteAdd wrappingByteSub wrappingByteOffset"
-      - "read readUnaligned readVolatile copyTo copyToNonoverlapping"
+      - "readUnaligned readVolatile copyTo copyToNonoverlapping"
       - "asRef asUninitRef asUninitSlice addr withAddr mapAddr exposeProvenance"
       - "castUninit castInit castSlice offsetFrom offsetFromUnsigned byteOffsetFrom byteOffsetFromUnsigned"
       - "isAligned isAlignedTo alignOffset withMetadataOf toRawParts mask len"
-      - "write writeUnaligned writeVolatile copyFrom copyFromNonoverlapping"
+      - "writeUnaligned writeVolatile copyFrom copyFromNonoverlapping"
       - "asMut asUninitMut asUninitSliceMut castConst dropInPlace replace swap splitAtMut"
   - condition: constPtrIdent
     subpkg: "ptr.constptr"
     symbols:
       - "isNull cast add sub offset byteAdd byteSub byteOffset"
       - "wrappingAdd wrappingSub wrappingOffset wrappingByteAdd wrappingByteSub wrappingByteOffset"
-      - "read readUnaligned readVolatile copyTo copyToNonoverlapping"
+      - "readUnaligned readVolatile copyTo copyToNonoverlapping"
       - "asRef asUninitRef asUninitSlice addr withAddr mapAddr exposeProvenance"
       - "castUninit castInit castSlice offsetFrom offsetFromUnsigned byteOffsetFrom byteOffsetFromUnsigned"
       - "isAligned isAlignedTo alignOffset withMetadataOf toRawParts mask len"
@@ -315,6 +332,19 @@ primOwnerAndBitsByKind:
   - { kind: U64, owner: ULong, bits: "64u" }
   - { kind: I128, owner: I128, bits: "128u" }
   - { kind: U128, owner: U128, bits: "128u" }
+  - { kind: ISIZE, owner: Isize, bits: "Isize.BITS" }
+  - { kind: USIZE, owner: Usize, bits: "Usize.BITS" }
+  - { kind: C_CHAR, owner: CChar, bits: "CChar.BITS" }
+  - { kind: C_SCHAR, owner: CSchar, bits: "CSchar.BITS" }
+  - { kind: C_UCHAR, owner: CUchar, bits: "CUchar.BITS" }
+  - { kind: C_SHORT, owner: CShort, bits: "CShort.BITS" }
+  - { kind: C_USHORT, owner: CUshort, bits: "CUshort.BITS" }
+  - { kind: C_INT, owner: CInt, bits: "CInt.BITS" }
+  - { kind: C_UINT, owner: CUint, bits: "CUint.BITS" }
+  - { kind: C_LONG, owner: CLong, bits: "CLong.BITS" }
+  - { kind: C_ULONG, owner: CUlong, bits: "CUlong.BITS" }
+  - { kind: C_LONGLONG, owner: CLonglong, bits: "CLonglong.BITS" }
+  - { kind: C_ULONGLONG, owner: CUlonglong, bits: "CUlonglong.BITS" }
   - { kind: F32, owner: Float, bits: "32u" }
   - { kind: F64, owner: Double, bits: "64u" }
 
@@ -348,6 +378,21 @@ numericConversionMethodByKind:
   F128: toDouble
   I128: toLong
   U128: toLong
+  ISIZE: toIsize
+  USIZE: toUsize
+  C_CHAR: toCChar
+  C_SCHAR: toCSchar
+  C_UCHAR: toCUchar
+  C_SHORT: toCShort
+  C_USHORT: toCUshort
+  C_INT: toCInt
+  C_UINT: toCUint
+  C_LONG: toCLong
+  C_ULONG: toCUlong
+  C_LONGLONG: toCLonglong
+  C_ULONGLONG: toCUlonglong
+  C_FLOAT: toCFloat
+  C_DOUBLE: toCDouble
 
 numericDefaultFallbackByKind:
   I8: "(-1).toByte()"
@@ -364,6 +409,21 @@ numericDefaultFallbackByKind:
   F128: "F128.ZERO"
   I128: "I128.ZERO"
   U128: "U128.ZERO"
+  ISIZE: "(-1).toIsize()"
+  USIZE: "0u.toUsize()"
+  C_CHAR: "(-1).toCChar()"
+  C_SCHAR: "(-1).toCSchar()"
+  C_UCHAR: "0u.toCUchar()"
+  C_SHORT: "(-1).toCShort()"
+  C_USHORT: "0u.toCUshort()"
+  C_INT: "(-1).toCInt()"
+  C_UINT: "0u.toCUint()"
+  C_LONG: "(-1).toCLong()"
+  C_ULONG: "0u.toCUlong()"
+  C_LONGLONG: "(-1).toCLonglong()"
+  C_ULONGLONG: "0u.toCUlonglong()"
+  C_FLOAT: "0.0.toCFloat()"
+  C_DOUBLE: "0.0.toCDouble()"
 
 builtinKotlinIdents:
   - "null true false Unit Nothing Boolean Byte UByte Short UShort Int UInt Long ULong Float Double"
@@ -377,9 +437,15 @@ builtinKotlinIdents:
 # Evaluated top-to-bottom per macro name via `RuntimeRuleRegistry.macroRulesByName`.
 macroCallPatternRules:
   - { match: "tri", replace: "{tryExpr}" }
-  - { match: "format format_args", replace: "{format}" }
+  - { match: "format", replace: "{ownedFormat}" }
+  - { match: "format_args", replace: "{format}" }
 
   - { match: "write writeln", arity: 0, replace: "{macroKtName}()" }
+  # A transliterated `core::fmt::Formatter` destination writes through its own `write_str`.
+  - { match: "write", arity: 1, macroGuard: coreFormatterArg0, replace: "{arg0}.writeStr(\"\")" }
+  - { match: "writeln", arity: 1, macroGuard: coreFormatterArg0, replace: "{arg0}.writeStr(\"\\n\")" }
+  - { match: "write", minArity: 2, macroGuard: coreFormatterArg0, replace: "{arg0}.writeStr({tailFormat})" }
+  - { match: "writeln", minArity: 2, macroGuard: coreFormatterArg0, replace: "{arg0}.writeStr({tailFormat} + \"\\n\")" }
   - { match: "write", arity: 1, replace: "{arg0}.append(\"\")" }
   - { match: "writeln", arity: 1, replace: "{arg0}.appendLine()" }
   - { match: "write", minArity: 2, replace: "{arg0}.append({tailFormat})" }
@@ -433,19 +499,44 @@ synForwardedWitnessRules:
 # `bool as Numeric` cast replacement templates (`{cond}` = unwrapped boolean condition).
 booleanToNumericCastTemplates:
   Byte: "(if ({cond}) 1 else 0).toByte()"
+  "kotlin.Byte": "(if ({cond}) 1 else 0).toByte()"
   Short: "(if ({cond}) 1 else 0).toShort()"
+  "kotlin.Short": "(if ({cond}) 1 else 0).toShort()"
   Int: "(if ({cond}) 1 else 0)"
+  "kotlin.Int": "(if ({cond}) 1 else 0)"
   Long: "(if ({cond}) 1L else 0L)"
+  "kotlin.Long": "(if ({cond}) 1L else 0L)"
   I128: "(if ({cond}) I128.ONE else I128.ZERO)"
   UByte: "(if ({cond}) 1u else 0u).toUByte()"
+  "kotlin.UByte": "(if ({cond}) 1u else 0u).toUByte()"
   UShort: "(if ({cond}) 1u else 0u).toUShort()"
+  "kotlin.UShort": "(if ({cond}) 1u else 0u).toUShort()"
   UInt: "(if ({cond}) 1u else 0u)"
+  "kotlin.UInt": "(if ({cond}) 1u else 0u)"
   ULong: "(if ({cond}) 1uL else 0uL)"
+  "kotlin.ULong": "(if ({cond}) 1uL else 0uL)"
   U128: "(if ({cond}) U128.ONE else U128.ZERO)"
+  Isize: "(if ({cond}) 1 else 0).toIsize()"
+  Usize: "(if ({cond}) 1u else 0u).toUsize()"
+  CChar: "(if ({cond}) 1 else 0).toCChar()"
+  CSchar: "(if ({cond}) 1 else 0).toCSchar()"
+  CUchar: "(if ({cond}) 1u else 0u).toCUchar()"
+  CShort: "(if ({cond}) 1 else 0).toCShort()"
+  CUshort: "(if ({cond}) 1u else 0u).toCUshort()"
+  CInt: "(if ({cond}) 1 else 0).toCInt()"
+  CUint: "(if ({cond}) 1u else 0u).toCUint()"
+  CLong: "(if ({cond}) 1 else 0).toCLong()"
+  CUlong: "(if ({cond}) 1u else 0u).toCUlong()"
+  CLonglong: "(if ({cond}) 1 else 0).toCLonglong()"
+  CUlonglong: "(if ({cond}) 1u else 0u).toCUlonglong()"
+  CFloat: "(if ({cond}) 1.0 else 0.0).toCFloat()"
+  CDouble: "(if ({cond}) 1.0 else 0.0).toCDouble()"
   Float: "(if ({cond}) 1.0f else 0.0f)"
   "kotlin.Float": "(if ({cond}) 1.0f else 0.0f)"
   Double: "(if ({cond}) 1.0 else 0.0)"
+  "kotlin.Double": "(if ({cond}) 1.0 else 0.0)"
   Char: "(if ({cond}) 1 else 0).toChar()"
+  "kotlin.Char": "(if ({cond}) 1 else 0).toChar()"
   RustChar: "(if ({cond}) RustChar(1u) else RustChar(0u))"
 
 # `#[repr(...)]` enum zero/offset discriminant literal templates (`{offset}` = decimal offset).
@@ -458,3 +549,5 @@ enumOffsetLiteralTemplates:
   I16: "{offset}.toShort()"
   I32: "{offset}"
   I64: "{offset}L"
+  ISIZE: "{offset}.toIsize()"
+  USIZE: "{offset}u.toUsize()"

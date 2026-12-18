@@ -306,6 +306,9 @@ internal class ModuleScopeBuilder(
 ) {
     private val moduleUnscopes: MutableList<Unscope> = mutableListOf()
 
+    /** The blocks around each function that is open: what a function binds is not theirs to undo. */
+    private val enclosingUnscopes: MutableList<List<Unscope>> = mutableListOf()
+
     init {
         val (moduleScopeId, _) = scopeData.newScope()
         check(moduleScopeId == ScopeId.module())
@@ -329,11 +332,15 @@ internal class ModuleScopeBuilder(
         val (scopeId, _) = scopeData.newScope()
         check(scopeId != ScopeId.module())
         locals.add(scopeId)
+        enclosingUnscopes.add(unscopes.toList())
+        unscopes.clear()
         return scopeId
     }
 
     fun exitDef(): ScopeNames {
         val scopeId = locals.removeAt(locals.lastIndex)
+        unscopes.clear()
+        unscopes.addAll(enclosingUnscopes.removeAt(enclosingUnscopes.lastIndex))
         return scopeData.mutScope(scopeId)
     }
 
@@ -494,6 +501,15 @@ internal class ModuleScopeBuilder(
         return null
     }
 
+    /** Whether the local that [rawName] names is one that is written, or null where it names none. */
+    fun isWrittenLocal(rawName: String): Boolean? {
+        for (i in (1 until locals.size).reversed()) {
+            val (_, bindingId) = scopeAtLevel(i).getName(rawName) ?: continue
+            return scopeData.getBinding(bindingId).assignCount == AssignCount.Any
+        }
+        return null
+    }
+
     fun isSmartCastableLocalKotlinName(kotlinName: String): Boolean {
         for (i in (1 until locals.size).reversed()) {
             for ((_, pair) in scopeAtLevel(i).mp) {
@@ -510,6 +526,15 @@ internal class ModuleScopeBuilder(
     fun resolveModuleBinding(rawName: String): Binding? {
         val found = scopeData.getScope(ScopeId.module()).getName(rawName) ?: return null
         return scopeData.getBinding(found.second)
+    }
+
+    fun resolveAncestorModuleBinding(rawName: String, levels: Int): Binding? {
+        if (levels !in 0..moduleUnscopes.size) return null
+        var found = scopeData.getScope(ScopeId.module()).getName(rawName)
+        for (scope in moduleUnscopes.takeLast(levels).asReversed()) {
+            scope.bindings[rawName]?.let { binding -> found = binding.undo }
+        }
+        return found?.let { scopeData.getBinding(it.second) }
     }
 
     fun isImportedModuleInScope(rawName: String): Boolean = resolveModuleBinding(rawName)?.isModuleImport == true

@@ -1460,8 +1460,15 @@ abstract class StageNativeExecutableTask : org.gradle.api.DefaultTask() {
     @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
     abstract val sourceBinary: org.gradle.api.file.RegularFileProperty
 
+    @get:org.gradle.api.tasks.InputDirectory
+    @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    abstract val sourceRulesDir: org.gradle.api.file.DirectoryProperty
+
     @get:org.gradle.api.tasks.OutputFile
     abstract val targetBinary: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.OutputDirectory
+    abstract val targetRulesDir: org.gradle.api.file.DirectoryProperty
 
     @org.gradle.api.tasks.TaskAction
     fun stage() {
@@ -1471,6 +1478,28 @@ abstract class StageNativeExecutableTask : org.gradle.api.DefaultTask() {
         src.copyTo(dst, overwrite = true)
         check(dst.setExecutable(true, false)) {
             "Failed to mark staged native CLI executable: ${dst.absolutePath}"
+        }
+        val rulesSrcDir = sourceRulesDir.get().asFile
+        val ruleFiles =
+            rulesSrcDir
+                .listFiles { file -> file.isFile && file.extension == "yml" }
+                ?.sortedBy { it.name }
+                .orEmpty()
+        check(ruleFiles.isNotEmpty()) {
+            "No runtime YAML rule files found in ${rulesSrcDir.absolutePath}"
+        }
+        for (rulesDstDir in listOf(targetRulesDir.get().asFile, src.parentFile.resolve("rules"))) {
+            rulesDstDir.mkdirs()
+            rulesDstDir
+                .listFiles { file -> file.isFile && file.extension == "yml" }
+                ?.forEach { stale ->
+                    if (ruleFiles.none { it.name == stale.name }) {
+                        stale.delete()
+                    }
+                }
+            for (ruleFile in ruleFiles) {
+                ruleFile.copyTo(rulesDstDir.resolve(ruleFile.name), overwrite = true)
+            }
         }
     }
 }
@@ -1485,10 +1514,17 @@ if (stageMacOsCliBinaryEnabled) {
     tasks.register<StageNativeExecutableTask>("stageNativeCliBinary") {
         dependsOn("linkReleaseExecutableMacosArm64")
         sourceBinary.set(layout.buildDirectory.file("bin/macosArm64/releaseExecutable/$nativeExecutableBaseName.kexe"))
+        sourceRulesDir.set(layout.projectDirectory.dir("src/common/commonMain/resources/io/github/kotlinmania/rustkotlin/rules"))
         targetBinary.set(layout.buildDirectory.file("bin/$nativeExecutableBaseName"))
+        targetRulesDir.set(layout.buildDirectory.dir("bin/rules"))
     }
     tasks.named("assemble") {
         dependsOn("stageNativeCliBinary")
+    }
+    if (jvmTargetEnabled) {
+        tasks.named("jvmTest") {
+            dependsOn("stageNativeCliBinary")
+        }
     }
 }
 

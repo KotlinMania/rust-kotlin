@@ -99,7 +99,7 @@ internal object PrimitiveNumericOpCatalog {
         kind == NumericKind.F16 || kind == NumericKind.F32 || kind == NumericKind.F64 || kind == NumericKind.F128
 
     fun isUnsignedKind(kind: NumericKind): Boolean =
-        kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.U32 || kind == NumericKind.U64 || kind == NumericKind.U128
+        kind in setOf(NumericKind.U8, NumericKind.U16, NumericKind.U32, NumericKind.U64, NumericKind.U128, NumericKind.USIZE) || kind.cNumber?.isUnsigned == true
 
     fun floatSubpackage(kind: NumericKind): String =
         when (kind) {
@@ -138,7 +138,7 @@ internal object PrimitiveNumericOpCatalog {
         return when {
             rawMethod.startsWith("checked_") -> "$primTy?"
             rawMethod.startsWith("overflowing_") -> "Pair<$primTy, Boolean>"
-            rawMethod in integerBitCountMethods -> "UInt"
+            rawMethod in integerBitCountMethods -> emitter.kotlinBuiltinTypeName("UInt")
             else -> primTy
         }
     }
@@ -161,6 +161,13 @@ internal object PrimitiveNumericOpCatalog {
             if (!qSegs.dropLast(1).all { it.ident.toString().removePrefix("r#") in allowedPrefixes }) return null
             val lastQIdent = qSegs.last().ident.toString()
             return lastQIdent.removePrefix("r#")
+        }
+        if (segs.size >= 3 &&
+            segs[segs.size - 2].ident.toString().removePrefix("r#") == "math" &&
+            segs[segs.size - 3].ident.toString().removePrefix("r#") in setOf("f16", "f32", "f64", "f128") &&
+            segs.dropLast(3).all { it.ident.toString().removePrefix("r#") in allowedPrefixes }
+        ) {
+            return segs[segs.size - 3].ident.toString().removePrefix("r#")
         }
         if (segs.size < 2) return null
         if (!segs.dropLast(2).all { it.ident.toString().removePrefix("r#") in allowedPrefixes }) return null
@@ -227,7 +234,8 @@ private class ConcretePrimitiveOpEmitter(
             }
             if (rawMethod == "max" || rawMethod == "min") {
                 val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], recvKind, selfTypeName)
-                return "${if (rawMethod == "max") "maxOf" else "minOf"}($renderedRecv, $rhs)"
+                val helper = if (rawMethod == "max") "maxOf" else "minOf"
+                return "$helper($renderedRecv, $rhs)"
             }
             PrimitiveNumericOpCatalog.integerBinaryOpMethods[rawMethod]?.let { binMethod ->
                 val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], recvKind, selfTypeName)
@@ -390,7 +398,9 @@ private class ConcretePrimitiveOpEmitter(
                 }
                 "max", "min" -> {
                     val arg0Scalar = scalarizeArg(extraExprs[0], renderedExtras[0])
-                    wrapResult("${if (rawMethod == "max") "maxOf" else "minOf"}($scalarExpr, $arg0Scalar)")
+                    val cmpFn = if (rawMethod == "max") "max" else "min"
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.cmp.$cmpFn")
+                    wrapResult("$cmpFn($scalarExpr, $arg0Scalar)")
                 }
                 else -> null
             }
@@ -411,7 +421,7 @@ internal fun KotlinJ2KEmitter.unwrapTryIntoUnwrapExpr(expr: Expr): Expr? {
     return inner.receiver
 }
 
-internal fun KotlinJ2KEmitter.transparentPointerField(type: String, selfTypeName: String?): Pair<String, String>? {
+internal fun KotlinJ2KEmitter.transparentTransmuteField(type: String, selfTypeName: String?): Pair<String, String>? {
     val owner = type.simpleKotlinTypeName()
     val struct =
         file.items.filterIsInstance<Item.Struct>().singleOrNull {
@@ -428,23 +438,43 @@ internal fun KotlinJ2KEmitter.transparentPointerField(type: String, selfTypeName
     val params = renderTypeArgumentsFromGenerics(struct.generics)
     if (type.substringAfterLast('.') != owner + params) return null
     val field = inspector.structFieldSynTypesByType[owner]?.entries?.singleOrNull() ?: return null
-    if (field.value !is SynType.Ptr) return null
-    return rustFieldIdentToKotlin(field.key) to renderType(field.value, selfTypeName)
+    val fieldType = renderType(field.value, selfTypeName)
+    if (field.value !is SynType.Ptr &&
+        fieldType.removePrefix("kotlin.") !in PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE &&
+        !isRuntimeRustCharType(fieldType)
+    ) {
+        return null
+    }
+    return rustFieldIdentToKotlin(field.key) to fieldType
 }
 
 internal fun KotlinJ2KEmitter.resolveRawPointerPointeeLayout(ptrExpr: Expr, selfTypeName: String?): String {
     (sourceInitializerType(ptrExpr) as? SynType.Ptr)?.elem?.let { pointeeSyn ->
+        elementLayoutBehindPointer(ptrExpr, renderType(pointeeSyn, selfTypeName))?.let { return it }
         return CoreIntrinsicLowering.resolveTypeLayoutExpression(pointeeSyn, selfTypeName, this)
     }
-    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    val memPkg = "$coreNs.mem"
     val pointeeKt =
-        rawPointerPointeeType(inferExprRenderedType(ptrExpr, selfTypeName))?.trim()
-            ?: run {
-                CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
-                return "PrimitiveLayouts.U8"
-            }
-    return resolveRenderedTypeLayoutExpr(pointeeKt)
+        rawPointerPointeeType(inferExprRenderedType(ptrExpr, selfTypeName))
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != "*" }
+    if (pointeeKt != null) {
+        return elementLayoutBehindPointer(ptrExpr, pointeeKt) ?: resolveRenderedTypeLayoutExpr(pointeeKt)
+    }
+    val methodTurbofishType =
+        (unwrapParenOrGroupExpr(ptrExpr) as? Expr.MethodCall)
+            ?.turbofish
+            ?.args
+            ?.toList()
+            ?.filterIsInstance<GenericArgument.TypeArg>()
+            ?.singleOrNull()
+            ?.type
+            ?.takeUnless { it is SynType.Infer }
+    if (methodTurbofishType != null) {
+        return CoreIntrinsicLowering.resolveTypeLayoutExpression(methodTurbofishType, selfTypeName, this)
+    }
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+    return "PrimitiveLayouts.U8"
 }
 
 internal fun KotlinJ2KEmitter.lookupInScopeTypeLayoutLocal(
@@ -463,25 +493,69 @@ internal fun KotlinJ2KEmitter.lookupInScopeTypeLayoutLocal(
     return candidateParam.takeIf { it in currentTypedLocals }
 }
 
-internal fun KotlinJ2KEmitter.resolveStructOrUnresolvedTypeLayoutExpr(
+internal fun KotlinJ2KEmitter.resolveConcreteTypeLayoutExpr(
     pointeeKt: String,
     memPkg: String,
 ): String {
-    val structSimple = pointeeKt.simpleKotlinTypeName()
+    val clean = pointeeKt.trim()
+    sameFileFixedWidthEnumLayout(clean)?.let { return it }
+    val parsed = clean.asKotlinRenderedType()
+    val parsedSimple = parsed?.simpleName
+    if (parsedSimple == "RustAllocString") {
+        return "RustAllocString.TYPE_LAYOUT"
+    }
+    if (parsedSimple == "Vec" && parsed.typeArgs.isNotEmpty() && "Vec" !in inspector.declaredTypeNames) {
+        val elemTy = parsed.typeArgs[0].trim()
+        if (elemTy.isNotEmpty() && elemTy != "*") {
+            return "Vec.typeLayout(${resolveRenderedTypeLayoutExpr(elemTy)})"
+        }
+    }
+    if (parsedSimple == "Box" && parsed.typeArgs.isNotEmpty() && "Box" !in inspector.declaredTypeNames) {
+        val elemTy = parsed.typeArgs[0].trim()
+        if (elemTy.isNotEmpty() && elemTy != "*") {
+            return "Box.typeLayout(${resolveRenderedTypeLayoutExpr(elemTy)})"
+        }
+    }
+    if (parsedSimple == "NonNull" && "NonNull" !in inspector.declaredTypeNames) {
+        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
+        return "PrimitiveLayouts.NON_NULL"
+    }
+    if (parsedSimple == "ConstPtr") {
+        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
+        return "PrimitiveLayouts.CONST_PTR"
+    }
+    if (parsedSimple == "MutPtr") {
+        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
+        return "PrimitiveLayouts.MUT_PTR"
+    }
+    val structSimple = clean.simpleKotlinTypeName()
     val structDecl = sameFileUniqueSimpleStruct(structSimple)
     if (structDecl != null) {
+        if (!headerContext.rawAbiMode && isOpaqueFfiHandleStruct(structDecl)) {
+            return "$structSimple.typeLayout()"
+        }
         val computed = StructLayoutComputer.computeStructLayout(structDecl, this)
-        if ((computed != null && computed.requiredTypeLayoutParams.isEmpty()) ||
-            (!headerContext.rawAbiMode && isOpaqueFfiHandleStruct(structDecl))
-        ) {
+        if (computed != null && computed.requiredTypeLayoutParams.isEmpty() && structDecl.generics.params.isEmpty()) {
+            return "$structSimple.TYPE_LAYOUT"
+        }
+        if (computed != null && computed.requiredTypeLayoutParams.isEmpty()) {
             return "$structSimple.typeLayout()"
         }
     }
     if (!headerContext.rawAbiMode && isOpaqueFfiHandleType(structSimple)) {
         return "$structSimple.typeLayout()"
     }
-    CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.UnresolvedTypeLayout")
-    return "UnresolvedTypeLayout<$pointeeKt>()"
+    CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.NativeHandleTypeLayout")
+    return if (clean == "*" || clean.isBlank()) "NativeHandleTypeLayout()" else "NativeHandleTypeLayout<$clean>()"
+}
+
+internal fun KotlinJ2KEmitter.sameFileFixedWidthEnumLayout(renderedType: String): String? {
+    val typeName = renderedType.substringAfterLast('.')
+    if (typeName !in inspector.declaredTypeNames) return null
+    if (renderedType != typeName && renderedType.substringBeforeLast('.') != headerContext.packageName) return null
+    val enum = inspector.cLikeReprEnumsByName[typeName] ?: return null
+    if (fixedWidthFieldlessEnumReprType(enum) == null) return null
+    return "$renderedType.typeLayout()"
 }
 
 internal fun KotlinJ2KEmitter.resolveRenderedTypeLayoutExpr(targetKtRaw: String): String {
@@ -489,16 +563,92 @@ internal fun KotlinJ2KEmitter.resolveRenderedTypeLayoutExpr(targetKtRaw: String)
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val memPkg = "$coreNs.mem"
     lookupInScopeTypeLayoutLocal(pointeeKt, memPkg, allowUnqualified = true)?.let { return it }
-    PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[pointeeKt]?.let { layoutConst ->
-        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
-        return "PrimitiveLayouts.$layoutConst"
-    }
+    primitiveTypeLayoutExpression(pointeeKt)?.let { return it }
     rawPointerPointeeType(pointeeKt)?.let { innerPointee ->
         CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
         val factory = if (isMutRawPointerRenderedType(pointeeKt)) "mutPtrLayout" else "constPtrLayout"
         return "PrimitiveLayouts.$factory<$innerPointee>(${activeCfgProfile.pointerWidth}L)"
     }
-    return resolveStructOrUnresolvedTypeLayoutExpr(pointeeKt, memPkg)
+    return resolveConcreteTypeLayoutExpr(pointeeKt, memPkg)
+}
+
+internal fun KotlinJ2KEmitter.isRuntimeRustCharType(renderedType: String): Boolean {
+    val charPackage = "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.char"
+    if (renderedType == "$charPackage.RustChar") return true
+    if (renderedType != "RustChar" || renderedType in inspector.declaredTypeNames) return false
+    return importedSimpleNameToPkg[renderedType]?.let { it == charPackage } ?: headerContext.scalarChar
+}
+
+internal fun KotlinJ2KEmitter.primitiveTypeLayoutExpression(renderedType: String): String? {
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val clean = renderedType.trim()
+    if (clean.endsWith("?") && isRuntimeRustCharType(clean.removeSuffix("?").trim())) {
+        val primitiveLayouts = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.PrimitiveLayouts")
+        return "$primitiveLayouts.OPTION_RUST_CHAR"
+    }
+    if (isRuntimeRustCharType(clean)) {
+        val primitiveLayouts = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.PrimitiveLayouts")
+        return "$primitiveLayouts.RUST_CHAR"
+    }
+    val layout =
+        PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[clean.removePrefix("kotlin.")]
+            ?: cNumberNamed(clean)?.let { resolveNumericKind(clean)?.name }
+            ?: return null
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+    return "PrimitiveLayouts.$layout"
+}
+
+/**
+ * Primitive arrays the library shows as a live `MutableList`: writes to the list reach the array.
+ */
+private val LIVE_VIEW_ARRAY_TYPES: Set<String> = setOf("UByteArray", "UIntArray", "ByteArray", "IntArray")
+private const val LIVE_VIEW_CALL: String = ".intoRemainder()"
+
+/**
+ * The whole of the primitive array [renderedArray] as the `&mut [T]` that borrows it, or `null` where the library
+ * has no such view for [arrayType]. The remainder of exact chunks one longer than the array is all of it, at any length.
+ */
+internal fun KotlinJ2KEmitter.renderLiveArrayView(renderedArray: String, arrayType: String?): String? {
+    if (arrayType !in LIVE_VIEW_ARRAY_TYPES || headerContext.rawAbiMode) return null
+    CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.slice.chunksExactMut")
+    val array = renderedArray.trim()
+    if (LIVE_VIEW_CALL in array) return array
+    return if (array.all { it.isLetterOrDigit() || it == '_' || it == '.' }) {
+        "$array.chunksExactMut(($array.size + 1).toUsize())$LIVE_VIEW_CALL"
+    } else {
+        "($array).let { array -> array.chunksExactMut((array.size + 1).toUsize())$LIVE_VIEW_CALL }"
+    }
+}
+
+/**
+ * The type of `&mut array[range]`: a list over the array's own elements, where [arrayType] has a live view.
+ */
+internal fun liveArrayViewType(arrayType: String?): String? =
+    arrayType
+        ?.takeIf { it in LIVE_VIEW_ARRAY_TYPES }
+        ?.let { PrimitiveArrayTypeCatalog.elemType(it, "Float") }
+        ?.let { "MutableList<$it>" }
+
+/**
+ * Whether [expr] is a `&mut` borrow, so that what is written through it must reach the place it borrows.
+ */
+internal fun KotlinJ2KEmitter.isMutableBorrow(expr: Expr): Boolean {
+    val source = unwrapParenOrGroupExpr(expr)
+    if (source is Expr.Reference) return source.mutability != null
+    return (sourceInitializerType(source)?.let(::unwrapSynType) as? SynType.Reference)?.mutability != null
+}
+
+/** Whether [argument] is lent to be written to, as a `&mut` or for a parameter of the type [parameter], which is one. */
+internal fun KotlinJ2KEmitter.isLentForWriting(argument: Expr, parameter: SynType?): Boolean {
+    if (isMutableBorrow(argument)) return true
+    val declared = parameter ?: expressionTypes?.expectedOf(argument) ?: return false
+    return (unwrapSynType(declared) as? SynType.Reference)?.mutability != null
+}
+
+/** The layout of the array that `MaybeUninit::uninit()` is the memory for, where the type of [call] tells its length. */
+internal fun KotlinJ2KEmitter.uninitArrayLayout(call: Expr, selfTypeName: String?): String? {
+    val array = expressionTypes?.uninitializedOf(call)?.let(::unwrapSynType) as? SynType.Array ?: return null
+    return sourcePointerLayout(array, selfTypeName)
 }
 
 internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
@@ -507,24 +657,53 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     expectMutableList: () -> Boolean,
     indent: String,
     selfTypeName: String?,
+    acquireCallFrameVar: () -> String,
+    allowConstArrayPtr: Boolean = true,
 ): Triple<String, String, String>? {
     if (headerContext.rawAbiMode) return null
+    tryExtractArrayPointerArg(argExpr, argIndex, indent, selfTypeName, acquireCallFrameVar)?.let { return it }
+    if (allowConstArrayPtr) {
+        tryExtractConstArrayPointerArg(argExpr, argIndex, indent, selfTypeName, acquireCallFrameVar)?.let { return it }
+    }
+    if (!expectMutableList()) tryExtractHeldArrayArg(argExpr, argIndex, indent, selfTypeName)?.let { return it }
+    tryExtractWholeArrayWriteback(argExpr, argIndex, expectMutableList, indent, selfTypeName)?.let { return it }
     val refExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Reference ?: return null
     if (refExpr.mutability == null) return null
     val place = unwrapParenOrGroupExpr(refExpr.expr) as? Expr.Index ?: return null
     val rangeExpr = unwrapParenOrGroupExpr(place.index) as? Expr.Range ?: return null
     if (rangeExpr.start == null && rangeExpr.end == null) return null
     val baseTy = inferExprRenderedType(place.expr, selfTypeName)?.removeSuffix("?")?.trim() ?: return null
+    val isStdVec = baseTy.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
     val isKotlinArray =
         baseTy in PRIMITIVE_ARRAY_TYPES ||
             baseTy == "CharArray" ||
             baseTy.startsWith("Array<")
-    if (!isKotlinArray) return null
-    val needsMutableList = expectMutableList()
+    if (!isKotlinArray && !isStdVec) return null
+    val needsMutableList = isStdVec || expectMutableList()
     val base = renderExpr(place.expr, indent, selfTypeName)
     val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
-    val start = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
-    val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+    val start = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
+    val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
+    val startOffset = start ?: "0"
+    val subVar = "subSlice$argIndex"
+    if (isStdVec) {
+        val toIdx =
+            when {
+                end == null -> {
+                    recordMemberResolvedCoreExt("len")
+                    "$baseAtom.len().toIndex()"
+                }
+                rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
+                else -> end
+            }
+        val idxVar = "subIdx$argIndex"
+        val destIdx = if (startOffset == "0") idxVar else "($startOffset) + $idxVar"
+        return Triple(
+            "val $subVar = $baseAtom.asSlice().subList($startOffset, $toIdx).toMutableList()",
+            subVar,
+            "for ($idxVar in $subVar.indices) $baseAtom.set(${if (startOffset == "0") destIdx else "($destIdx)"}.toUsize(), $subVar[$idxVar])",
+        )
+    }
     val op = if (rangeExpr.limits is RangeLimits.Closed) ".." else " until "
     val rangeStr =
         when {
@@ -532,8 +711,6 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
             start != null -> "$start until $baseAtom.size"
             else -> "0$op$end"
         }
-    val startOffset = start ?: "0"
-    val subVar = "subSlice$argIndex"
     return if (needsMutableList) {
         val idxVar = "subIdx$argIndex"
         val destIdx = if (startOffset == "0") idxVar else "($startOffset) + $idxVar"
@@ -549,6 +726,76 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
             "$subVar.copyInto($baseAtom, destinationOffset = $startOffset)",
         )
     }
+}
+
+/**
+ * A whole primitive array borrowed as `&mut [T]`, for the element types [renderLiveArrayView] has no view of: the
+ * callee writes a list, and the list is written back.
+ */
+private fun KotlinJ2KEmitter.tryExtractWholeArrayWriteback(
+    argExpr: Expr,
+    argIndex: Int,
+    expectMutableList: () -> Boolean,
+    indent: String,
+    selfTypeName: String?,
+): Triple<String, String, String>? {
+    val source = unwrapParenOrGroupExpr(argExpr)
+    val borrowed = if (source is Expr.Reference) unwrapParenOrGroupExpr(source.expr) else source
+    val index = borrowed as? Expr.Index
+    val wholeRange =
+        index != null && (unwrapParenOrGroupExpr(index.index) as? Expr.Range)?.let { it.start == null && it.end == null } == true
+    val place = if (index != null && wholeRange) unwrapParenOrGroupExpr(index.expr) else borrowed
+    if (place !is Expr.Path && place !is Expr.Field) return null
+    val arrayTy = inferExprRenderedType(place, selfTypeName)?.trim() ?: return null
+    if (arrayTy !in PRIMITIVE_ARRAY_TYPES || liveArrayViewType(arrayTy) != null) return null
+    if (!isMutableBorrow(argExpr) || !expectMutableList()) return null
+    val array = renderExpr(place, indent, selfTypeName)
+    val listVar = "subSlice$argIndex"
+    val idxVar = "subIdx$argIndex"
+    return Triple(
+        "val $listVar = $array.toMutableList()",
+        listVar,
+        "for ($idxVar in $listVar.indices) $array[$idxVar] = $listVar[$idxVar]",
+    )
+}
+
+internal fun KotlinJ2KEmitter.tryExtractMutableReferenceWritebackArg(
+    argExpr: Expr,
+    argIndex: Int,
+    expectedParamRenderedType: String?,
+    indent: String,
+    selfTypeName: String?,
+): Triple<String, String, String>? {
+    val pointeeTy = mutableReferencePointeeType(expectedParamRenderedType) ?: return null
+    val refExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Reference ?: return null
+    if (refExpr.mutability == null) return null
+    val place = unwrapParenOrGroupExpr(refExpr.expr)
+    val localName = extractSingleSegmentLocalKotlinName(place)
+    if (localName != null && localName in currentAddressableLocals) return null
+    if (mutableReferencePointeeType(inferExprRenderedType(place, selfTypeName)) != null) return null
+    val isSimpleAssignablePlace =
+        place is Expr.Path ||
+            (
+                place is Expr.Field &&
+                    unwrapParenOrGroupExpr(place.base).let { b ->
+                        b is Expr.Path || b is Expr.Field
+                    }
+            )
+    if (!isSimpleAssignablePlace) return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val layout =
+        sourceInitializerType(place)?.let { sourcePointerLayout(it, selfTypeName) }
+            ?: resolveNumericKind(pointeeTy)?.let { layoutExprForNumericKind(it, coreNs, "$coreNs.mem", this) }
+            ?: return null
+    val renderedPlace = renderExpr(place, indent, selfTypeName)
+    if (renderedPlace.startsWith("MutRef(") || renderedPlace.startsWith("RustMutableReference(")) return null
+    currentBlockUsesStackFrame = true
+    val refVar = "mutRef$argIndex"
+    return Triple(
+        "val $refVar = $currentBlockStackFrameVar.alloc($layout, $renderedPlace)",
+        refVar,
+        "$renderedPlace = $refVar.read()",
+    )
 }
 
 private fun KotlinJ2KEmitter.unwrapPtrCastChainToInnerRef(
@@ -614,12 +861,8 @@ internal fun KotlinJ2KEmitter.renderUnOpDerefPointerPunning(
                 if (headerContext.packageName == pkg && currentEnclosingFunctionName == "toNeBytes") {
                     return null
                 }
-                if (headerContext.packageName != pkg) {
-                    CoreIntrinsicLowering.registerCoreImport(this, "$pkg.toNeBytes")
-                }
                 val rval = renderExpr(srcInner, indent, selfTypeName)
-                val atom = if (isAtomicPostfixReceiver(srcInner, rval)) rval else "($rval)"
-                return "$atom.toNeBytes()"
+                return renderIntToBytesMethodCall(rval, srcInner, srcKind, "to_ne_bytes", selfTypeName)
             }
         }
         return null
@@ -707,13 +950,105 @@ private fun KotlinJ2KEmitter.renderFloatFromBitsArg(
     return "$targetOwner.fromBits($bitsExpr)"
 }
 
+/** The integer a `NonZeroU32` holds, for each of the library's `NonZero` integer types. */
+internal fun KotlinJ2KEmitter.nonZeroPrimitiveKind(type: String?): NumericKind? =
+    type
+        ?.takeIf { it.startsWith("NonZero") && it != "NonZero" }
+        ?.removePrefix("NonZero")
+        ?.lowercase()
+        ?.takeIf { it in PRIMITIVE_TYPE_NAMES }
+        ?.let(::rustPrimitivePathNameToKind)
+
+/**
+ * `n.try_into()` where the result is a `NonZeroU32` or its like: of the integer itself, or of another `NonZero`, whose
+ * integer is converted first, as the standard library does it.
+ */
+internal fun KotlinJ2KEmitter.renderNonZeroConversion(call: Expr.MethodCall, receiver: String): String? {
+    if (call.method.cleanIdent() != "try_into") return null
+    fun nameOf(type: SynType?): String? = type?.unqualifiedPath()?.lastCleanIdent()
+    val source = nameOf(expressionTypes?.typeOf(call.receiver)) ?: return null
+    val target = nonZeroPrimitiveKind(nameOf(expressionTypes?.payloadOf(call))) ?: return null
+    val sourceNonZero = nonZeroPrimitiveKind(source)
+    val number = sourceNonZero ?: rustPrimitivePathNameToKind(source) ?: return null
+    val type = numericKindToPureTypeName(target)
+    val value = if (sourceNonZero != null) "$receiver.get()" else receiver
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val function = "tryFromNonZero$type"
+    val nonZero = requireNotNull(nameOf(expressionTypes?.payloadOf(call)))
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$function")
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$nonZero")
+    val named = "map { $nonZero.newUnchecked(it.get()) }"
+    if (number == target) return "$function($value).$named"
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.convert.num.tryFrom")
+    return "$type.tryFrom($value).andThen(::$function).$named"
+}
+
+/** `NonZeroU64::try_from(x)` of an integer of the same kind, as [renderNonZeroConversion] writes it. */
+internal fun KotlinJ2KEmitter.renderNonZeroTryFrom(call: Expr.Call, indent: String, selfTypeName: String?): String? {
+    val (owner, function) =
+        (unwrapExprParens(call.func) as? Expr.Path)
+            ?.takeIf { it.qself == null }
+            ?.path
+            ?.cleanIdentStrings()
+            ?.takeLast(2)
+            ?.takeIf { it.size == 2 } ?: return null
+    val target = nonZeroPrimitiveKind(owner)?.takeIf { function == "try_from" } ?: return null
+    val argument = call.args.toList().singleOrNull() ?: return null
+    if (inferExprNumericKind(argument, selfTypeName) != target) return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val conversion = "tryFromNonZero${numericKindToPureTypeName(target)}"
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$conversion")
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$owner")
+    return "$conversion(${renderTypedNumericInitializer(argument, target, indent, selfTypeName)}).map { $owner.newUnchecked(it.get()) }"
+}
+
+internal val PRIMITIVE_TO_BYTES_METHODS: Set<String> = setOf("to_be_bytes", "to_le_bytes", "to_ne_bytes")
+internal val PRIMITIVE_FROM_BYTES_METHODS: Set<String> = setOf("from_be_bytes", "from_le_bytes", "from_ne_bytes")
+
+/**
+ * `u32::to_be_bytes` or `Limb::from_le_bytes` named as a value: the function Kotlin's primitive does not have.
+ */
+internal fun KotlinJ2KEmitter.renderPrimitiveBytesFunction(ownerRaw: String, method: String): String? {
+    val kind = rustPrimitivePathNameToKind(ownerRaw)?.takeIf { it.isIntegerNumericKind() } ?: return null
+    if (kind == NumericKind.U128 || kind == NumericKind.I128) return null
+    val type = numericKindToPureTypeName(kind)
+    val isBigEndian = method.endsWith("_be_bytes") || (method.endsWith("_ne_bytes") && activeCfgProfile.targetEndian == "big")
+    if (kind.isLibraryType) {
+        val name = rustFunctionIdentToKotlin(method)
+        CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.num.$name")
+        return if (method.startsWith("from_")) "{ bytes: UByteArray -> $type.$name(bytes) }" else "{ value: $type -> value.$name() }"
+    }
+    if (method.startsWith("from_")) {
+        val value = primitiveFromBytesText(kind.name.lowercase(), isBigEndian, "bytes") ?: return null
+        return "{ bytes: UByteArray -> $value }"
+    }
+    val width = kind.name.drop(1).toInt() / 8
+    val shifts = (0 until width).map { it * 8 }.let { if (isBigEndian) it.reversed() else it }
+    val bits = if (width == 8) "toULong" else "toUInt"
+    val value = if (type == "UInt" || type == "ULong") "value" else "value.$bits()"
+    val elements = shifts.joinToString(", ") { if (it == 0) "$value.toUByte()" else "($value shr $it).toUByte()" }
+    return "{ value: $type -> ubyteArrayOf($elements) }"
+}
+
 internal data class StaticPrimitiveCallSpec(
     val primKind: NumericKind,
     val methodName: String,
     val turbofishType: SynType?,
 )
 
-internal fun KotlinJ2KEmitter.rustPrimitivePathNameToKind(raw: String): NumericKind? {
+internal fun KotlinJ2KEmitter.rustPrimitivePathNameToKind(raw: String): NumericKind? =
+    directPrimitivePathNameToKind(raw) ?: aliasedPrimitiveKind(raw) ?: cNumberNamed(raw.removePrefix("r#"))?.takeUnless(::crateHasItsOwn)?.kind
+
+/** The primitive an alias of an alias, or an alias of another module, stands for (`Limb` for `u64`). */
+
+/** The primitive type that [raw] is another name for, or null where it is a type of its own. */
+internal fun KotlinJ2KEmitter.aliasedPrimitiveKind(raw: String): NumericKind? {
+    val alias = rustTypeIdentToKotlin(raw.removePrefix("r#"))
+    val isAlias = alias in inspector.typeAliasTargets || alias in headerContext.crateTypeAliasTargetOwners
+    return if (isAlias && alias !in inspector.declaredTypeNames - inspector.typeAliasTargets.keys) resolveNumericKind(alias) else null
+}
+
+private fun KotlinJ2KEmitter.directPrimitivePathNameToKind(raw: String): NumericKind? {
     var cur = raw.removePrefix("r#")
     val visited = hashSetOf<String>()
     val fixedKinds = activeRules().numericKindValMap("rustFixedScalarKinds")
@@ -782,7 +1117,7 @@ internal fun KotlinJ2KEmitter.parseStaticPrimitiveCallSpec(
     val turbofishType = angleArgs?.firstNotNullOfOrNull { (it as? GenericArgument.TypeArg)?.type }
     val lastIdent = segs.last().ident.toString()
     val methodName = lastIdent.removePrefix("r#")
-    return StaticPrimitiveCallSpec(primKind = primKind, methodName = methodName, turbofishType = turbofishType)
+    return StaticPrimitiveCallSpec(primKind = primKind.inRust(activeCfgProfile), methodName = methodName, turbofishType = turbofishType)
 }
 
 internal fun KotlinJ2KEmitter.inferPrimitiveOpReturnRenderedType(
@@ -806,6 +1141,14 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
             val owner = if (fb.owner == "{f32Type}") kotlinF32TypeName() else fb.owner
             return renderFloatFromBitsArg(nonUnitArgs[0], fb.renderExpectKind, fb.castKind, owner, indent, selfTypeName)
         }
+    }
+    if (spec.methodName in PRIMITIVE_TO_BYTES_METHODS && spec.turbofishType == null && nonUnitArgs.size == 1) {
+        val value = nonUnitArgs[0]
+        val rendered =
+            withExpectedTargetAndKind(numericKindToPureTypeName(spec.primKind), spec.primKind) {
+                renderTypedNumericInitializer(value, spec.primKind, indent, selfTypeName)
+            }
+        return renderIntToBytesMethodCall(rendered, value, spec.primKind, spec.methodName, selfTypeName)
     }
     if (spec.methodName == "from_str_radix" && spec.turbofishType == null && nonUnitArgs.size == 2) {
         if (PrimitiveNumericOpCatalog.isFloatKind(spec.primKind)) return null

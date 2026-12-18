@@ -12,7 +12,11 @@ itemWrapperMacros:
     superCtorTemplate: "{super}()"
     forceOpenClass: true
 
-  - match: "extern_protocol extern_conformance"
+  - match: "extern_protocol"
+    mode: "unwrap_items"
+    synthesizeProtocolTypeImpl: true
+
+  - match: "extern_conformance"
     mode: "unwrap_items"
 
 implExternMethodMacros:

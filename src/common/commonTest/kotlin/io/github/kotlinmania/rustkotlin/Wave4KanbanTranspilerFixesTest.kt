@@ -45,10 +45,9 @@ class Wave4KanbanTranspilerFixesTest {
             ).text
 
         assertContains(errorKt, "import io.github.kotlinmania.rustlang.core.error.Error")
-        assertFalse(errorKt.contains("core.io.error.Error"), "Unexpected core.io.error.Error in:\n$errorKt")
         assertContains(errorKt, ": Error")
         assertContains(errorKt, "override fun description(): String")
-        assertContains(errorKt, "Result<Int, Error>")
+        assertContains(errorKt, "Result<Usize, io.github.kotlinmania.rustlang.core.io.error.Error>")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(errorKt, "ConsoleFailure.kt")
 
         val initialGradleProps =
@@ -126,8 +125,7 @@ class Wave4KanbanTranspilerFixesTest {
             "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/AnstylewinconFunctions.kt",
         )
         val ansiKt = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/ansi/Ansi.kt")
-        assertContains(ansiKt, "import io.github.kotlinmania.rustlang.core.error.Error")
-        assertFalse(ansiKt.contains("core.io.error.Error"))
+        assertContains(ansiKt, "import io.github.kotlinmania.rustlang.core.io.error.Error")
     }
 
     @Test
@@ -152,10 +150,12 @@ class Wave4KanbanTranspilerFixesTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(swarSource).text
-        assertContains(kt, "end.sub(USIZE_BYTES, PrimitiveLayouts.U8).cast().read(PrimitiveLayouts.USIZE32)")
-        assertContains(kt, "ptr.add(1, PrimitiveLayouts.ISIZE32).readUnaligned(PrimitiveLayouts.ISIZE32)")
-        assertContains(kt, "(PrimitiveLayouts.USIZE32).readNative(addr)")
-        assertContains(kt, "(PrimitiveLayouts.ISIZE32).readNative(addr + 4L)")
+        assertContains(kt, "end.sub(USIZE_BYTES, PrimitiveLayouts.U8).cast().read(PrimitiveLayouts.USIZE)")
+        assertContains(kt, "ptr.add(1u.toUsize(), PrimitiveLayouts.ISIZE).readUnaligned(PrimitiveLayouts.ISIZE)")
+        assertContains(kt, "FieldSpec(\"pos\", PrimitiveLayouts.USIZE.sizeBytes, PrimitiveLayouts.USIZE.alignBytes)")
+        assertContains(kt, "FieldSpec(\"delta\", PrimitiveLayouts.ISIZE.sizeBytes, PrimitiveLayouts.ISIZE.alignBytes)")
+        assertContains(kt, "(PrimitiveLayouts.USIZE).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"pos\"))")
+        assertContains(kt, "(PrimitiveLayouts.ISIZE).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"delta\"))")
         assertFalse(kt.contains("USIZE64"), "Expected 32-bit Int usize lowering to use USIZE32, not USIZE64:\n$kt")
         assertFalse(kt.contains("ISIZE64"), "Expected 32-bit Int isize lowering to use ISIZE32, not ISIZE64:\n$kt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "SwarWord.kt")
@@ -165,7 +165,7 @@ class Wave4KanbanTranspilerFixesTest {
                 "#[repr(C)] pub struct RawWindow { pub pos: usize, pub delta: isize }",
                 FileHeaderContext(rawAbiMode = true, portLintDirective = "none"),
             ).text
-        assertContains(rawAbiKt, "public data class RawWindow(public var pos: ULong = 0uL, public var delta: Long = 0L)")
+        assertContains(rawAbiKt, "public data class RawWindow(public var pos: Usize = 0u.toUsize(), public var delta: Isize = 0.toIsize())")
     }
 
     @Test

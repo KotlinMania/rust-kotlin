@@ -1,9 +1,64 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Member
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.SynType
+
+internal fun KotlinJ2KEmitter.rustManuallyDropPath(): String =
+    "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.mem.manuallydrop.ManuallyDrop"
+
+internal fun KotlinJ2KEmitter.resolveRustManuallyDropType(segments: List<String>): String? {
+    val first = segments.firstOrNull() ?: return null
+    if (segments.size > 1 && segments.last() != "ManuallyDrop") return null
+    val binding = scopeBuilder.resolveModuleBinding(first)
+    val kotlinPath = rustManuallyDropPath()
+    if (segments.size == 1) {
+        if (binding != null) return kotlinPath.takeIf { !binding.isModuleImport && binding.importedPath == kotlinPath }
+        if (first != "ManuallyDrop" || first in inspector.declaredTypeNames || first in activeTypeParamNames) return null
+        val leaves =
+            buildList {
+                for (use in (file.items.toList() + activeLocalBlockItems).filterIsInstance<Item.Use>()) {
+                    if (!itemHasDocOnlyCfg(use)) collectUseLeaves(use.tree, emptyList(), this)
+                }
+            }
+        return kotlinPath.takeIf {
+            leaves.any { leaf -> leaf.segments.size > 1 && leaf.segments.last() == "*" && resolveRustManuallyDropType(leaf.segments.dropLast(1) + first) == kotlinPath }
+        }
+    }
+    val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+    if (binding?.isModuleImport == true && segments.size == 2 && binding.importedPath in setOf("$core.mem", "$std.mem")) return kotlinPath
+    if (segments.drop(1) != listOf("mem", "ManuallyDrop") || first in inspector.localInlineModuleNames) return null
+    return when (first) {
+        "std", "core" -> kotlinPath
+        "crate" -> kotlinPath.takeIf { currentNamespacePrefix() in setOf(core, std) }
+        else -> null
+    }
+}
+
+internal fun KotlinJ2KEmitter.rustManuallyDropPayload(renderedType: String?): String? {
+    val type = renderedType.asKotlinRenderedType() ?: return null
+    if (type.headPath != rustManuallyDropPath() && dependencyNominalTypePath(type.headPath) != rustManuallyDropPath()) return null
+    return type.singleTypeArg?.takeUnless { it == "*" }
+}
+
+internal fun KotlinJ2KEmitter.resolveRustManuallyDropConstructor(path: Expr.Path?): Pair<String, SynType?>? {
+    val segments =
+        path
+            ?.takeIf { it.qself == null }
+            ?.path
+            ?.segments
+            ?.toList() ?: return null
+    if (segments.size < 2 || segments.last().cleanIdent() != "new") return null
+    val owner = resolveRustManuallyDropType(segments.dropLast(1).map { it.cleanIdent() }) ?: return null
+    val explicitArgs = segments[segments.lastIndex - 1].arguments as? PathArguments.AngleBracketed
+    val payload = (explicitArgs?.args?.toList()?.singleOrNull() as? GenericArgument.TypeArg)?.type?.takeUnless { it is SynType.Infer }
+    return owner to payload
+}
 
 internal val SIZED_TYPE_PROPERTY_NAMES: Set<String>
     get() = activeRules().words("sizedTypePropertyNames")
@@ -36,7 +91,7 @@ private object StdlibSpecialTypeCatalog {
         val byOwner: Map<String, AtomicSpec>,
         val byRawPrim: Map<String, AtomicSpec>,
         val storageByKtType: Map<String, Pair<String, String>>,
-        val ownerByNonIntKtType: Map<String, String>,
+        val ownerByKtType: Map<String, String>,
     )
 
     val nonZeroByRawPrim: Map<String, String>
@@ -76,10 +131,10 @@ private object StdlibSpecialTypeCatalog {
                         }
                         put("ConstPtr", "Align8" to "ConstPtr")
                     },
-                ownerByNonIntKtType =
+                ownerByKtType =
                     buildMap {
                         for (spec in specs) {
-                            if (spec.ktValueType != "Int") put(spec.ktValueType, spec.ownerSimple)
+                            put(spec.ktValueType, spec.ownerSimple)
                         }
                         put("ConstPtr", "AtomicPtr")
                     },
@@ -95,8 +150,8 @@ private object StdlibSpecialTypeCatalog {
     val atomicStorageByKtType: Map<String, Pair<String, String>>
         get() = atomicTablesMemo.get().storageByKtType
 
-    val atomicOwnerByNonIntKtType: Map<String, String>
-        get() = atomicTablesMemo.get().ownerByNonIntKtType
+    val atomicOwnerByKtType: Map<String, String>
+        get() = atomicTablesMemo.get().ownerByKtType
 
     fun lookupNonZeroInner(rawPrim: String?, ktType: String?): String? =
         rawPrim?.let(nonZeroByRawPrim::get) ?: ktType?.let(nonZeroByKtType::get)
@@ -146,25 +201,100 @@ internal fun KotlinJ2KEmitter.renderSizedTypePropertyConst(
     val layoutExpr = CoreIntrinsicLowering.resolveTypeLayoutExpression(ownerSynType, selfTypeName, this)
     val rawAbi = headerContext.rawAbiMode
     return when (constName) {
-        "SIZE" -> if (rawAbi) "($layoutExpr).sizeBytes.toULong()" else "($layoutExpr).sizeBytes.toInt()"
-        "ALIGN" -> if (rawAbi) "($layoutExpr).alignBytes.toULong()" else "($layoutExpr).alignBytes.toInt()"
+        "SIZE" -> if (rawAbi) "($layoutExpr).sizeBytes.toULong()" else "($layoutExpr).sizeBytes.toUsize()"
+        "ALIGN" -> if (rawAbi) "($layoutExpr).alignBytes.toULong()" else "($layoutExpr).alignBytes.toUsize()"
         "ALIGNMENT" -> {
             val alignRef = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.alignment.Alignment")
-            "$alignRef.newUnchecked(($layoutExpr).alignBytes.toInt())"
+            "$alignRef.newUnchecked(($layoutExpr).alignBytes.toUsize())"
         }
         "IS_ZST" -> "(($layoutExpr).sizeBytes == 0L)"
         "LAYOUT" -> {
             val layoutRef = bindOrQualifyResolvedCrossSymbol("$coreNs.alloc.layout.Layout")
-            "$layoutRef.fromSizeAlignUnchecked(($layoutExpr).sizeBytes.toInt(), ($layoutExpr).alignBytes.toInt())"
+            "$layoutRef.fromSizeAlignUnchecked(($layoutExpr).sizeBytes.toUsize(), ($layoutExpr).alignBytes.toUsize())"
         }
         "MAX_SLICE_LEN" ->
             if (rawAbi) {
                 "(if (($layoutExpr).sizeBytes == 0L) ULong.MAX_VALUE else (Long.MAX_VALUE.toULong() / ($layoutExpr).sizeBytes.toULong()))"
             } else {
-                "(if (($layoutExpr).sizeBytes == 0L) Int.MAX_VALUE else (Int.MAX_VALUE / ($layoutExpr).sizeBytes.toInt()))"
+                "(if (($layoutExpr).sizeBytes == 0L) Usize.MAX else (Isize.MAX.toUsize() / ($layoutExpr).sizeBytes.toUsize()))"
             }
         else -> null
     }
+}
+
+/** The place of the parameter that a default is. */
+private val PARAMETER_BEFORE = Regex("\\$(\\d+)")
+
+/** Appends omitted trailing default generic type arguments from cross-file crate scan metadata. */
+internal fun KotlinJ2KEmitter.resolveCrateOwnerDefaultTypeArgs(
+    simpleBase: String,
+    existingArgs: List<String>,
+): List<String>? {
+    if (headerContext.crateOwnerDefaultTypeArgs.isEmpty()) return null
+    val nsPrefix = currentNamespacePrefix()
+    if ('.' in simpleBase && (nsPrefix == null || !simpleBase.startsWith("$nsPrefix."))) return null
+    val boundPkg =
+        importedSimpleNameToPkg[simpleBase]
+            ?: scopeBuilder
+                .resolveModuleBinding(simpleBase)
+                ?.takeIf { !it.isModuleImport }
+                ?.importedPath
+                ?.substringBeforeLast('.', missingDelimiterValue = "")
+                ?.takeIf { it.isNotEmpty() }
+    if (boundPkg != null && nsPrefix != null && boundPkg != nsPrefix && !boundPkg.startsWith("$nsPrefix.")) {
+        return null
+    }
+    val defaults =
+        scopedAbiKeysForRenderedType(simpleBase).firstNotNullOfOrNull { headerContext.crateOwnerDefaultTypeArgs[it] }
+            ?: boundPkg?.let { headerContext.crateOwnerDefaultTypeArgs["$it.$simpleBase"] }
+            ?: headerContext.crateOwnerDefaultTypeArgs[simpleBase]?.takeIf {
+                boundPkg == null ||
+                    nsPrefix == null ||
+                    headerContext.crateSymbolSubpackages[simpleBase].orEmpty().any { sub ->
+                        val fq = if (sub.isEmpty()) nsPrefix else "$nsPrefix.$sub"
+                        fq == boundPkg
+                    }
+            }
+            ?: return null
+    if (existingArgs.size >= defaults.size) return null
+    val trailing = defaults.subList(existingArgs.size, defaults.size)
+    if (trailing.any { it.isNullOrBlank() }) return null
+    val allocNs = headerContext.crateNamespaces["alloc"]
+    val resolvedTrailing =
+        trailing.map { rawDef ->
+            val def = rawDef!!.trim()
+            if ('$' in def) {
+                val places = PARAMETER_BEFORE.findAll(def).map { it.groupValues[1].toInt() }
+                if (places.any { it >= existingArgs.size }) return null
+                return@map PARAMETER_BEFORE.replace(def) { existingArgs[it.groupValues[1].toInt()] }
+            }
+            val head = def.simpleKotlinTypeName()
+            if (head.length == 1 && head[0] in 'A'..'Z' && head !in activeTypeParamNames && head !in inspector.declaredTypeNames) {
+                return null
+            }
+            if (head == "Global" && allocNs != null && "Global" !in inspector.declaredTypeNames) {
+                bindOrQualifyResolvedCrossSymbol("$allocNs.alloc.Global")
+            } else if (head.isNotEmpty() &&
+                head[0].isUpperCase() &&
+                head !in inspector.declaredTypeNames &&
+                head !in importedSimpleNameToPkg &&
+                head !in KOTLIN_STDLIB_SHADOWED_IMPORTS &&
+                head !in activeTypeParamNames
+            ) {
+                val sub = resolveBestSubpackageForSymbol(head)
+                if (sub != null && nsPrefix != null) {
+                    val fq = if (sub.isEmpty()) "$nsPrefix.$head" else "$nsPrefix.$sub.$head"
+                    val bound = bindOrQualifyResolvedCrossSymbol(fq)
+                    if (def == head) bound else def
+                } else {
+                    tryRegisterExternalStdSymbolImport(head)
+                    def
+                }
+            } else {
+                def
+            }
+        }
+    return existingArgs + resolvedTrailing
 }
 
 /** Appends omitted trailing default generic type arguments from local AST declarations and stdlib `core`/`alloc` defaults. */
@@ -192,6 +322,14 @@ internal fun KotlinJ2KEmitter.appendStdlibDefaultTypeArgsIfNeeded(
         }
         return appended
     }
+    val nsForBase = currentNamespacePrefix()
+    val isExplicitExternalBase =
+        ('.' in baseName && nsForBase != null && !baseName.startsWith("$nsForBase.")) ||
+            (rawSegNames.size >= 2 && rawSegNames.first().removePrefix("r#").let { r -> r != "crate" && r != "self" && r != "super" && (r in headerContext.crateNamespaces || r in STDLIB_CRATE_ROOTS) })
+    if (!isExplicitExternalBase) {
+        val qualifiedInCrate = baseName.takeIf { nsForBase != null && it.startsWith("$nsForBase.") }
+        resolveCrateOwnerDefaultTypeArgs(qualifiedInCrate ?: simpleBase, existingArgs)?.let { return it }
+    }
     if (headerContext.rawAbiMode) return existingArgs
     if (simpleBase == "ControlFlow" && existingArgs.size == 1 && ("ControlFlow" !in inspector.declaredTypeNames || rawSegNames.size >= 2)) {
         return existingArgs + "Unit"
@@ -203,11 +341,17 @@ internal fun KotlinJ2KEmitter.appendStdlibDefaultTypeArgsIfNeeded(
     val needsGlobalDefault =
         when {
             existingArgs.size == 1 && simpleBase in ALLOC_SINGLE_DEFAULT_GLOBAL_TYPES -> true
-            existingArgs.size == 2 && simpleBase == "BTreeMap" -> true
             existingArgs.size == 1 &&
                 simpleBase == "Weak" &&
                 (rawName !in inspector.declaredTypeNames || rawSegNames.any { it in setOf("sync", "rc", "rcs", "alloc") }) -> true
-            existingArgs.size == 1 && simpleBase == "IntoIter" && rawSegNames.any { it in ALLOC_INTO_ITER_MODULE_HINTS } -> true
+            existingArgs.size == 1 &&
+                simpleBase == "IntoIter" &&
+                (
+                    rawSegNames.any { it in ALLOC_INTO_ITER_MODULE_HINTS } ||
+                        importedSimpleNameToPkg[simpleBase]?.let {
+                            it.startsWith("$allocNs.vec.") || it.startsWith("$allocNs.collections.vecdeque.")
+                        } == true
+                ) -> true
             else -> false
         }
     if (!needsGlobalDefault) return existingArgs
@@ -246,8 +390,37 @@ internal fun KotlinJ2KEmitter.resolveNonZeroNewExplicitTypeArgs(
     calleeTail: String,
     args: List<Expr>,
     selfTypeName: String?,
+    calleePath: Expr.Path? = null,
 ): Pair<String, String>? {
     if (calleeTail !in setOf("NonZero.new", "NonZero.newUnchecked") || args.size != 1) return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    fun qualifyInner(innerSimple: String): String =
+        if (innerSimple in inspector.declaredTypeNames) {
+            innerSimple
+        } else {
+            bindOrQualifyResolvedCrossSymbol("$coreNs.num.nichetypes.$innerSimple")
+        }
+    if (calleePath != null) {
+        val segs = calleePath.path.segments.toList()
+        if (segs.size >= 2) {
+            val ownerTypeArg =
+                (segs[segs.size - 2].arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.singleOrNull()
+                    ?.type
+                    ?.takeIf { it !is SynType.Infer }
+            if (ownerTypeArg != null) {
+                val rawPrim = ownerTypeArg.singleCleanPathIdent()
+                val renderedPrim = renderType(ownerTypeArg, selfTypeName).removeSuffix("?").trim()
+                val explicitInner = StdlibSpecialTypeCatalog.lookupNonZeroInner(rawPrim, renderedPrim)
+                if (explicitInner != null) {
+                    return qualifyInner(explicitInner) to renderedPrim
+                }
+            }
+        }
+    }
     val hintCandidates = listOfNotNull(currentExpectedParseTargetType, currentEnclosingReturnRenderedType)
     val hintParsed =
         hintCandidates.firstNotNullOfOrNull { candidate ->
@@ -272,35 +445,43 @@ internal fun KotlinJ2KEmitter.resolveNonZeroNewExplicitTypeArgs(
         val tArg = inferExprRenderedType(args[0], selfTypeName).asKotlinRenderedType()?.nonNullText ?: "T"
         return "NonZeroInner" to tArg
     }
-    val argExpr = unwrapParenOrGroupExpr(args[0])
-    val fieldPrim =
-        (argExpr as? Expr.Field)?.let { f ->
-            val ownerSimple =
-                inferExprRenderedType(f.base, selfTypeName).asKotlinRenderedType()?.simpleName
-                    ?: selfTypeName.asKotlinRenderedType()?.simpleName
-            val fieldsByName = ownerSimple?.let { inspector.structFieldSynTypesByType[it] }
-            val candidateNames =
-                when (val mem = f.member) {
-                    is Member.Named -> listOf(rustFieldIdentToKotlin(mem.ident.toString()))
-                    is Member.Unnamed -> {
-                        val idx = mem.index.index.toInt()
-                        val arity = ownerSimple?.let { inspector.tupleStructArityByType[it] } ?: 1
-                        listOf(tupleFieldPropertyName(idx, arity), "value", "field$idx")
+    fun extractSourcePrimSynType(expr: Expr): SynType? =
+        when (val unwrapped = unwrapParenOrGroupExpr(expr)) {
+            is Expr.Field -> {
+                val ownerSimple =
+                    inferExprRenderedType(unwrapped.base, selfTypeName).asKotlinRenderedType()?.simpleName
+                        ?: selfTypeName.asKotlinRenderedType()?.simpleName
+                val fieldsByName = ownerSimple?.let { inspector.structFieldSynTypesByType[it] }
+                val candidateNames =
+                    when (val mem = unwrapped.member) {
+                        is Member.Named -> listOf(rustFieldIdentToKotlin(mem.ident.toString()))
+                        is Member.Unnamed -> {
+                            val idx = mem.index.index.toInt()
+                            val arity = ownerSimple?.let { inspector.tupleStructArityByType[it] } ?: 1
+                            listOf(tupleFieldPropertyName(idx, arity), "value", "field$idx")
+                        }
                     }
+                candidateNames.firstNotNullOfOrNull { fieldsByName?.get(it) }
+            }
+            is Expr.Path ->
+                if (unwrapped.qself == null && unwrapped.path.segments.len() == 1) {
+                    val raw = unwrapped.path.firstCleanIdent()
+                    val ktLocal = raw?.let { scopeBuilder.resolveLocalKotlinName(it) ?: rustValueIdentToKotlin(it) }
+                    ktLocal?.let { currentSourceParameterTypes[it] } ?: raw?.let { currentSourceParameterTypes[it] }
+                } else {
+                    null
                 }
-            candidateNames.firstNotNullOfOrNull { fieldsByName?.get(it) }
+            is Expr.Cast -> unwrapped.ty
+            is Expr.Binary -> extractSourcePrimSynType(unwrapped.left) ?: extractSourcePrimSynType(unwrapped.right)
+            else -> null
         }
-    val rawFieldIdent = fieldPrim?.singleCleanPathIdent()
-    val inferredArg = inferExprRenderedType(args[0], selfTypeName)?.removeSuffix("?")?.trim()
+    val argSynPrim = extractSourcePrimSynType(args[0])
+    val rawFieldIdent = argSynPrim?.singleCleanPathIdent()
+    val inferredArg =
+        inferExprRenderedType(args[0], selfTypeName)?.removeSuffix("?")?.trim()
+            ?: argSynPrim?.let { renderType(it, selfTypeName).removeSuffix("?").trim() }
     val innerSimple = StdlibSpecialTypeCatalog.lookupNonZeroInner(rawFieldIdent, inferredArg) ?: return null
-    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    val innerRef =
-        if (innerSimple in inspector.declaredTypeNames) {
-            innerSimple
-        } else {
-            bindOrQualifyResolvedCrossSymbol("$coreNs.num.nichetypes.$innerSimple")
-        }
-    return innerRef to (inferredArg ?: "Int")
+    return qualifyInner(innerSimple) to (inferredArg ?: "Int")
 }
 
 /** Resolves cross-crate verified zero-arg unit structs that do not appear in single-file `inspector.unitStructNames`. */
@@ -330,7 +511,37 @@ internal fun isStdlibConstPtrCallParam(rawSegs: List<String>, paramSyn: SynType?
     val leaf = rawSegs.lastOrNull() ?: return false
     val qualKey = if (rawSegs.size >= 2) "${rawSegs[rawSegs.lastIndex - 1]}::$leaf" else leaf
     if (qualKey in STDLIB_CONST_PTR_TWO_ARG_CALLS) return argIdx == 0 || argIdx == 1
-    return argIdx == 0 && (qualKey in STDLIB_CONST_PTR_FIRST_ARG_CALLS || ('<' !in leaf && leaf in STDLIB_CONST_PTR_FIRST_ARG_CALLS))
+    return argIdx == 0 &&
+        (
+            qualKey in STDLIB_CONST_PTR_FIRST_ARG_CALLS ||
+                (rawSegs.getOrNull(rawSegs.lastIndex - 1) == "ptr" && leaf in STDLIB_CONST_PTR_FIRST_ARG_CALLS)
+        )
+}
+
+private val STDLIB_MUT_PTR_FIRST_ARG_CALLS =
+    setOf(
+        "write",
+        "write_unaligned",
+        "write_volatile",
+        "write_bytes",
+        "replace",
+        "drop_in_place",
+    )
+
+private val STDLIB_MUT_PTR_TWO_ARG_CALLS =
+    setOf(
+        "swap",
+        "swap_nonoverlapping",
+    )
+
+internal fun isStdlibMutPtrCallParam(rawSegs: List<String>, paramSyn: SynType?, argIdx: Int): Boolean {
+    val unwrapped = paramSyn?.let(::unwrapSynType)
+    if (unwrapped is SynType.Ptr && unwrapped.mutability is PointerMutability.Mut) return true
+    val leaf = rawSegs.lastOrNull() ?: return false
+    val isPtrQual = rawSegs.getOrNull(rawSegs.lastIndex - 1) == "ptr"
+    if (isPtrQual && leaf in STDLIB_MUT_PTR_TWO_ARG_CALLS) return argIdx == 0 || argIdx == 1
+    if (isPtrQual && leaf in setOf("copy", "copy_nonoverlapping")) return argIdx == 1
+    return argIdx == 0 && (isPtrQual && leaf in STDLIB_MUT_PTR_FIRST_ARG_CALLS)
 }
 
 /** True when a raw pointer method parameter expects `ConstPtr`. */
@@ -358,8 +569,7 @@ internal fun resolveConcreteStdlibAtomicSimpleName(
     val rawPrimIdent = rawFirstArgSyn?.singleCleanPathIdent()
     StdlibSpecialTypeCatalog.atomicByRawPrim[rawPrimIdent]?.let { return it.ownerSimple }
     val cleanRendered = renderedFirstArg?.removeSuffix("?")?.trim() ?: return null
-    if (cleanRendered == "Int") return if (rawPrimIdent == null) "AtomicUsize" else null
-    return StdlibSpecialTypeCatalog.atomicOwnerByNonIntKtType[cleanRendered]
+    return StdlibSpecialTypeCatalog.atomicOwnerByKtType[cleanRendered]
 }
 
 internal fun atomicOwnerValueRenderedType(ownerSimple: String): String? =

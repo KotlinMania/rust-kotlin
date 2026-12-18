@@ -6,15 +6,18 @@ import io.github.kotlinmania.procmacro2.Punct
 import io.github.kotlinmania.procmacro2.Spacing
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
+import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FileParse
 import io.github.kotlinmania.syn.ForeignItem
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ItemParse
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -46,8 +49,14 @@ internal fun recognizeRust(source: String): RecognizedRust {
                 }
             throw IllegalArgumentException("Syn parser at ${position.line}:${position.column + 1}: $diagnostic")
         }
-    val file = RustNextAstNormalizer.foldFile(rawFile)
+    val file = normalizeCrateFile(rawFile, normalizedSource)
     return RecognizedRust(tokens, file, normalizedSource)
+}
+
+/** The file with what Kotlin cannot express as Rust writes it already written in another way. */
+private fun normalizeCrateFile(file: File, source: String): File {
+    val normalized = separateShadowedPrimitives(RustNextAstNormalizer.foldFile(withDebugTests(file, source)), source)
+    return TranslationSession.foreignTraits.rewrite(withWidenedImplementations(withSteppedPatterns(withWrittenElements(withWritableBoxes(withSeparateBounds(withWholeImports(separateCaseOnlyNames(normalized))))), source)))
 }
 
 internal fun lexTokenStreamOrNull(source: String): TokenStream? {
@@ -67,7 +76,7 @@ internal fun recognizePreLexedRustOrNull(
 ): RecognizedRust? {
     val parseStream = normalizeLetOrPatternsForSyn(tokens.clone())
     val rawFile = parse2(FileParse::parse, parseStream).getOrElse { return null }
-    val file = RustNextAstNormalizer.foldFile(rawFile)
+    val file = normalizeCrateFile(rawFile, normalizedSource)
     return RecognizedRust(tokens, file, normalizedSource)
 }
 
@@ -341,7 +350,7 @@ private val COMPOUND_EQ_PREFIX_CHARS = charArrayOf('=', '!', '<', '>', '+', '-',
 /**
  * Extensible [RustTokenCursor] subclass normalizing Rust 2021 unparenthesized `let A | B = ...`
  * OR-patterns, Rust 2015 `try!(...)` macro invocations and anonymous trait method parameters,
- * `final fn`, `super let`, and `[const]` inline bracket modifiers before `syn` parsing.
+ * `final fn`, `super let`, and legacy const trait implementations and bounds before `syn` parsing.
  */
 internal open class SynTokenStreamNormalizer(
     trees: List<TokenTree>,
@@ -350,9 +359,20 @@ internal open class SynTokenStreamNormalizer(
     open fun normalize(): TokenStream {
         val out = ArrayList<TokenTree>(size)
         var i = 0
+        var legacyImplConstIndex = -1
         while (i < size) {
+            if (i == legacyImplConstIndex) {
+                i++
+                continue
+            }
             val tt = trees[i]
             val ident = identAt(i)
+            if (ident == "impl") {
+                val afterImplHeader = if (punctCharAt(i + 1) == '<') skipBalancedAngles(i + 1) else i + 1
+                if (afterImplHeader != null && identAt(afterImplHeader) == "const") {
+                    legacyImplConstIndex = afterImplHeader
+                }
+            }
             val tryMatch = matchRust2015TryMacroAt(i)
             if (tryMatch != null) {
                 val (bangIdx, argGrp, afterTryIdx) = tryMatch
@@ -700,6 +720,18 @@ internal object SynAstFragmentParser {
         return (parseNormalizedFile(wrapped)?.items?.singleOrNull() as? Item.Fn)?.block?.stmts
     }
 
+    fun parseNormalizedForeignItems(inner: TokenStream): List<ForeignItem>? {
+        val wrapped =
+            TokenStream.fromTokenTrees(
+                listOf(
+                    RustTokenCursor.identTree("extern"),
+                    RustTokenCursor.stringLiteralTree("C"),
+                    RustTokenCursor.groupStreamTree(Delimiter.Brace, inner),
+                ),
+            )
+        return (parseNormalizedFile(wrapped)?.items?.singleOrNull() as? Item.ForeignMod)?.items
+    }
+
     fun parseForeignFnFromTokens(fnTokens: List<TokenTree>): ForeignItem.Fn? {
         if (fnTokens.isEmpty()) return null
         val body = ArrayList<TokenTree>(fnTokens.size + 2)
@@ -722,6 +754,11 @@ internal object SynAstFragmentParser {
 
     fun u8SynType(): SynType =
         parse2(SynType.Companion::parse, TokenStream.fromTokenTrees(listOf(RustTokenCursor.identTree("u8")))).getOrThrow()
+
+    fun parseSynTypeFromString(src: String): SynType? =
+        lexTokenStreamOrNull(src)?.let { stream ->
+            parse2(SynType.Companion::parse, stream).getOrNull()
+        }
 }
 
 /**
@@ -731,7 +768,46 @@ internal object SynAstFragmentParser {
  * while preserving outer attributes and source spans.
  */
 internal object RustNextAstNormalizer : Fold() {
+    /** `let whole = e; let pattern = whole;` for `let whole @ pattern = e;`. */
+    override fun foldBlock(block: Block): Block {
+        val stmts =
+            block.stmts.flatMap { stmt ->
+                val local = stmt as? Stmt.Local
+                val whole = local?.pat as? Pat.Ident
+                val parts = whole?.subpat
+                val init = local?.init
+                if (parts == null || init == null || init.diverge != null) {
+                    listOf(stmt)
+                } else {
+                    val name = whole.ident.toString()
+                    val held =
+                        (parts as? Pat.TupleStruct)
+                            ?.elems
+                            ?.toList()
+                            ?.singleOrNull()
+                            ?.takeIf { it !is Pat.Rest }
+                    listOf(
+                        local.copy(pat = whole.copy(atToken = null, subpat = null)),
+                        local.copy(pat = held ?: parts, init = init.copy(expr = parseRustExpr(if (held == null) name else "$name.0"))),
+                    )
+                }
+            }
+        return super.foldBlock(withWrittenSliceParts(block.copy(stmts = stmts)))
+    }
+
+    /** `TryFromIntError` for the `<NonZeroU64 as TryFrom<u64>>::Error` of two integers. */
+    private fun integerConversionError(t: SynType): SynType? {
+        val projection = (t as? SynType.Path)?.takeIf { it.qself?.position == it.path.segments.size - 1 } ?: return null
+        val segments = projection.path.segments.toList()
+        val trait = segments.getOrNull(segments.size - 2)?.takeIf { it.cleanIdent() == "TryFrom" } ?: return null
+        val source = (trait.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.singleOrNull() as? GenericArgument.TypeArg ?: return null
+        val integers = listOf(projection.qself!!.ty, source.type).map { (it as? SynType.Path)?.path?.lastCleanIdent() ?: return null }
+        if (segments.last().cleanIdent() != "Error" || integers.any { it !in RustType.INTEGERS && it !in RustType.NON_ZERO }) return null
+        return parseRustTypeOrNull("core::num::TryFromIntError")
+    }
+
     override fun foldType(t: SynType): SynType {
+        integerConversionError(t)?.let { return it }
         if (t is SynType.Macro && t.mac.path.segments
                 .last()
                 ?.ident
@@ -807,7 +883,17 @@ internal object RustNextAstNormalizer : Fold() {
                 }
             }
         }
-        return super.foldExpr(e)
+        return super.foldExpr(arrayConversion(e) ?: e)
+    }
+
+    /** `slice.try_into::<[T; N]>()` for `<[T; N]>::try_from(slice)`, so that a slice becomes an array in one way. */
+    private fun arrayConversion(e: Expr): Expr? {
+        val function = (e as? Expr.Call)?.func as? Expr.Path ?: return null
+        val type = function.qself?.takeIf { it.position == 0 }?.ty ?: return null
+        val array = if (type is SynType.Reference) type.elem else type
+        if (array !is SynType.Array || function.path.segments.size != 1 || function.path.lastCleanIdent() != "try_from") return null
+        val slice = e.args.toList().singleOrNull() ?: return null
+        return (parseRustExpr("slice.try_into::<${type.toTokenStream()}>()") as Expr.MethodCall).copy(receiver = slice)
     }
 
     override fun foldItem(i: Item): Item {

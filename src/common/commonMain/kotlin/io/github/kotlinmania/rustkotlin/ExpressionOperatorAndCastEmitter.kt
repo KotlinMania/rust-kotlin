@@ -5,55 +5,105 @@ import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Member
-import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
+import io.github.kotlinmania.syn.token.Paren
 
-private data class RawPointerFieldChainPlace(
-    val ptrExpr: Expr,
+private data class AddressBackedFieldPlace(
+    val receiver: Expr,
+    val kind: DerefPlaceKind?,
+    val localStorage: String?,
     val targetAccessOnCurrentValue: String,
     val leafFieldTy: String?,
 )
 
-private fun KotlinJ2KEmitter.extractRawPointerFieldChain(
+private fun KotlinJ2KEmitter.extractAddressBackedFieldPlace(
     expr: Expr,
+    indent: String,
     selfTypeName: String?,
-): RawPointerFieldChainPlace? {
-    val stepsReversed = mutableListOf<Expr.Field>()
+): AddressBackedFieldPlace? {
+    val stepsReversed = mutableListOf<Expr>()
     var cur = unwrapParenOrGroupExpr(expr)
-    while (cur is Expr.Field) {
+    while (cur is Expr.Field || cur is Expr.Index) {
         stepsReversed += cur
-        cur = unwrapParenOrGroupExpr(cur.base)
+        cur =
+            when (cur) {
+                is Expr.Field -> unwrapParenOrGroupExpr(cur.base)
+                is Expr.Index -> {
+                    if (cur.index is Expr.Range) return null
+                    unwrapParenOrGroupExpr(cur.expr)
+                }
+            }
     }
     if (stepsReversed.isEmpty()) return null
-    val deref = cur as? Expr.Unary ?: return null
-    if (deref.op !is UnOp.Deref) return null
-    if (classifyDerefPlaceKind(deref.expr, selfTypeName, includeRefCellGuard = false) != DerefPlaceKind.RAW_POINTER) {
+    val explicitDeref = (cur as? Expr.Unary)?.takeIf { it.op is UnOp.Deref }
+    val receiver = explicitDeref?.expr ?: cur
+    val localStorage =
+        if (explicitDeref == null && stepsReversed.last() is Expr.Field) {
+            extractSingleSegmentLocalKotlinName(receiver)?.let(currentAddressableLocals::get)
+        } else {
+            null
+        }
+    val kind =
+        if (localStorage == null) {
+            classifyDerefPlaceKind(receiver, selfTypeName, includeRefCellGuard = false)
+        } else {
+            null
+        }
+    if (localStorage == null && kind != DerefPlaceKind.MUTABLE_REFERENCE &&
+        (kind != DerefPlaceKind.RAW_POINTER || explicitDeref == null)
+    ) {
         return null
     }
     val steps = stepsReversed.asReversed()
     var acc = "currentValue"
     for ((idx, step) in steps.withIndex()) {
-        val memberName =
-            when (val m = step.member) {
-                is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
-                is Member.Unnamed -> tupleAccessMemberName(step.base, m.index.index.toInt(), selfTypeName)
+        acc +=
+            when (step) {
+                is Expr.Field -> {
+                    val name =
+                        when (val member = step.member) {
+                            is Member.Named -> rustFieldIdentToKotlin(member.ident.toString())
+                            is Member.Unnamed -> tupleAccessMemberName(step.base, member.index.index.toInt(), selfTypeName)
+                        }
+                    ".$name"
+                }
+                is Expr.Index -> {
+                    val index = renderExpr(step.index, indent, selfTypeName)
+                    "[${normalizeArrayLengthToIntExpr(index, step.index, selfTypeName)}]"
+                }
+                else -> error("unreachable")
             }
-        acc =
-            if (idx < steps.lastIndex && resolveFieldRenderedType(step, selfTypeName)?.endsWith("?") == true) {
-                "$acc.$memberName!!"
-            } else {
-                "$acc.$memberName"
-            }
+        if (idx < steps.lastIndex && inferExprRenderedType(step, selfTypeName)?.endsWith("?") == true) acc += "!!"
     }
-    val leafFieldTy = resolveFieldRenderedType(steps.last(), selfTypeName)
-    return RawPointerFieldChainPlace(
-        ptrExpr = deref.expr,
+    val leafFieldTy = inferExprRenderedType(steps.last(), selfTypeName)
+    return AddressBackedFieldPlace(
+        receiver = receiver,
+        kind = kind,
+        localStorage = localStorage,
         targetAccessOnCurrentValue = acc,
         leafFieldTy = leafFieldTy,
     )
+}
+
+private fun KotlinJ2KEmitter.renderAddressBackedFieldUpdate(
+    place: AddressBackedFieldPlace,
+    update: String,
+    indent: String,
+    selfTypeName: String?,
+): String {
+    place.localStorage?.let { storage ->
+        return "$storage.let { targetPlace -> val currentValue = targetPlace.read(); " +
+            "$update; targetPlace.write(currentValue) }"
+    }
+    val receiver = renderExpr(place.receiver, indent, selfTypeName)
+    if (place.kind == DerefPlaceKind.MUTABLE_REFERENCE) {
+        return "($receiver).let { targetPlace -> val currentValue = targetPlace.read(); $update; targetPlace.write(currentValue) }"
+    }
+    val layout = resolveRawPointerPointeeLayout(place.receiver, selfTypeName)
+    return "($receiver).let { targetPtr -> val targetLayout = $layout; val currentValue = targetLayout.readNative(targetPtr.rawAddress); $update; targetLayout.writeNative(targetPtr.rawAddress, currentValue) }"
 }
 
 private fun KotlinJ2KEmitter.unwrapNullableScalarFieldOperand(
@@ -88,6 +138,23 @@ private fun narrowWidenAndNarrowMethods(kind: NumericKind?, allowUnsigned: Boole
         else -> null
     }
 
+/** The text of [operand] as the `UByte` or `UShort` that it is in Rust: the arithmetic of both gives `UInt` in Kotlin. */
+private fun KotlinJ2KEmitter.narrowed(text: String, operand: Expr, kind: NumericKind?): String {
+    val (_, narrow) = narrowWidenAndNarrowMethods(kind, allowUnsigned = true)?.takeIf { kind == NumericKind.U8 || kind == NumericKind.U16 } ?: return text
+    val op = (unwrapParenOrGroupExpr(operand) as? Expr.Binary)?.op
+    val isArithmetic = op is BinOp.Add || op is BinOp.Sub || op is BinOp.Mul || op is BinOp.Div || op is BinOp.Rem
+    if (!isArithmetic || text.endsWith(").$narrow") || text.removeSuffix(")").endsWith(").$narrow")) return text
+    return if (text.startsWith("(") && text.endsWith(")")) "$text.$narrow" else "($text).$narrow"
+}
+
+/** `bytes[0] = (bytes[0] - 1u.toUByte()).toUByte()` for `bytes[0] -= 1`: Kotlin's arithmetic makes an `Int` or a `UInt` of what is narrower. */
+private fun KotlinJ2KEmitter.narrowedAssignment(op: BinOp, place: Expr, left: String, right: String, kind: NumericKind?): String? {
+    val (_, narrow) = narrowWidenAndNarrowMethods(kind, allowUnsigned = true) ?: return null
+    if (!isCompoundAssignOp(op) || compoundBitwiseKotlinOp(op) != null) return null
+    if (unwrapParenOrGroupExpr(place).let { it !is Expr.Index && it !is Expr.Path && it !is Expr.Field }) return null
+    return "$left = ($left ${renderBinOp(op).removeSuffix("=")} $right).$narrow"
+}
+
 private enum class DerefPlaceKind {
     RAW_POINTER,
     MUTABLE_REFERENCE,
@@ -117,109 +184,127 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
             return null
         }
     }
+    val initRefSyn = sourceInitializerType(unwrapped)?.let(::unwrapSynType)
+    if (initRefSyn is SynType.Reference && initRefSyn.mutability == null) {
+        return null
+    }
+    if (unwrapped is Expr.MethodCall) {
+        val recvClean =
+            inferExprRenderedType(unwrapped.receiver, selfTypeName)
+                ?.removeSuffix("?")
+                ?.trim()
+        val ownerSimple = recvClean?.simpleKotlinTypeName()
+        if (!ownerSimple.isNullOrEmpty()) {
+            val rawMethod = unwrapped.method.toString().removePrefix("r#")
+            val methodKt = rustFunctionIdentToKotlin(rawMethod)
+            val methodSig =
+                CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerSimple, rawMethod)?.first
+                    ?: resolveMethodSignatureForOwner(ownerSimple, methodKt)?.second
+                    ?: sameFileUniqueImplMethod(ownerSimple, rawMethod)?.first?.sig
+            val retSyn = methodSig?.output?.let(::extractReturnSynType)?.let(::unwrapSynType)
+            if (retSyn is SynType.Reference && retSyn.mutability == null) {
+                return null
+            }
+            if (retSyn is SynType.Reference &&
+                retSyn.mutability != null &&
+                mutablePlaceReturnType(ownerSimple, rawMethod) == null &&
+                resolveNumericKind(renderType(retSyn.elem, selfTypeName)) != null
+            ) {
+                return DerefPlaceKind.MUTABLE_REFERENCE
+            }
+        }
+    } else if (unwrapped is Expr.Call) {
+        val retSyn = resolveCalleeExprReturnSynType(unwrapped.func, selfTypeName)?.let(::unwrapSynType)
+        if (retSyn is SynType.Reference && retSyn.mutability == null) {
+            return null
+        }
+    }
     val renderedTy = inferExprRenderedType(expr, selfTypeName)
     return when {
         rawPointerPointeeType(renderedTy) != null -> DerefPlaceKind.RAW_POINTER
+        unwrapped is Expr.MethodCall &&
+            unwrapped.args.isEmpty() &&
+            unwrapped.method.cleanIdent() in setOf("as_ptr", "as_mut_ptr") &&
+            inferExprRenderedType(unwrapped.receiver, selfTypeName)
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.headKotlinTypePath()
+                ?.simpleKotlinTypeName() == "NonNull" &&
+            currentExpectedParseTargetType?.removeSuffix("?")?.trim()?.let(::resolveNumericKind) != null ->
+            DerefPlaceKind.RAW_POINTER
         mutableReferencePointeeType(renderedTy) != null -> DerefPlaceKind.MUTABLE_REFERENCE
         mutablePlaceValueType(renderedTy) != null -> DerefPlaceKind.MUTABLE_PLACE
         includeRefCellGuard && refCellGuardPointeeType(renderedTy) != null -> DerefPlaceKind.REF_CELL_GUARD
+        (renderedTy == null || resolveNumericKind(renderedTy) != null) && unwrapped is Expr.MethodCall && unwrapped.args.isEmpty() -> {
+            val rawM = unwrapped.method.toString().removePrefix("r#")
+            val ktM = rustFunctionIdentToKotlin(rawM)
+            val matchingReturns =
+                inspector.implMethodReturnSynTypes.entries
+                    .filter { (k, _) -> k.second == ktM || k.second == rawM }
+                    .mapNotNull { (k, retSyn) ->
+                        val placeTy = mutablePlaceReturnType(k.first, rawM)
+                        when {
+                            placeTy != null && mutableReferencePointeeType(placeTy) != null -> DerefPlaceKind.MUTABLE_REFERENCE
+                            placeTy != null && mutablePlaceValueType(placeTy) != null -> DerefPlaceKind.MUTABLE_PLACE
+                            else -> {
+                                val uRet = unwrapSynType(retSyn)
+                                if (uRet is SynType.Reference && uRet.mutability != null && resolveNumericKind(renderType(uRet.elem, k.first)) != null) {
+                                    DerefPlaceKind.MUTABLE_REFERENCE
+                                } else {
+                                    null
+                                }
+                            }
+                        }
+                    }.distinct()
+            matchingReturns.singleOrNull()
+                ?: sameFileUniqueImplMethod(null, rawM)
+                    ?.first
+                    ?.sig
+                    ?.output
+                    ?.let(::extractReturnSynType)
+                    ?.let(::unwrapSynType)
+                    ?.let { uRet ->
+                        if (uRet is SynType.Reference &&
+                            uRet.mutability != null &&
+                            resolveNumericKind(renderType(uRet.elem, selfTypeName)) != null
+                        ) {
+                            DerefPlaceKind.MUTABLE_REFERENCE
+                        } else {
+                            null
+                        }
+                    }
+        }
         else -> null
     }
 }
 
-private fun KotlinJ2KEmitter.isUsizeMaxExpr(expr: Expr): Boolean {
-    val leftPath = unwrapParenOrGroupExpr(expr) as? Expr.Path ?: return false
-    val lastSeg =
-        leftPath.path.segments
-            .toList()
-            .lastOrNull() ?: return false
-    if (lastSeg.arguments !is PathArguments.None || lastSeg.cleanIdent() != "MAX") return false
-    var cur =
-        PrimitiveNumericOpCatalog.extractPrimitiveOwnerRawName(
-            path = leftPath.path,
-            qself = leftPath.qself,
-            requirePlainQSelfArgs = true,
-        ) ?: return false
-    val visited = hashSetOf<String>()
-    repeat(5) {
-        if (cur == "usize") return true
-        val ktIdent = rustTypeIdentToKotlin(cur)
-        if (ktIdent in activeTypeParamNames) return false
-        if (!visited.add(cur)) return false
-        val aliasSyn =
-            inspector.typeAliasTargets[cur]
-                ?: inspector.typeAliasTargets[ktIdent]
-                ?: return false
-        val pathTy = unwrapSynType(aliasSyn) as? SynType.Path ?: return false
-        if (pathTy.qself != null || pathTy.path.segments.len() != 1) return false
-        val nextSeg = pathTy.path.segments.first() ?: return false
-        if (nextSeg.arguments !is PathArguments.None) return false
-        cur = nextSeg.ident.toString().removePrefix("r#")
-    }
-    return false
+/**
+ * The right operand of [expr], in parentheses where only Rust computes it first: `a | b & c` is `a | (b & c)`, but Kotlin's
+ * `or`, `xor`, `and`, `shl` and `shr` have one precedence, so `a or b and c` is `(a or b) and c`.
+ */
+private fun rightOperandInItsOwnOrder(expr: Expr.Binary): Expr {
+    val right = expr.right
+    val isComputedFirst = right is Expr.Binary && isNamedOperator(expr.op) && isNamedOperator(right.op)
+    return if (isComputedFirst) Expr.Paren(emptyList(), Paren.default(), right) else right
 }
 
-private fun KotlinJ2KEmitter.tryRenderUsizeMaxSwarBinary(
-    expr: Expr.Binary,
-    indent: String,
-    selfTypeName: String?,
-): String? {
-    val isSwarOp = expr.op is BinOp.Div || expr.op is BinOp.Rem || expr.op is BinOp.Shr
-    if (!isSwarOp || !isUsizeMaxExpr(expr.left)) return null
-    val (unsignedKind, unsignedMax, backCast) =
-        when (resolvePointerSizedNumericKind(signed = false)) {
-            NumericKind.I32 -> Triple(NumericKind.U32, "UInt.MAX_VALUE", "toInt()")
-            NumericKind.I64 -> Triple(NumericKind.U64, "ULong.MAX_VALUE", "toLong()")
-            else -> return null
-        }
-    val rightCore = unwrapParenOrGroupExpr(expr.right)
-    if (rightCore is Expr.Unary && rightCore.op is UnOp.Neg) return null
-    val rightInferredKind = inferExprNumericKind(expr.right, selfTypeName)
-    if (rightInferredKind != null && !rightInferredKind.isIntegerNumericKind()) return null
-    val savedKind = currentExpectedNumericKind
-    return if (expr.op is BinOp.Shr) {
-        val rawRight =
-            try {
-                currentExpectedNumericKind = NumericKind.I32
-                renderExpr(expr.right, indent, selfTypeName)
-            } finally {
-                currentExpectedNumericKind = savedKind
-            }
-        val isPlainIntLitRight =
-            (rightCore as? Expr.Lit)?.let { (it.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true } == true
-        val shiftRight =
-            when {
-                !isPlainIntLitRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()") -> {
-                    val recv = if (isAtomicPostfixReceiver(expr.right, rawRight)) rawRight else "($rawRight)"
-                    "$recv.toInt()"
-                }
-                KotlinTokenWalker.hasTopLevelBinaryOperator(rawRight) && !hasOuterBalancedParens(rawRight.trim()) ->
-                    "($rawRight)"
-                else -> rawRight
-            }
-        "($unsignedMax shr $shiftRight).$backCast"
-    } else {
-        val rawRight =
-            try {
-                currentExpectedNumericKind = unsignedKind
-                renderExpr(expr.right, indent, selfTypeName)
-            } finally {
-                currentExpectedNumericKind = savedKind
-            }
-        val coercedRight = coerceRenderedNumericExpr(expr.right, rawRight, unsignedKind)
-        val safeRight =
-            if (KotlinTokenWalker.hasTopLevelBinaryOperator(coercedRight) && !hasOuterBalancedParens(coercedRight.trim())) {
-                "($coercedRight)"
-            } else {
-                coercedRight
-            }
-        val opToken = if (expr.op is BinOp.Div) "/" else "%"
-        "($unsignedMax $opToken $safeRight).$backCast"
-    }
-}
+private fun isNamedOperator(op: BinOp): Boolean =
+    op is BinOp.BitOr || op is BinOp.BitXor || op is BinOp.BitAnd || op is BinOp.Shl || op is BinOp.Shr
 
 internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String, selfTypeName: String?): String {
-    tryRenderUsizeMaxSwarBinary(expr, indent, selfTypeName)?.let { return it }
+    importOrderOf(expr)
+    tryRenderWrappingBinary(expr, indent, selfTypeName)?.let { return it }
+    if (expr.op is BinOp.AddAssign && isRenderedRustOwnedString(inferExprRenderedType(expr.left, selfTypeName))) {
+        val receiver = atomicRecvExpr(expr.left, renderExpr(expr.left, indent, selfTypeName))
+        val rhs = renderExpr(expr.right, indent, selfTypeName)
+        val text =
+            if (isRenderedRustOwnedString(inferExprRenderedType(expr.right, selfTypeName))) {
+                "${atomicRecvExpr(expr.right, rhs)}.asStr()"
+            } else {
+                rhs
+            }
+        return "$receiver.pushStr($text)"
+    }
     if ((expr.op is BinOp.Eq || expr.op is BinOp.Ne) &&
         (
             isSourceResultConstructor(expr.left) || isSourceResultConstructor(expr.right) ||
@@ -231,11 +316,53 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     ) {
         return renderSourceEquality(expr.left, expr.right, expr.op is BinOp.Ne, indent, selfTypeName)
     }
+    if (expr.op is BinOp.Eq || expr.op is BinOp.Ne) {
+        val leftTy = inferExprRenderedType(expr.left, selfTypeName)?.removeSuffix("?")?.trim()
+        val rightTy = inferExprRenderedType(expr.right, selfTypeName)?.removeSuffix("?")?.trim()
+        val leftOwnedStr = isRenderedRustOwnedString(leftTy)
+        val rightOwnedStr = isRenderedRustOwnedString(rightTy)
+        val leftPlainStr = leftTy == "String" || (unwrapParenOrGroupExpr(expr.left) as? Expr.Lit)?.lit is Lit.Str
+        val rightPlainStr = rightTy == "String" || (unwrapParenOrGroupExpr(expr.right) as? Expr.Lit)?.lit is Lit.Str
+        if ((leftOwnedStr && rightPlainStr) || (rightOwnedStr && leftPlainStr)) {
+            val lRendered = renderExpr(expr.left, indent, selfTypeName)
+            val rRendered = renderExpr(expr.right, indent, selfTypeName)
+            val lhs = if (leftOwnedStr) "${atomicRecvExpr(expr.left, lRendered)}.asStr()" else lRendered
+            val rhs = if (rightOwnedStr) "${atomicRecvExpr(expr.right, rRendered)}.asStr()" else rRendered
+            val opStr = if (expr.op is BinOp.Eq) "==" else "!="
+            return "$lhs $opStr $rhs"
+        }
+    }
     if (expr.op is BinOp.Sub) {
         tryRenderManagedSlicePointerDistance(expr.left, expr.right, "sub", indent, selfTypeName)?.let { return it }
     }
-    val leftPointer = rawPointerPointeeType(inferExprRenderedType(expr.left, selfTypeName))
-    val rightPointer = rawPointerPointeeType(inferExprRenderedType(expr.right, selfTypeName))
+    if (isCompoundAssignOp(expr.op)) {
+        val leftMutRefLocal = extractSingleSegmentLocalKotlinName(expr.left)
+        val leftMutRefStorage = leftMutRefLocal?.let { currentStackMutRefLocals[it] }
+        if (leftMutRefStorage != null) {
+            val storedKind = inferExprNumericKind(expr.left, selfTypeName)
+            val rhsRendered = if (storedKind != null) renderTypedNumericInitializer(expr.right, storedKind, indent, selfTypeName) else renderExpr(expr.right, indent, selfTypeName)
+            val bitOp = compoundBitwiseKotlinOp(expr.op)
+            if (bitOp != null) {
+                return "$leftMutRefStorage.write($leftMutRefStorage.read() $bitOp ($rhsRendered))"
+            }
+            val arithOp =
+                when (expr.op) {
+                    is BinOp.AddAssign -> "+"
+                    is BinOp.SubAssign -> "-"
+                    is BinOp.MulAssign -> "*"
+                    is BinOp.DivAssign -> "/"
+                    is BinOp.RemAssign -> "%"
+                    else -> null
+                }
+            if (arithOp != null) {
+                return "$leftMutRefStorage.write($leftMutRefStorage.read() $arithOp ($rhsRendered))"
+            }
+        }
+    }
+    val leftInferred = inferExprRenderedType(expr.left, selfTypeName)
+    val rightInferred = inferExprRenderedType(expr.right, selfTypeName)
+    val leftPointer = rawPointerPointeeType(leftInferred)
+    val rightPointer = rawPointerPointeeType(rightInferred)
     val pointerComparison =
         when (expr.op) {
             is BinOp.Eq -> "=="
@@ -249,7 +376,9 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     if (pointerComparison != null && (leftPointer != null || rightPointer != null)) {
         val left = renderExpr(expr.left, indent, selfTypeName)
         val right = renderExpr(expr.right, indent, selfTypeName)
-        return "(($left).rawAddress.toULong() $pointerComparison ($right).rawAddress.toULong())"
+        val leftAddr = if (leftInferred?.trim()?.endsWith("?") == true) "(($left)?.rawAddress ?: 0L)" else "($left).rawAddress"
+        val rightAddr = if (rightInferred?.trim()?.endsWith("?") == true) "(($right)?.rawAddress ?: 0L)" else "($right).rawAddress"
+        return "($leftAddr.toULong() $pointerComparison $rightAddr.toULong())"
     }
     val isBitwiseOp =
         when (expr.op) {
@@ -276,16 +405,14 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             else -> false
         }
     val rawLeftOperand = expr.left
-    val rawPtrFieldChain =
+    val storedField =
         if (isCompoundAssignOp(expr.op)) {
-            extractRawPointerFieldChain(rawLeftOperand, selfTypeName)
+            extractAddressBackedFieldPlace(rawLeftOperand, indent, selfTypeName)
         } else {
             null
         }
-    if (rawPtrFieldChain != null) {
-        val place = renderExpr(rawPtrFieldChain.ptrExpr, indent, selfTypeName)
-        val pointeeLayout = resolveRawPointerPointeeLayout(rawPtrFieldChain.ptrExpr, selfTypeName)
-        val leafKind = rawPtrFieldChain.leafFieldTy?.removeSuffix("?")?.let(this::resolveNumericKind)
+    if (storedField != null) {
+        val leafKind = storedField.leafFieldTy?.removeSuffix("?")?.let(this::resolveNumericKind)
         val rhs =
             if (isShiftOp) {
                 val saved = currentExpectedNumericKind
@@ -300,7 +427,17 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                     (unwrapParenOrGroupExpr(expr.right) as? Expr.Lit)?.let {
                         (it.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
                     } == true
-                if (!isPlainLit && inferExprNumericKind(expr.right, selfTypeName) != NumericKind.I32 && !rawRhs.endsWith(".toInt()")) {
+                val isDefaultIntLocal =
+                    (unwrapParenOrGroupExpr(expr.right) as? Expr.Path)
+                        ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                        ?.path
+                        ?.segments
+                        ?.first()
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#")
+                        ?.let { rustIdentToKotlin(it) in currentDefaultPrimitiveLitLocals } == true
+                if (!isPlainLit && !isDefaultIntLocal && inferExprNumericKind(expr.right, selfTypeName) != NumericKind.I32 && !rawRhs.endsWith(".toInt()")) {
                     val recv = if (isAtomicPostfixReceiver(expr.right, rawRhs)) rawRhs else "($rawRhs)"
                     "$recv.toInt()"
                 } else {
@@ -311,8 +448,8 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             } else {
                 renderExpr(expr.right, indent, selfTypeName)
             }
-        val targetAccess = rawPtrFieldChain.targetAccessOnCurrentValue
-        val isLeafNullable = rawPtrFieldChain.leafFieldTy?.endsWith("?") == true
+        val targetAccess = storedField.targetAccessOnCurrentValue
+        val isLeafNullable = storedField.leafFieldTy?.endsWith("?") == true
         val readAccess = if (isLeafNullable) "($targetAccess!!)" else targetAccess
         val bitOp = compoundBitwiseKotlinOp(expr.op)
         val update =
@@ -336,7 +473,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             } else {
                 "$targetAccess ${renderBinOp(expr.op)} ($rhs)"
             }
-        return "($place).let { targetPtr -> val targetLayout = $pointeeLayout; val currentValue = targetLayout.readNative(targetPtr.rawAddress); $update; targetLayout.writeNative(targetPtr.rawAddress, currentValue) }"
+        return renderAddressBackedFieldUpdate(storedField, update, indent, selfTypeName)
     }
     val derefCompoundKind =
         if (isCompoundAssignOp(expr.op) && rawLeftOperand is Expr.Unary && rawLeftOperand.op is UnOp.Deref) {
@@ -347,13 +484,59 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     if (derefCompoundKind != null) {
         val derefInner = (rawLeftOperand as Expr.Unary).expr
         val place = renderExpr(derefInner, indent, selfTypeName)
-        val rhs = renderExpr(expr.right, indent, selfTypeName)
-        val bitOp = compoundBitwiseKotlinOp(expr.op)
-        val update =
-            if (bitOp == null) {
-                "currentValue ${renderBinOp(expr.op)} ($rhs)"
+        val innerRenderedTy = inferExprRenderedType(derefInner, selfTypeName)
+        val placePointeeTy =
+            mutableReferencePointeeType(innerRenderedTy)
+                ?: mutablePlaceValueType(innerRenderedTy)
+                ?: rawPointerPointeeType(innerRenderedTy)
+                ?: innerRenderedTy.takeIf { derefCompoundKind == DerefPlaceKind.MUTABLE_REFERENCE }
+                ?: (unwrapParenOrGroupExpr(derefInner) as? Expr.MethodCall)
+                    ?.takeIf { it.args.isEmpty() && derefCompoundKind == DerefPlaceKind.MUTABLE_REFERENCE }
+                    ?.let { mc ->
+                        sameFileUniqueImplMethod(null, mc.method.toString().removePrefix("r#"))
+                            ?.first
+                            ?.sig
+                            ?.output
+                            ?.let(::extractReturnSynType)
+                            ?.let(::unwrapSynType)
+                            ?.let { uRet ->
+                                if (uRet is SynType.Reference && uRet.mutability != null) {
+                                    renderType(uRet.elem, selfTypeName)
+                                } else {
+                                    null
+                                }
+                            }
+                    }
+        val placeNumKind = placePointeeTy?.let(::resolveNumericKind)
+        val rhs =
+            if (placeNumKind != null) {
+                renderTypedNumericInitializer(expr.right, placeNumKind, indent, selfTypeName)
             } else {
-                "currentValue = currentValue $bitOp ($rhs)"
+                renderExpr(expr.right, indent, selfTypeName)
+            }
+        val bitOp = compoundBitwiseKotlinOp(expr.op)
+        val narrowTrunc =
+            when (placeNumKind) {
+                NumericKind.I8 -> ".toByte()"
+                NumericKind.I16 -> ".toShort()"
+                NumericKind.U8 -> ".toUByte()"
+                NumericKind.U16 -> ".toUShort()"
+                else -> null
+            }
+        val binOpStr =
+            when (expr.op) {
+                is BinOp.AddAssign -> "+"
+                is BinOp.SubAssign -> "-"
+                is BinOp.MulAssign -> "*"
+                is BinOp.DivAssign -> "/"
+                is BinOp.RemAssign -> "%"
+                else -> null
+            }
+        val update =
+            when {
+                bitOp != null -> "currentValue = currentValue $bitOp ($rhs)"
+                narrowTrunc != null && binOpStr != null -> "currentValue = (currentValue $binOpStr ($rhs))$narrowTrunc"
+                else -> "currentValue ${renderBinOp(expr.op)} ($rhs)"
             }
         return when (derefCompoundKind) {
             DerefPlaceKind.MUTABLE_REFERENCE ->
@@ -373,7 +556,40 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         } else {
             rawLeftOperand
         }
-    val rightOperand = expr.right
+    val rawLeftIndex =
+        if (isCompoundAssignOp(expr.op)) {
+            (unwrapParenOrGroupExpr(leftOperand) as? Expr.Index)?.takeIf { it.index !is Expr.Range }
+        } else {
+            null
+        }
+    if (rawLeftIndex != null) {
+        val vecBase = renderExpr(rawLeftIndex.expr, indent, selfTypeName)
+        if (isMutableVecExpr(rawLeftIndex.expr, vecBase, selfTypeName)) {
+            val baseAtom = if (isAtomicPostfixReceiver(rawLeftIndex.expr, vecBase)) vecBase else "($vecBase)"
+            val elemTy = inferExprRenderedType(rawLeftIndex.expr, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            val elemKind = elemTy?.let(::resolveNumericKind)
+            val normIdx = renderVecIndex(rawLeftIndex.index, indent, selfTypeName)
+            val renderedRhs =
+                if (elemKind != null) {
+                    renderTypedNumericInitializer(expr.right, elemKind, indent, selfTypeName)
+                } else {
+                    renderExpr(expr.right, indent, selfTypeName)
+                }
+            val bitOp = compoundBitwiseKotlinOp(expr.op)
+            val opStr = bitOp ?: renderBinOp(expr.op).removeSuffix("=")
+            val safeRhs = if (expr.right is Expr.Binary || expr.right is Expr.Cast) "($renderedRhs)" else renderedRhs
+            val unwrappedIdx = unwrapParenOrGroupExpr(rawLeftIndex.index)
+            val isSimpleIdx =
+                (unwrappedIdx is Expr.Path && unwrappedIdx.qself == null && unwrappedIdx.path.segments.len() == 1) ||
+                    unwrappedIdx is Expr.Lit
+            return if (isSimpleIdx) {
+                "$baseAtom.set($normIdx, $baseAtom.get($normIdx) $opStr $safeRhs)"
+            } else {
+                "run { val vecIdx = $normIdx; $baseAtom.set(vecIdx, $baseAtom.get(vecIdx) $opStr $safeRhs) }"
+            }
+        }
+    }
+    val rightOperand = rightOperandInItsOwnOrder(expr)
     val savedKind = currentExpectedNumericKind
     fun inferAliasedExprNumericKind(operand: Expr): NumericKind? {
         inferExprNumericKind(operand, selfTypeName)?.let { return it }
@@ -383,6 +599,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     }
     val directLeftKind = inferAliasedExprNumericKind(leftOperand)
     val directRightKind = inferAliasedExprNumericKind(rightOperand)
+    val isEqOp = expr.op is BinOp.Eq || expr.op is BinOp.Ne
     val isOrderingOp = expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge
     val allowNullableScalarFieldUnwrap = !isCompoundAssignOp(expr.op) && (!isBoolOrCmpOp || isOrderingOp)
     val rightIsNumericOrLit =
@@ -411,9 +628,10 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
     val leftInferredKind = directLeftKind ?: leftNullableScalarKind
     val rightInferredKind = directRightKind ?: rightNullableScalarKind
+    val leftShiftLiteralKind = leftInferredKind ?: savedKind
     val binarySharedKind =
         if (isShiftOp) {
-            leftInferredKind ?: savedKind
+            leftShiftLiteralKind
         } else {
             leftInferredKind ?: rightInferredKind ?: savedKind
         }
@@ -421,9 +639,9 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         try {
             currentExpectedNumericKind =
                 when {
-                    isCmpOp -> rightInferredKind
+                    isCmpOp || (isEqOp && rightInferredKind != null) -> rightInferredKind
                     isBoolOrCmpOp -> null
-                    isShiftOp -> leftInferredKind ?: savedKind
+                    isShiftOp -> leftShiftLiteralKind
                     else -> binarySharedKind
                 }
             if (isBitwiseOp && leftOperand is Expr.Unary && leftOperand.op is UnOp.NotOp) {
@@ -438,7 +656,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         if (leftNullableScalarKind != null) {
             unwrapNullableScalarFieldOperand(leftOperand, rawLeftRendered, selfTypeName)?.first ?: rawLeftRendered
         } else {
-            rawLeftRendered
+            narrowed(rawLeftRendered, leftOperand, binarySharedKind.takeIf { isBitwiseOp })
         }
     val prevSmartBeforeRhs = currentSmartCastNonNullLocals
     if (expr.op is BinOp.And) {
@@ -454,7 +672,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         try {
             currentExpectedNumericKind =
                 when {
-                    isCmpOp -> leftInferredKind
+                    isCmpOp || (isEqOp && leftInferredKind != null) -> leftInferredKind
                     isShiftOp -> NumericKind.I32
                     isBoolOrCmpOp -> null
                     else -> binarySharedKind
@@ -474,23 +692,24 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         if (rightNullableScalarKind != null) {
             unwrapNullableScalarFieldOperand(rightOperand, rawRightRendered, selfTypeName)?.first ?: rawRightRendered
         } else {
-            rawRightRendered
+            narrowed(rawRightRendered, rightOperand, binarySharedKind.takeIf { isBitwiseOp })
         }
-    val isEqOp = expr.op is BinOp.Eq || expr.op is BinOp.Ne
     val isMismatchedExplicitKinds =
         !isShiftOp &&
             leftInferredKind != null &&
             rightInferredKind != null &&
             leftInferredKind != rightInferredKind &&
-            (isBitwiseOp || isEqOp || isUnsignedKind(leftInferredKind) || isUnsignedKind(rightInferredKind))
+            (isBitwiseOp || isEqOp || isUnsignedKind(leftInferredKind) || isUnsignedKind(rightInferredKind) || leftInferredKind.isOfC || rightInferredKind.isOfC)
     val targetPairKind =
         if (isMismatchedExplicitKinds) {
             savedKind ?: leftInferredKind
         } else {
             null
         }
+    val isArithOp =
+        expr.op is BinOp.Add || expr.op is BinOp.Sub || expr.op is BinOp.Mul || expr.op is BinOp.Div || expr.op is BinOp.Rem
     val left =
-        if ((isCmpOp || isBitwiseOp) && rightInferredKind != null && isNarrowComparisonLiteralOperand(leftOperand, rightInferredKind)) {
+        if ((isCmpOp || isEqOp || isBitwiseOp || isArithOp) && rightInferredKind != null && isNarrowComparisonLiteralOperand(leftOperand, rightInferredKind)) {
             coerceRenderedNarrowLiteral(leftOperand, rawLeft, rightInferredKind)
         } else if (targetPairKind != null && leftInferredKind != targetPairKind) {
             coerceRenderedNumericExpr(leftOperand, rawLeft, targetPairKind)
@@ -501,16 +720,34 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         (unwrapParenOrGroupExpr(rightOperand) as? Expr.Lit)?.let {
             (it.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
         } == true
+    val isDefaultIntLocalRight =
+        (unwrapParenOrGroupExpr(rightOperand) as? Expr.Path)
+            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+            ?.path
+            ?.segments
+            ?.first()
+            ?.ident
+            ?.toString()
+            ?.removePrefix("r#")
+            ?.let { rustIdentToKotlin(it) in currentDefaultPrimitiveLitLocals } == true
+    val isNonZeroDivOrRemRhs =
+        (expr.op is BinOp.Div || expr.op is BinOp.Rem) &&
+            inferExprRenderedType(rightOperand, selfTypeName)?.removeSuffix("?")?.trim()?.headKotlinTypePath() == "NonZero"
     val right =
-        if (isShiftOp && !isPlainIntLitRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()")) {
+        if (isNonZeroDivOrRemRhs && !rawRight.endsWith(".get()")) {
+            val recv = if (isAtomicPostfixReceiver(rightOperand, rawRight)) rawRight else "($rawRight)"
+            "$recv.get()"
+        } else if (isShiftOp && !isPlainIntLitRight && !isDefaultIntLocalRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()")) {
             val recv = if (isAtomicPostfixReceiver(rightOperand, rawRight)) rawRight else "($rawRight)"
             "$recv.toInt()"
-        } else if ((isCmpOp || isBitwiseOp) && leftInferredKind != null && isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind)) {
+        } else if ((isCmpOp || isEqOp || isBitwiseOp || isArithOp) && leftInferredKind != null && isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind)) {
             coerceRenderedNarrowLiteral(rightOperand, rawRight, leftInferredKind)
         } else if (targetPairKind != null && rightInferredKind != targetPairKind) {
             coerceRenderedNumericExpr(rightOperand, rawRight, targetPairKind)
-        } else {
+        } else if (isEqOp || isShiftOp) {
             rawRight
+        } else {
+            asRightOperand(rightOperand, rawRight, leftInferredKind)
         }
     val compoundBitOp = compoundBitwiseKotlinOp(expr.op)
     val effLeftKind =
@@ -560,12 +797,36 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         "($lAtom.${narrowShiftOrBitwise.first} $op $rExpr).${narrowShiftOrBitwise.second}"
     } else if (isEqOp &&
         (
-            inferExprRenderedType(leftOperand, selfTypeName)?.let { isPrimitiveArrayRenderedType(it) } == true ||
-                inferExprRenderedType(rightOperand, selfTypeName)?.let { isPrimitiveArrayRenderedType(it) } == true
+            comparedType(leftOperand, left, selfTypeName)?.let { isPrimitiveArrayRenderedType(it) } == true ||
+                comparedType(rightOperand, right, selfTypeName)?.let { isPrimitiveArrayRenderedType(it) } == true
         )
     ) {
         val lAtom = if (isAtomicPostfixReceiver(leftOperand, left)) left else "($left)"
-        if (expr.op is BinOp.Eq) "$lAtom.contentEquals($right)" else "!$lAtom.contentEquals($right)"
+        val types = comparedType(leftOperand, left, selfTypeName) to comparedType(rightOperand, right, selfTypeName)
+        val isMixed = listOf(types.first, types.second).any { it?.let(::isPrimitiveArrayRenderedType) != true }
+        renderSequenceEquality(leftOperand to left, types.first, rightOperand to right, types.second, expr.op is BinOp.Ne).takeIf { isMixed }
+            ?: if (expr.op is BinOp.Eq) "$lAtom.contentEquals($right)" else "!$lAtom.contentEquals($right)"
+    } else if (inTraitDefaultMethodBody &&
+        (expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge) &&
+        currentTraitMethodExtraAssocBounds.isNotEmpty() &&
+        run {
+            val lClean = inferExprRenderedType(leftOperand, selfTypeName)?.removeSuffix("?")?.trim()
+            lClean != null &&
+                currentTraitMethodExtraAssocBounds[lClean].orEmpty().any { it.first == "PartialOrd" }
+        }
+    ) {
+        val lClean = inferExprRenderedType(leftOperand, selfTypeName)!!.removeSuffix("?").trim()
+        val partialOrdTarget = currentTraitMethodExtraAssocBounds.getValue(lClean).first { it.first == "PartialOrd" }.second
+        currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+        val cmpMethod =
+            when (expr.op) {
+                is BinOp.Lt -> "lt"
+                is BinOp.Le -> "le"
+                is BinOp.Gt -> "gt"
+                is BinOp.Ge -> "ge"
+                else -> "le"
+            }
+        "($left as $partialOrdTarget).$cmpMethod($right)"
     } else if ("core" in headerContext.crateNamespaces &&
         (expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge) &&
         run {
@@ -576,7 +837,12 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                 (
                     leftInferredKind == null &&
                         rightInferredKind == null &&
-                        (lBase in activeTypeParamNames || rBase in activeTypeParamNames)
+                        (
+                            lBase in activeTypeParamNames ||
+                                rBase in activeTypeParamNames ||
+                                left.contains("<*>") ||
+                                right.contains("<*>")
+                        )
                 )
         }
     ) {
@@ -597,10 +863,46 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             recordExperimentalBitwiseOpIfNeeded(op, leftInferredKind, rightInferredKind, selfTypeName = selfTypeName, operandExpr = leftOperand)
         }
         val rawArith =
-            if (headerContext.isBatchCrateOutput && right.contains('\n')) {
-                "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
+            if (isEqOp) {
+                val eqLeft = rewriteEmptyListEqualitySide(left, inferExprRenderedType(rightOperand, selfTypeName))
+                val eqRightRaw = rewriteEmptyListEqualitySide(right, inferExprRenderedType(leftOperand, selfTypeName))
+                val eqRight =
+                    if ((eqRightRaw.startsWith("ControlFlow.Continue(") || eqRightRaw.startsWith("ControlFlow.Break(")) &&
+                        !eqRightRaw.substringBefore('(').contains('<')
+                    ) {
+                        val cfArgs =
+                            inferExprRenderedType(leftOperand, selfTypeName)
+                                ?.asKotlinRenderedType()
+                                ?.pairArgsOf("ControlFlow")
+                                ?: Regex("""ControlFlow\.fromOutput<([^,<>]+),\s*([^<>]+)>""")
+                                    .find(eqLeft)
+                                    ?.let { it.groupValues[1].trim() to it.groupValues[2].trim() }
+                        if (cfArgs != null && cfArgs.first != "*" && cfArgs.second != "*") {
+                            val ctorHead = eqRightRaw.substringBefore('(')
+                            val ctorArgs = eqRightRaw.substringAfter('(')
+                            "$ctorHead<${cfArgs.first}, ${cfArgs.second}>($ctorArgs"
+                        } else {
+                            eqRightRaw
+                        }
+                    } else {
+                        eqRightRaw
+                    }
+                val types = comparedType(leftOperand, eqLeft, selfTypeName) to comparedType(rightOperand, eqRight, selfTypeName)
+                renderSequenceEquality(leftOperand to eqLeft, types.first, rightOperand to eqRight, types.second, expr.op is BinOp.Ne)
+                    ?: renderNullLiteralEqualityFold(eqLeft, eqRight, negate = expr.op is BinOp.Ne)
+                    ?: if (headerContext.isBatchCrateOutput && eqRight.contains('\n')) {
+                        "$eqLeft $op\n$indent    ${eqRight.replace("\n", "\n    ")}"
+                    } else {
+                        "$eqLeft $op $eqRight"
+                    }
+            } else if (headerContext.isBatchCrateOutput && right.contains('\n')) {
+                if (left.contains('\n') && (expr.op is BinOp.And || expr.op is BinOp.Or)) {
+                    "$left $op\n$indent$right"
+                } else {
+                    "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
+                }
             } else {
-                "$left $op $right"
+                narrowedAssignment(expr.op, leftOperand, left, right, leftInferredKind) ?: "$left $op $right"
             }
         val isPlainNarrowArithOp =
             expr.op is BinOp.Add ||
@@ -608,13 +910,18 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                 expr.op is BinOp.Mul ||
                 expr.op is BinOp.Div ||
                 expr.op is BinOp.Rem
+        val operandKind =
+            when {
+                isNarrowComparisonLiteralOperand(leftOperand, rightInferredKind ?: NumericKind.I32) -> rightInferredKind
+                isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind ?: NumericKind.I32) -> leftInferredKind
+                else -> leftInferredKind.takeIf { it == rightInferredKind }
+            }
         val narrowCast =
             if (isPlainNarrowArithOp &&
-                leftInferredKind != null &&
-                leftInferredKind == rightInferredKind &&
-                (currentExpectedNumericKind == null || currentExpectedNumericKind == leftInferredKind)
+                operandKind != null &&
+                (currentExpectedNumericKind == null || currentExpectedNumericKind == operandKind)
             ) {
-                when (leftInferredKind) {
+                when (operandKind) {
                     NumericKind.U8 -> "toUByte()"
                     NumericKind.U16 -> "toUShort()"
                     NumericKind.I8 -> "toByte()"
@@ -629,6 +936,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
 }
 
 internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, selfTypeName: String?): String {
+    tryRenderWrappingUnary(expr, indent, selfTypeName)?.let { return it }
     return when (expr.op) {
         is UnOp.NotOp -> {
             val innerRenderedTy = inferExprRenderedType(expr.expr, selfTypeName)?.removeSuffix("?")?.trim()
@@ -659,7 +967,18 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 currentExpectedNumericKind = null
             }
             try {
-                "-${renderExpr(expr.expr, indent, selfTypeName)}"
+                val inner = renderExpr(expr.expr, indent, selfTypeName)
+                when {
+                    inner.endsWith(".toByte()") &&
+                        inner.removeSuffix(".toByte()").let { digits ->
+                            digits.isNotEmpty() && !digits.startsWith("-") && digits.all { it.isDigit() || it == '_' || it in "xXaAbBcCdDeEfF" }
+                        } -> "(-${inner.removeSuffix(".toByte()")}).toByte()"
+                    inner.endsWith(".toShort()") &&
+                        inner.removeSuffix(".toShort()").let { digits ->
+                            digits.isNotEmpty() && !digits.startsWith("-") && digits.all { it.isDigit() || it == '_' || it in "xXaAbBcCdDeEfF" }
+                        } -> "(-${inner.removeSuffix(".toShort()")}).toShort()"
+                    else -> "-$inner"
+                }
             } finally {
                 currentExpectedNumericKind = savedKind
             }
@@ -669,8 +988,63 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
             val inner = expr.expr
             when (classifyDerefPlaceKind(inner, selfTypeName, includeRefCellGuard = true)) {
                 DerefPlaceKind.RAW_POINTER -> {
+                    val isUntypedPtrCastCall =
+                        (unwrapParenOrGroupExpr(inner) as? Expr.MethodCall)
+                            ?.let { mc -> mc.method.cleanIdent() in setOf("cast", "cast_mut", "cast_const") && mc.turbofish == null } == true
+                    val expectedCastPointee =
+                        if (!headerContext.rawAbiMode && isUntypedPtrCastCall) {
+                            (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.takeIf {
+                                    it.isNotEmpty() &&
+                                        it.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                        !hasOutOfScopeTypeNames(it)
+                                }
+                        } else {
+                            null
+                        }
                     val pointeeLayout = resolveRawPointerPointeeLayout(inner, selfTypeName)
-                    return "($pointeeLayout).readNative((${renderExpr(inner, indent, selfTypeName)}).rawAddress)"
+                    val ptrRendered = renderExpr(inner, indent, selfTypeName)
+                    if (expectedCastPointee != null && pointeeLayout.startsWith("NativeHandleTypeLayout<")) {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
+                        return "rustDerefPtr<$expectedCastPointee>($ptrRendered)"
+                    }
+                    if (!headerContext.rawAbiMode &&
+                        pointeeLayout.startsWith("NativeHandleTypeLayout<") &&
+                        pointeeLayout.endsWith(">()")
+                    ) {
+                        var pointeeTy =
+                            pointeeLayout
+                                .removePrefix("NativeHandleTypeLayout<")
+                                .removeSuffix(">()")
+                                .trim()
+                        if (pointeeTy in setOf("List<Any>", "List<Any?>")) {
+                            var castCursor: Expr = unwrapParenOrGroupExpr(inner)
+                            val outerCastPtr = (castCursor as? Expr.Cast)?.ty?.let(::unwrapSynType) as? SynType.Ptr
+                            val outerArr = outerCastPtr?.elem?.let(::unwrapSynType) as? SynType.Array
+                            if (outerArr != null && unwrapSynType(outerArr.elem) is SynType.Infer) {
+                                while (castCursor is Expr.Cast) {
+                                    castCursor = unwrapParenOrGroupExpr(castCursor.expr)
+                                }
+                                val srcTy = inferExprRenderedType(castCursor, selfTypeName)?.removeSuffix("?")?.trim()
+                                val srcElem = srcTy?.let { extractIndexedElementRenderedType(it, selfTypeName) }?.trim()
+                                if (!srcElem.isNullOrEmpty() && srcElem !in setOf("Any", "Any?", "*")) {
+                                    pointeeTy = "List<$srcElem>"
+                                }
+                            }
+                        }
+                        if (pointeeTy.isNotEmpty() &&
+                            pointeeTy !in setOf("*", "Any", "Any?", "Unit", "Nothing") &&
+                            resolveNumericKind(pointeeTy) == null
+                        ) {
+                            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
+                            return "rustDerefPtr<$pointeeTy>($ptrRendered)"
+                        }
+                    }
+                    return "($pointeeLayout).readNative(($ptrRendered).rawAddress)"
                 }
                 DerefPlaceKind.MUTABLE_REFERENCE -> return "(${renderExpr(inner, indent, selfTypeName)}).read()"
                 DerefPlaceKind.MUTABLE_PLACE -> return "(${renderExpr(inner, indent, selfTypeName)}).get()"
@@ -728,8 +1102,15 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
             val castTarget = if (!headerContext.rawAbiMode) extractCastTarget(inner) else null
             val sourcePtrElem =
                 if (!headerContext.rawAbiMode && castTarget == null) {
-                    (sourceInitializerType(inner) as? SynType.Ptr)?.elem?.let { elemSyn ->
-                        renderType(elemSyn, selfTypeName).removeSuffix("?").trim().takeIf(::isOpaqueDerefTarget)
+                    (sourceInitializerType(inner) as? SynType.Ptr)?.let { ptrSyn ->
+                        val rawElem = renderType(ptrSyn.elem, selfTypeName).removeSuffix("?").trim()
+                        val elemRendered =
+                            if (ptrSyn.mutability is PointerMutability.Mut && rawElem.startsWith("List<")) {
+                                "MutableList<${rawElem.removePrefix("List<")}"
+                            } else {
+                                rawElem
+                            }
+                        elemRendered.takeIf { isOpaqueDerefTarget(it) || it in activeTypeParamNames }
                     }
                 } else {
                     null
@@ -757,7 +1138,20 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                             (innerSimplePtr == "ConstPtr" || innerSimplePtr == "MutPtr") &&
                             rawPointerPointeeType(inferExprRenderedType(inner, selfTypeName)) == null
                     }
-                val derefTarget = castTarget ?: sourcePtrElem ?: expectedOpaqueTarget ?: expectedTypeParamTarget
+                val isUntypedPtrCastCall =
+                    (unwrapParenOrGroupExpr(inner) as? Expr.MethodCall)
+                        ?.let { mc -> mc.method.cleanIdent() in setOf("cast", "cast_mut", "cast_const") && mc.turbofish == null } == true
+                val expectedCastTarget =
+                    if (isUntypedPtrCastCall) {
+                        targetFromExpected?.takeIf {
+                            it.isNotEmpty() &&
+                                it.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                !hasOutOfScopeTypeNames(it)
+                        }
+                    } else {
+                        null
+                    }
+                val derefTarget = expectedCastTarget ?: castTarget ?: sourcePtrElem ?: expectedOpaqueTarget ?: expectedTypeParamTarget
                 if (derefTarget != null) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
@@ -792,12 +1186,58 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 }
             }
             val renderedInner = renderExpr(inner, indent, selfTypeName)
+            val guardInnerTy = inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.trim()
+            if (guardInnerTy != null &&
+                guardInnerTy.headKotlinTypePath() in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+                guardInnerTy.headKotlinTypePath() !in inspector.declaredTypeNames
+            ) {
+                return if (renderedInner.endsWith(".deref()")) {
+                    renderedInner
+                } else if (isAtomicPostfixReceiver(inner, renderedInner)) {
+                    "$renderedInner.deref()"
+                } else {
+                    "($renderedInner).deref()"
+                }
+            }
             val innerUnwrapped = unwrapParenOrGroupExpr(inner)
             if (innerUnwrapped is Expr.Unary && innerUnwrapped.op is UnOp.Deref) {
+                val operandExpr = innerUnwrapped.expr
+                val derefOperandTy = inferExprRenderedType(operandExpr, selfTypeName)?.removeSuffix("?")?.trim()
+                if (derefOperandTy != null && isRenderedRustOwnedString(derefOperandTy) && !renderedInner.endsWith(".asStr()")) {
+                    return if (isAtomicPostfixReceiver(inner, renderedInner)) "$renderedInner.asStr()" else "($renderedInner).asStr()"
+                }
+                val firstHop = derefOperandTy?.let { resolveDirectDerefTarget(it) }
+                if (firstHop != null && rustManuallyDropPayload(derefOperandTy) == null) {
+                    registerCompanionExtensionImportIfNeeded("${derefOperandTy.headKotlinTypePath()}.deref")
+                }
+                val secondHop = firstHop?.let { resolveDirectDerefTarget(it) }
+                if (!isRustReferenceValueExpr(operandExpr, selfTypeName) &&
+                    firstHop != null &&
+                    secondHop != null &&
+                    !renderedInner.endsWith(".deref()")
+                ) {
+                    registerCompanionExtensionImportIfNeeded("${firstHop.headKotlinTypePath()}.deref")
+                    return if (isAtomicPostfixReceiver(inner, renderedInner)) {
+                        "$renderedInner.deref().deref()"
+                    } else {
+                        "($renderedInner).deref().deref()"
+                    }
+                }
                 val derefInnerTy = inferExprRenderedType(innerUnwrapped, selfTypeName)?.removeSuffix("?")?.trim()
                 if (derefInnerTy != null && resolveDirectDerefTarget(derefInnerTy) != null && !renderedInner.endsWith(".deref()")) {
+                    registerCompanionExtensionImportIfNeeded("${derefInnerTy.headKotlinTypePath()}.deref")
                     return if (isAtomicPostfixReceiver(inner, renderedInner)) "$renderedInner.deref()" else "($renderedInner).deref()"
                 }
+            }
+            if (guardInnerTy != null &&
+                isRenderedRustOwnedString(guardInnerTy) &&
+                !isRustReferenceValueExpr(inner, selfTypeName) &&
+                !renderedInner.endsWith(".asStr()")
+            ) {
+                return if (isAtomicPostfixReceiver(inner, renderedInner)) "$renderedInner.asStr()" else "($renderedInner).asStr()"
+            }
+            if (guardInnerTy != null && resolveDirectDerefTarget(guardInnerTy) != null && !renderedInner.endsWith(".deref()")) {
+                registerCompanionExtensionImportIfNeeded("${guardInnerTy.headKotlinTypePath()}.deref")
             }
             if (renderedInner in currentNullableLocals ||
                 renderedInner.endsWith("?)") ||
@@ -813,23 +1253,115 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
     }
 }
 
+internal fun KotlinJ2KEmitter.readsRawPointerBorrowAsValue(): Boolean {
+    val expected = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim() ?: return false
+    return expected in PRIMITIVE_ARRAY_TYPES || expected in activeTypeParamNames
+}
+
+/** `vec.set(i, value)` where [place] is `vec[i]`, the form in which a `Vec` is written. */
+internal fun KotlinJ2KEmitter.renderVecElementWrite(
+    place: Expr,
+    value: String,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val element = (unwrapParenOrGroupExpr(place) as? Expr.Index)?.takeIf { it.index !is Expr.Range } ?: return null
+    val vec = renderExpr(element.expr, indent, selfTypeName)
+    if (!isMutableVecExpr(element.expr, vec, selfTypeName)) return null
+    return "${atomicRecvExpr(element.expr, vec)}.set(${renderVecIndex(element.index, indent, selfTypeName)}, $value)"
+}
+
+/**
+ * The type of `&mut text.lines()`, or null where [expr] borrows no iterator that Kotlin has as a list. Whoever takes from a
+ * borrowed iterator leaves the rest to the next one, so it is the list's iterator and not the list.
+ */
+internal fun KotlinJ2KEmitter.borrowedIteratorType(expr: Expr.Reference, selfTypeName: String?): String? {
+    val call = unwrapParenOrGroupExpr(expr.expr) as? Expr.MethodCall ?: return null
+    if (expr.mutability == null || call.method.cleanIdent() !in TEXT_ITERATORS) return null
+    val text = inferExprRenderedType(call.receiver, selfTypeName)
+    return if (text == "String" || isRenderedRustOwnedString(text)) "Iterator<String>" else null
+}
+
+private val TEXT_ITERATORS = setOf("lines", "split", "rsplit", "splitn", "split_whitespace")
+
 internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: String, selfTypeName: String?): String {
     return if (expr.mutability == null || headerContext.rawAbiMode) {
         renderExpr(expr.expr, indent, selfTypeName)
     } else {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val place = unwrapParenOrGroupExpr(expr.expr)
+        if (borrowedIteratorType(expr, selfTypeName) != null) return "${renderExpr(place, indent, selfTypeName)}.iterator()"
+        if (place is Expr.Array || place is Expr.Repeat) {
+            val prevTarget = currentExpectedParseTargetType
+            val cleanPrev = prevTarget?.removeSuffix("?")?.trim()
+            val mutTarget =
+                when {
+                    cleanPrev == null -> "MutableList<*>"
+                    cleanPrev.startsWith("List<") -> "MutableList<${cleanPrev.removePrefix("List<")}"
+                    else -> prevTarget
+                }
+            currentExpectedParseTargetType = mutTarget
+            return try {
+                renderExpr(place, indent, selfTypeName)
+            } finally {
+                currentExpectedParseTargetType = prevTarget
+            }
+        }
         if (place is Expr.Index) {
             val rangeExpr = unwrapParenOrGroupExpr(place.index) as? Expr.Range
             if (rangeExpr != null) {
+                val indexedExpr = unwrapParenOrGroupExpr(place.expr)
+                if (indexedExpr is Expr.Array && indexedExpr.elems.isEmpty() && rangeExpr.start == null && rangeExpr.end == null) {
+                    return "mutableListOf()"
+                }
                 val base = renderExpr(place.expr, indent, selfTypeName)
                 val baseTy = inferExprRenderedType(place.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                if (isMutableVecExpr(place.expr, base, selfTypeName)) {
+                    val start = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
+                    val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
+                    val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
+                    val elem =
+                        baseTy
+                            ?.asKotlinRenderedType()
+                            ?.takeIf { it.simpleName == "Vec" }
+                            ?.typeArgs
+                            ?.firstOrNull() ?: inferredVecElement(place.expr, selfTypeName)
+                    val whole = elem?.let { renderVecView(base, it) } ?: "$baseAtom.asSlice()"
+                    if (start == null && end == null) {
+                        return whole
+                    }
+                    val fromIdx = start ?: "0"
+                    val toIdx =
+                        when {
+                            end == null -> {
+                                recordMemberResolvedCoreExt("len")
+                                "$baseAtom.len().toIndex()"
+                            }
+                            rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
+                            else -> end
+                        }
+                    return "$whole.subList($fromIdx, $toIdx)"
+                }
+                val arrayView = renderLiveArrayView(base, baseTy)
+                if (arrayView != null) {
+                    if (rangeExpr.start == null && rangeExpr.end == null) return arrayView
+                    val fromIdx = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) } ?: "0"
+                    val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
+                    val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
+                    val toIdx =
+                        when {
+                            end == null -> "$baseAtom.size"
+                            rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
+                            else -> end
+                        }
+                    return "$arrayView.subList($fromIdx, $toIdx)"
+                }
                 if (base in currentMutableListLocals ||
                     baseTy?.startsWith("MutableList<") == true ||
                     baseTy?.startsWith("ArrayList<") == true
                 ) {
-                    val start = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
-                    val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+                    val start = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
+                    val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
                     if (start == null && end == null) {
                         return base
                     }
@@ -846,9 +1378,13 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
             }
         }
         val local = extractSingleSegmentLocalKotlinName(place)
-        local?.let { currentAddressableLocals[it] }?.let {
-            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-            return "RustMutableReference($it.asMutPtr(), $it.layout)"
+        local?.let { currentAddressableLocals[it] }?.let { storage ->
+            return when {
+                local in currentAddressableArrayElementTypes ->
+                    if (expr.mutability != null) storage else "$storage.asSliceRef()"
+                expr.mutability != null -> storage
+                else -> "$storage.asRef()"
+            }
         }
         val deref = place as? Expr.Unary
         if (deref?.op is UnOp.Deref) {
@@ -870,37 +1406,139 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
             val sourceType = inferExprRenderedType(deref.expr, selfTypeName)
             val source = renderExpr(deref.expr, indent, selfTypeName)
             when {
-                mutableReferencePointeeType(sourceType) != null -> "($source).reborrow()"
+                mutableReferencePointeeType(sourceType) != null -> source
                 rawPointerPointeeType(sourceType) != null -> {
                     val pointeeLayout = resolveRawPointerPointeeLayout(deref.expr, selfTypeName)
-                    val expectedTarget = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
-                    if (expectedTarget != null &&
-                        expectedTarget != "Unit" &&
-                        mutableReferencePointeeType(expectedTarget) == null &&
-                        (expectedTarget in PRIMITIVE_ARRAY_TYPES || expectedTarget in activeTypeParamNames)
+                    val layoutPointeeTy =
+                        if (pointeeLayout.startsWith("NativeHandleTypeLayout<") && pointeeLayout.endsWith(">()")) {
+                            pointeeLayout.removePrefix("NativeHandleTypeLayout<").removeSuffix(">()").trim()
+                        } else {
+                            null
+                        }
+                    val isUntypedPtrCastCall =
+                        (unwrapParenOrGroupExpr(deref.expr) as? Expr.MethodCall)
+                            ?.let { mc -> mc.method.cleanIdent() in setOf("cast", "cast_mut", "cast_const") && mc.turbofish == null } == true
+                    val expectedRet = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
+                    val expectedCastPointee =
+                        if (isUntypedPtrCastCall) {
+                            expectedRet?.takeIf {
+                                it.isNotEmpty() &&
+                                    it.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                    !hasOutOfScopeTypeNames(it)
+                            }
+                        } else {
+                            null
+                        }
+                    val rawPointeeTy =
+                        expectedCastPointee
+                            ?: layoutPointeeTy?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
+                            ?: rawPointerPointeeType(sourceType)!!.trim().takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
+                            ?: currentExpectedParseTargetType?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
+                            ?: rawPointerPointeeType(sourceType)!!.trim()
+                    val pointeeTy =
+                        if ((expr.mutability != null || sourceType?.headKotlinTypePath() == "MutPtr") && rawPointeeTy.startsWith("List<")) {
+                            "MutableList<${rawPointeeTy.removePrefix("List<")}"
+                        } else {
+                            rawPointeeTy
+                        }
+                    val expectsMutRef = mutableReferencePointeeType(expectedRet) != null
+                    if (!expectsMutRef &&
+                        (expectedCastPointee != null || pointeeLayout.startsWith("NativeHandleTypeLayout<")) &&
+                        pointeeTy.isNotEmpty() &&
+                        pointeeTy != "*" &&
+                        pointeeTy != "Any?" &&
+                        resolveNumericKind(pointeeTy) == null
                     ) {
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
+                        "rustDerefPtr<$pointeeTy>($source)"
+                    } else if (readsRawPointerBorrowAsValue()) {
                         "($pointeeLayout).readNative(($source).rawAddress)"
                     } else {
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutPtr")
-                        "RustMutableReference(MutPtr(($source).rawAddress), $pointeeLayout)"
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
+                        "MutRef(($source).rawAddress, $pointeeLayout)"
                     }
                 }
                 sourceType?.removeSuffix("?")?.trim() in setOf("MutPtr", "ConstPtr") -> {
-                    val expectedTarget = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
-                    if (expectedTarget != null && expectedTarget in activeTypeParamNames) {
+                    val sourcePtrElem =
+                        if (!headerContext.rawAbiMode) {
+                            (sourceInitializerType(deref.expr) as? SynType.Ptr)?.let { ptrSyn ->
+                                val rawElem = renderType(ptrSyn.elem, selfTypeName).removeSuffix("?").trim()
+                                val elemRendered =
+                                    if ((ptrSyn.mutability is PointerMutability.Mut || expr.mutability != null) && rawElem.startsWith("List<")) {
+                                        "MutableList<${rawElem.removePrefix("List<")}"
+                                    } else {
+                                        rawElem
+                                    }
+                                elemRendered.takeIf { ty ->
+                                    ty in activeTypeParamNames ||
+                                        (
+                                            ty.isNotEmpty() &&
+                                                ty.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                                resolveNumericKind(ty) == null &&
+                                                mutableReferencePointeeType(ty) == null
+                                        )
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                    val isUntypedPtrCastCall =
+                        (unwrapParenOrGroupExpr(deref.expr) as? Expr.MethodCall)
+                            ?.let { mc -> mc.method.cleanIdent() in setOf("cast", "cast_mut", "cast_const") && mc.turbofish == null } == true
+                    val expectedRaw =
+                        (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)
+                            ?.removeSuffix("?")
+                            ?.trim()
+                    val expectedCastTarget =
+                        if (isUntypedPtrCastCall) {
+                            expectedRaw?.takeIf {
+                                it.isNotEmpty() &&
+                                    it.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                    !hasOutOfScopeTypeNames(it)
+                            }
+                        } else {
+                            null
+                        }
+                    val expectedTarget = expectedRaw?.takeIf { it in activeTypeParamNames }
+                    val derefTarget = expectedCastTarget ?: sourcePtrElem ?: expectedTarget
+                    if (derefTarget != null) {
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
-                        "rustDerefPtr<$expectedTarget>($source)"
+                        "rustDerefPtr<$derefTarget>($source)"
                     } else {
                         renderExpr(expr.expr, indent, selfTypeName)
                     }
                 }
-                else -> renderExpr(expr.expr, indent, selfTypeName)
+                else -> {
+                    val innerDeref = unwrapParenOrGroupExpr(deref.expr) as? Expr.Unary
+                    if (innerDeref?.op is UnOp.Deref) {
+                        val operandTy = inferExprRenderedType(innerDeref.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                        val operandOwner = operandTy?.simpleKotlinTypeName()
+                        val hasDerefMut =
+                            operandOwner != null &&
+                                (
+                                    "derefMut" in inspector.instanceMethodsByType[operandOwner].orEmpty() ||
+                                        "$operandOwner.derefMut" in headerContext.crateInstanceMethodKeys ||
+                                        "$operandOwner.derefMut" in headerContext.externalCrateFnParamSimpleTypes ||
+                                        operandOwner == "IoSliceMut"
+                                )
+                        if (hasDerefMut) {
+                            val renderedOp = renderExpr(innerDeref.expr, indent, selfTypeName)
+                            return "${atomicRecvExpr(innerDeref.expr, renderedOp)}.derefMut()"
+                        }
+                    }
+                    renderExpr(expr.expr, indent, selfTypeName)
+                }
             }
         } else {
             if (local == null) {
                 val temporaryType = sourceInitializerType(place)
-                val expectedMutRefPointee = mutableReferencePointeeType(currentExpectedParseTargetType)
+                val expectedMutRefPointee =
+                    mutableReferencePointeeType(currentExpectedParseTargetType)
+                        ?: if (currentDirectTailReturnExpr === expr) {
+                            mutableReferencePointeeType(currentEnclosingReturnRenderedType)
+                        } else {
+                            null
+                        }
                 val layout =
                     when {
                         temporaryType != null && shouldUseAddressBackedMutableReference(temporaryType, selfTypeName) ->
@@ -914,9 +1552,9 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     }
                 if (layout != null) {
                     val value = renderExpr(place, indent, selfTypeName)
-                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
-                    return "RustMutableReference(allocateNativeCell($value, $layout), $layout)"
+                    return "MutRef(allocateNativeCell($value, $layout).rawAddress, $layout)"
                 }
             }
             renderExpr(expr.expr, indent, selfTypeName)
@@ -926,8 +1564,18 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
 
 internal fun KotlinJ2KEmitter.renderExprRawAddr(expr: Expr.RawAddr, indent: String, selfTypeName: String?): String {
     val local = extractSingleSegmentLocalKotlinName(expr.expr)
-    local?.let { currentAddressableLocals[it] }?.let {
-        return if (expr.mutability is PointerMutability.Mut) "$it.asMutPtr()" else "$it.asConstPtr()"
+    local?.let { currentAddressableLocals[it] }?.let { storage ->
+        return when {
+            expr.mutability is PointerMutability.Mut -> {
+                recordMemberResolvedCoreExt("asMutPtr")
+                "$storage.asMutPtr()"
+            }
+            local in currentAddressableArrayElementTypes -> {
+                recordMemberResolvedCoreExt("asPtr")
+                "$storage.asPtr()"
+            }
+            else -> "$storage.asConstPtr()"
+        }
     }
     // `&raw const/mut *p` computes the original pointer without reading
     // the pointee or forming a reference, even for uninitialized memory.
@@ -988,12 +1636,26 @@ internal fun KotlinJ2KEmitter.renderExprCast(expr: Expr.Cast, indent: String, se
                 ?: inferExprRenderedType(expr.expr, selfTypeName)?.takeIf { it != "Unit" && it != "_" }
                 ?: return inner
         } else {
-            renderType(expr.ty, selfTypeName)
+            resolveInferredFnPtrCastType(expr, selfTypeName)?.let { renderType(it, selfTypeName) } ?: renderType(expr.ty, selfTypeName)
         }
-    return renderCastExpression(inner, target, expr.expr, selfTypeName)
+    val rawRustTargetName =
+        (unwrapSynType(expr.ty) as? SynType.Path)
+            ?.takeIf { it.qself == null }
+            ?.path
+            ?.lastCleanIdent()
+    return renderCastExpression(inner, target, expr.expr, selfTypeName, rawRustTargetName = rawRustTargetName)
 }
 
 internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String, selfTypeName: String?): String {
+    currentCopiedRead = CopiedRead(expr.right, isWritten = true)
+    return try {
+        renderAssignment(expr, indent, selfTypeName)
+    } finally {
+        currentCopiedRead = null
+    }
+}
+
+private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String, selfTypeName: String?): String {
     val leftExpr = expr.left
     if (leftExpr is Expr.Infer) {
         return if (isSideEffectFreeExpr(expr.right)) "" else renderExpr(expr.right, indent, selfTypeName)
@@ -1037,9 +1699,11 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
             }
         }
     }
-    extractRawPointerFieldChain(leftExpr, selfTypeName)?.let { chain ->
-        val place = renderExpr(chain.ptrExpr, indent, selfTypeName)
-        val pointeeLayout = resolveRawPointerPointeeLayout(chain.ptrExpr, selfTypeName)
+    extractSingleSegmentLocalKotlinName(leftExpr)?.let { currentStackMutRefLocals[it] }?.let { storage ->
+        val rhs = renderExpr(expr.right, indent, selfTypeName)
+        return "$storage.write($rhs)"
+    }
+    extractAddressBackedFieldPlace(leftExpr, indent, selfTypeName)?.let { chain ->
         val prevParseTarget = currentExpectedParseTargetType
         currentExpectedParseTargetType = chain.leafFieldTy
         val leafKind = chain.leafFieldTy?.removeSuffix("?")?.let(this::resolveNumericKind)
@@ -1053,19 +1717,89 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
             } finally {
                 currentExpectedParseTargetType = prevParseTarget
             }
-        return "($place).let { targetPtr -> val targetLayout = $pointeeLayout; val currentValue = targetLayout.readNative(targetPtr.rawAddress); ${chain.targetAccessOnCurrentValue} = $rhs; targetLayout.writeNative(targetPtr.rawAddress, currentValue) }"
+        if (unwrapParenOrGroupExpr(expr.right) is Expr.Lit) {
+            return renderAddressBackedFieldUpdate(chain, "${chain.targetAccessOnCurrentValue} = $rhs", indent, selfTypeName)
+        }
+        val update = renderAddressBackedFieldUpdate(chain, "${chain.targetAccessOnCurrentValue} = __rustFieldValue", indent, selfTypeName)
+        return "($rhs).let { __rustFieldValue -> $update }"
     }
     if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
-        when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = false)) {
-            DerefPlaceKind.RAW_POINTER -> {
-                val pointeeLayout = resolveRawPointerPointeeLayout(leftExpr.expr, selfTypeName)
-                return "($pointeeLayout).writeNative((${renderExpr(leftExpr.expr, indent, selfTypeName)}).rawAddress, ${renderExpr(expr.right, indent, selfTypeName)})"
+        val derefTarget = unwrapParenOrGroupExpr(leftExpr.expr)
+        if (derefTarget is Expr.Path && derefTarget.qself == null && derefTarget.path.isIdent("self") && selfTypeName != null) {
+            val copyFields = resolveMutSelfCopyableFields(selfTypeName)
+            if (copyFields != null) {
+                val rhs = renderExpr(expr.right, "$indent    ", selfTypeName)
+                val selfTarget = scopeBuilder.resolveLocalKotlinName("self") ?: "this"
+                val assigns = copyFields.joinToString("\n") { f -> "$indent    $selfTarget.$f = nextSelf.$f" }
+                return "run {\n$indent    val nextSelf = $rhs\n$assigns\n$indent}"
             }
-            DerefPlaceKind.MUTABLE_REFERENCE ->
-                return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).write(${renderExpr(expr.right, indent, selfTypeName)})"
+        }
+        when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = true)) {
+            DerefPlaceKind.RAW_POINTER -> {
+                var pointeeLayout = resolveRawPointerPointeeLayout(leftExpr.expr, selfTypeName)
+                if (pointeeLayout.startsWith("NativeHandleTypeLayout<*>")) {
+                    val rhsTy =
+                        inferExprRenderedType(expr.right, selfTypeName)
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?", "Nothing", "Unit") }
+                    if (rhsTy != null) {
+                        pointeeLayout = resolveRenderedTypeLayoutExpr(rhsTy)
+                    }
+                }
+                val rhsNumKind =
+                    when {
+                        pointeeLayout.startsWith("PrimitiveLayouts.") ->
+                            when (val layout = pointeeLayout.removePrefix("PrimitiveLayouts.")) {
+                                "U8" -> NumericKind.U8
+                                "U16" -> NumericKind.U16
+                                "U32" -> NumericKind.U32
+                                "U64" -> NumericKind.U64
+                                "USIZE" -> resolvePointerSizedNumericKind(signed = false)
+                                "I8" -> NumericKind.I8
+                                "I16" -> NumericKind.I16
+                                "I32" -> NumericKind.I32
+                                "I64" -> NumericKind.I64
+                                "ISIZE" -> resolvePointerSizedNumericKind(signed = true)
+                                "F32" -> NumericKind.F32
+                                "F64" -> NumericKind.F64
+                                else -> numericKindFromScannerCode(layout)?.takeIf { it.isOfC }
+                            }
+                        else ->
+                            rawPointerPointeeType(inferExprRenderedType(leftExpr.expr, selfTypeName))?.let(::resolveNumericKind)
+                    }
+                val renderedRight =
+                    if (rhsNumKind != null) {
+                        renderTypedNumericInitializer(expr.right, rhsNumKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(expr.right, indent, selfTypeName)
+                    }
+                return "($pointeeLayout).writeNative((${renderExpr(leftExpr.expr, indent, selfTypeName)}).rawAddress, $renderedRight)"
+            }
+            DerefPlaceKind.MUTABLE_REFERENCE -> {
+                val rhsUnwrapped = unwrapParenOrGroupExpr(expr.right)
+                val rhsDeref = (rhsUnwrapped as? Expr.Unary)?.takeIf { it.op is UnOp.Deref }?.expr
+                val rhsDerefTy = rhsDeref?.let { inferExprRenderedType(it, selfTypeName) }
+                if (rhsDeref != null && (mutableReferencePointeeType(rhsDerefTy) != null || rhsDerefTy?.asKotlinRenderedType()?.simpleName == "Ref")) {
+                    return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).writeCopyFrom(${renderExpr(rhsDeref, indent, selfTypeName)})"
+                }
+                val pointeeKind = mutableReferencePointeeType(inferExprRenderedType(leftExpr.expr, selfTypeName))?.let(::resolveNumericKind)
+                val written =
+                    if (pointeeKind != null) {
+                        renderTypedNumericInitializer(expr.right, pointeeKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(expr.right, indent, selfTypeName)
+                    }
+                return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).write($written)"
+            }
             DerefPlaceKind.MUTABLE_PLACE ->
                 return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).set(${renderExpr(expr.right, indent, selfTypeName)})"
-            DerefPlaceKind.REF_CELL_GUARD, null -> Unit
+            DerefPlaceKind.REF_CELL_GUARD -> {
+                val lhsExpr = renderExpr(leftExpr.expr, indent, selfTypeName)
+                val lhsAtom = if (isAtomicPostfixReceiver(leftExpr.expr, lhsExpr)) lhsExpr else "($lhsExpr)"
+                return "$lhsAtom.value = ${renderExpr(expr.right, indent, selfTypeName)}"
+            }
+            null -> Unit
         }
     }
     val borrowedPlace =
@@ -1076,17 +1810,121 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
         val right = renderExpr(expr.right, indent, selfTypeName)
         return "$borrowedPlace = $right"
     }
+    if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
+        renderArrayWrite(leftExpr.expr, expr.right, indent, selfTypeName)?.let { return it }
+    }
+    val isDerefAssign = leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref
     val targetLeftExpr =
-        if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
+        if (isDerefAssign) {
             leftExpr.expr
         } else {
             leftExpr
         }
+    val targetLeftIndex =
+        if (!isDerefAssign) {
+            (unwrapParenOrGroupExpr(targetLeftExpr) as? Expr.Index)?.takeIf { it.index !is Expr.Range }
+        } else {
+            null
+        }
+    if (targetLeftIndex != null) {
+        val vecBase = renderExpr(targetLeftIndex.expr, indent, selfTypeName)
+        if (isMutableVecExpr(targetLeftIndex.expr, vecBase, selfTypeName)) {
+            val baseAtom = if (isAtomicPostfixReceiver(targetLeftIndex.expr, vecBase)) vecBase else "($vecBase)"
+            val elemTy = inferExprRenderedType(targetLeftIndex.expr, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            val prevParseTarget = currentExpectedParseTargetType
+            currentExpectedParseTargetType = elemTy
+            val elemKind = elemTy?.let(::resolveNumericKind)
+            val rightVal =
+                try {
+                    if (elemKind != null) {
+                        renderTypedNumericInitializer(expr.right, elemKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(expr.right, indent, selfTypeName)
+                    }
+                } finally {
+                    currentExpectedParseTargetType = prevParseTarget
+                }
+            val normIdx = renderVecIndex(targetLeftIndex.index, indent, selfTypeName)
+            return "$baseAtom.set($normIdx, $rightVal)"
+        }
+    }
+    val targetLeftField =
+        if (!isDerefAssign) {
+            (unwrapParenOrGroupExpr(targetLeftExpr) as? Expr.Field)?.takeIf { it.member is Member.Unnamed }
+        } else {
+            null
+        }
+    if (targetLeftField != null) {
+        val fieldIdx = (targetLeftField.member as Member.Unnamed).index.index.toInt()
+        val baseTy = inferExprRenderedType(targetLeftField.base, selfTypeName)?.removeSuffix("?")?.trim()
+        val baseParsed = baseTy?.asKotlinRenderedType()
+        val isDropGuardTuple =
+            baseParsed?.simpleName == "DropGuard" &&
+                isStdlibDerefGuardRenderedType(baseTy)
+        val tupleTy =
+            if (isDropGuardTuple) {
+                baseParsed.typeArgs[0]
+                    .removeSuffix("?")
+                    .trim()
+                    .asKotlinRenderedType()
+            } else {
+                baseParsed
+            }
+        val tupleProp =
+            when {
+                tupleTy?.simpleName == "Pair" && fieldIdx in 0..1 -> if (fieldIdx == 0) "first" else "second"
+                tupleTy?.simpleName == "Triple" && fieldIdx in 0..2 ->
+                    when (fieldIdx) {
+                        0 -> "first"
+                        1 -> "second"
+                        else -> "third"
+                    }
+                else -> null
+            }
+        if (tupleProp != null) {
+            val elemExpected = tupleTy?.typeArgs?.getOrNull(fieldIdx)?.trim()
+            val elemKind = elemExpected?.removeSuffix("?")?.let(this::resolveNumericKind)
+            val prevTarget = currentExpectedParseTargetType
+            currentExpectedParseTargetType = elemExpected
+            val renderedRhs =
+                try {
+                    if (elemKind != null) {
+                        renderTypedNumericInitializer(expr.right, elemKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(expr.right, indent, selfTypeName)
+                    }
+                } finally {
+                    currentExpectedParseTargetType = prevTarget
+                }
+            val renderedBase = renderExpr(targetLeftField.base, indent, selfTypeName)
+            val baseAtom = atomicRecvExpr(targetLeftField.base, renderedBase)
+            return if (isDropGuardTuple) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.manuallydrop.ManuallyDrop")
+                "$baseAtom.inner = ManuallyDrop.new($baseAtom.deref().copy($tupleProp = $renderedRhs))"
+            } else {
+                renderVecElementWrite(targetLeftField.base, "$baseAtom.copy($tupleProp = $renderedRhs)", indent, selfTypeName)
+                    ?: "$renderedBase = $baseAtom.copy($tupleProp = $renderedRhs)"
+            }
+        }
+    }
     val left = renderExpr(targetLeftExpr, indent, selfTypeName)
     val leftTargetTy = currentTypedLocals[left] ?: inferExprRenderedType(targetLeftExpr, selfTypeName)
+    val isMutRefDeref =
+        isDerefAssign &&
+            leftTargetTy?.removeSuffix("?")?.trim()?.let {
+                it.startsWith("MutRef<") || ".ptr.MutRef<" in it ||
+                    it.startsWith("RustMutableReference<") || ".mem.RustMutableReference<" in it
+            } == true
+    val effectiveTargetTy =
+        if (isMutRefDeref) {
+            mutableReferencePointeeType(leftTargetTy) ?: leftTargetTy
+        } else {
+            leftTargetTy
+        }
     val prevParseTarget = currentExpectedParseTargetType
-    currentExpectedParseTargetType = leftTargetTy
-    val leftKind = inferExprNumericKind(targetLeftExpr, selfTypeName)
+    currentExpectedParseTargetType = effectiveTargetTy
+    val leftKind = effectiveTargetTy?.let(::resolveNumericKind) ?: if (isMutRefDeref) null else inferExprNumericKind(targetLeftExpr, selfTypeName)
     val right =
         try {
             if (leftKind != null) {
@@ -1099,6 +1937,9 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
         }
     if (left in currentSmartCastNonNullLocals) {
         currentSmartCastNonNullLocals = currentSmartCastNonNullLocals - left
+    }
+    if (isMutRefDeref) {
+        return "($left).write($right)"
     }
     if (left == "this") {
         val selfBase = selfTypeName?.simpleKotlinTypeName()

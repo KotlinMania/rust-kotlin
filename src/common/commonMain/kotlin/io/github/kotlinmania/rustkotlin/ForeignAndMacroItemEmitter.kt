@@ -1,7 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
-import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
+import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.GenericParam
@@ -10,209 +10,12 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.StaticMutability
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.span
-
-private val UNPORTED_QUICKCHECK_IDENTS =
-    setOf(
-        "quickcheck",
-        "QuickCheck",
-        "StdGen",
-        "TestResult",
-        "Arbitrary",
-    )
-
-private val UNPORTED_RAND_TEST_IDENTS =
-    setOf(
-        "rand",
-        "Rng",
-        "RngCore",
-        "SeedableRng",
-        "SmallRng",
-        "StdRng",
-        "ThreadRng",
-        "thread_rng",
-    )
-
-internal fun KotlinJ2KEmitter.itemDependsOnUnportedQuickcheckOrRand(item: Item): Boolean {
-    val unportedQuickcheck = "quickcheck" !in headerContext.crateNamespaces
-    val unportedRand = "rand" !in headerContext.crateNamespaces
-    if (!unportedQuickcheck && !unportedRand) return false
-    if (item is Item.Mod || item is Item.Use) return false
-    if (item is Item.Macro) {
-        val macroName =
-            item.mac.path.segments
-                .toList()
-                .lastOrNull()
-                ?.ident
-                ?.toString()
-                ?.removePrefix("r#")
-        if (unportedQuickcheck && macroName == "quickcheck") return true
-        if (unportedRand && macroName == "rand") return true
-    }
-    val inTestContext = isQuickcheckOrRandTestContext(item)
-    val importedQuickcheckGen =
-        unportedQuickcheck &&
-            inspector.allUseItems.any { useItem ->
-                val leaves = mutableListOf<UseLeaf>()
-                collectUseLeaves(useItem.tree, emptyList(), leaves)
-                leaves.any { leaf ->
-                    leaf.segments.firstOrNull()?.removePrefix("r#") == "quickcheck" &&
-                        (leaf.segments.lastOrNull() == "*" || leaf.segments.lastOrNull()?.removePrefix("r#") == "Gen")
-                }
-            }
-    return UnportedTestDepTokenScanner(
-        trees = item.toTokenStream().toList(),
-        unportedQuickcheck = unportedQuickcheck,
-        unportedRand = unportedRand,
-        inTestContext = inTestContext,
-        importedQuickcheckGen = importedQuickcheckGen,
-    ).matches()
-}
-
-private class UnportedTestDepTokenScanner(
-    trees: List<TokenTree>,
-    private val unportedQuickcheck: Boolean,
-    private val unportedRand: Boolean,
-    private val inTestContext: Boolean,
-    private val importedQuickcheckGen: Boolean,
-) : RustTokenCursor(trees) {
-    fun matches(): Boolean {
-        for (idx in 0 until size) {
-            when (val tt = trees[idx]) {
-                is TokenTree.Ident -> {
-                    val raw = cleanIdentAt(idx).orEmpty()
-                    val nextIsPathSep = punctCharAt(idx + 1) == ':' && punctCharAt(idx + 2) == ':'
-                    if (unportedQuickcheck &&
-                        (
-                            (raw == "quickcheck" && nextIsPathSep) ||
-                                (inTestContext && raw in UNPORTED_QUICKCHECK_IDENTS) ||
-                                (inTestContext && importedQuickcheckGen && raw == "Gen")
-                        )
-                    ) {
-                        return true
-                    }
-                    if (unportedRand &&
-                        ((raw == "rand" && nextIsPathSep) || (inTestContext && raw in UNPORTED_RAND_TEST_IDENTS))
-                    ) {
-                        return true
-                    }
-                }
-                is TokenTree.Group ->
-                    if (UnportedTestDepTokenScanner(
-                            trees = tt.value.stream().toList(),
-                            unportedQuickcheck = unportedQuickcheck,
-                            unportedRand = unportedRand,
-                            inTestContext = inTestContext,
-                            importedQuickcheckGen = importedQuickcheckGen,
-                        ).matches()
-                    ) {
-                        return true
-                    }
-                else -> {}
-            }
-        }
-        return false
-    }
-}
-
-private const val OMITTED_QUICKCHECK_OR_RAND_COMMENT: String =
-    "// Omitted quickcheck/rand property test items pending quickcheck-kotlin / rand-kotlin port (Hermes Kanban card 19971811)."
-
-private fun KotlinJ2KEmitter.isQuickcheckOrRandTestContext(item: Item? = null): Boolean =
-    headerContext.portLintDirective == "tests" ||
-        headerContext.testClassName != null ||
-        currentModPathPrefix.any { it == "test" || it == "tests" || it == "stdtests" } ||
-        (item != null && hasTestAttribute(item.attributes))
-
-private fun KotlinJ2KEmitter.declaredOmittedQuickcheckIdents(item: Item): Set<String> =
-    when (item) {
-        is Item.Fn ->
-            setOf(
-                item.sig.ident
-                    .toString()
-                    .removePrefix("r#"),
-            )
-        is Item.Struct -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Enum -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Union -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.ItemType -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Const -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Static -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Impl -> {
-            val unportedQuickcheck = "quickcheck" !in headerContext.crateNamespaces
-            val unportedRand = "rand" !in headerContext.crateNamespaces
-            val traitLast =
-                item.traitPath
-                    ?.path
-                    ?.segments
-                    ?.toList()
-                    ?.lastOrNull()
-                    ?.ident
-                    ?.toString()
-                    ?.removePrefix("r#")
-            if ((unportedQuickcheck && traitLast == "Arbitrary") ||
-                (unportedRand && traitLast in UNPORTED_RAND_TEST_IDENTS)
-            ) {
-                val selfRaw =
-                    (unwrapSynType(item.selfType) as? SynType.Path)
-                        ?.takeIf { it.qself == null }
-                        ?.path
-                        ?.segments
-                        ?.toList()
-                        ?.lastOrNull()
-                        ?.ident
-                        ?.toString()
-                        ?.removePrefix("r#")
-                listOfNotNull(selfRaw, selfRaw?.let(::rustTypeIdentToKotlin)).toSet()
-            } else {
-                emptySet()
-            }
-        }
-        else -> emptySet()
-    }
-
-internal fun KotlinJ2KEmitter.computeTransitivelyOmittedQuickcheckOrRandIdents(
-    items: List<Item>,
-    parentOmitted: Set<String>,
-): Set<String> {
-    if ("quickcheck" in headerContext.crateNamespaces && "rand" in headerContext.crateNamespaces) {
-        return emptySet()
-    }
-    val omitted = parentOmitted.toMutableSet()
-    var changed = true
-    while (changed) {
-        changed = false
-        for (item in items) {
-            if (item is Item.Mod || item is Item.Use || itemHasDocOnlyCfg(item)) continue
-            if (!isQuickcheckOrRandTestContext(item)) continue
-            val directHit = itemDependsOnUnportedQuickcheckOrRand(item)
-            val declared = declaredOmittedQuickcheckIdents(item)
-            val transitiveHit =
-                !directHit &&
-                    (
-                        declared.any { it in omitted } ||
-                            RustTokenCursor.containsAnyIdentRecursive(item.toTokenStream(), omitted)
-                    )
-            if (directHit || transitiveHit) {
-                if (omitted.addAll(declared)) {
-                    changed = true
-                }
-            }
-        }
-    }
-    return omitted
-}
-
-internal fun KotlinJ2KEmitter.shouldOmitItemForUnportedQuickcheckOrRand(item: Item): Boolean {
-    if (itemDependsOnUnportedQuickcheckOrRand(item)) return true
-    if (item is Item.Mod || item is Item.Use) return false
-    if (!isQuickcheckOrRandTestContext(item) || currentOmittedTestIdents.isEmpty()) return false
-    return declaredOmittedQuickcheckIdents(item).any { it in currentOmittedTestIdents } ||
-        RustTokenCursor.containsAnyIdentRecursive(item.toTokenStream(), currentOmittedTestIdents)
-}
 
 internal fun KotlinJ2KEmitter.allocateTopLevelTestSuiteClassName(
     candidate: String,
@@ -250,14 +53,69 @@ internal fun KotlinJ2KEmitter.resolveModTestSuiteCandidateName(): String {
     return nonGenericSegs.joinToString("") { rustTypeIdentToKotlin(it) } + "Tests"
 }
 
+internal fun KotlinJ2KEmitter.isTraitDeclaredOnlyInPrivateInlineMod(traitKt: String): Boolean {
+    if (file.items.any { it is Item.Trait && !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == traitKt }) {
+        return false
+    }
+    var foundInPrivateMod = false
+    for (top in file.items) {
+        if (top is Item.Mod && top.vis !is Visibility.Public && top.content is ModContent.Inline && !itemHasDocOnlyCfg(top)) {
+            val inlineItems = (top.content as ModContent.Inline).items
+            if (inlineItems.any { it is Item.Trait && !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == traitKt }) {
+                foundInPrivateMod = true
+            }
+        }
+        if (top is Item.Use && top.vis is Visibility.Public && !itemHasDocOnlyCfg(top)) {
+            val reexported =
+                moduleUseLeaves(top).any { leaf ->
+                    val sym = (leaf.alias ?: leaf.segments.last()).removePrefix("r#")
+                    sym != "*" && rustTypeIdentToKotlin(sym) == traitKt
+                }
+            if (reexported) return false
+        }
+    }
+    return foundInPrivateMod
+}
+
+private fun Item.isDataType(): Boolean = this is Item.Struct || this is Item.Enum || this is Item.Union
+
+/** The items of the inline module of this file at [path]. */
+private fun KotlinJ2KEmitter.itemsInModule(path: List<String>): List<Item> =
+    path.fold(file.items.toList()) { items, name ->
+        items
+            .filterIsInstance<Item.Mod>()
+            .filter { it.ident.cleanIdent() == name }
+            .flatMap { (it.content as? ModContent.Inline)?.items.orEmpty() }
+    }
+
+/**
+ * The implementations that the module around [item] writes for a type that [item] declares: `impl FinishError { … }` beside
+ * `mod finish_error { pub enum FinishError { … } }`. Rust puts them anywhere in the crate. They are members of the type.
+ */
+private fun KotlinJ2KEmitter.implsFromOutside(
+    item: Item.Mod,
+    declared: List<Item>,
+    outer: Map<String, List<Item.Impl>>,
+): Map<String, List<Item.Impl>> {
+    if (outer.isEmpty()) return emptyMap()
+    val ofOuter = itemsInModule(currentModPathPrefix.dropLast(1)).filter { it.isDataType() }.mapNotNullTo(hashSetOf()) { it.valueOrTypeName() }
+    return declared
+        .filter { it.isDataType() }
+        .mapNotNull { it.valueOrTypeName() }
+        .filter { name -> name !in ofOuter && expressionTypes?.itemNamed(name)?.let { it.module.lastOrNull() != item.ident.cleanIdent() } != true }
+        .mapNotNull { name -> outer[rustTypeIdentToKotlin(name)]?.let { rustTypeIdentToKotlin(name) to it } }
+        .toMap()
+}
+
 internal fun KotlinJ2KEmitter.renderItemMod(
     item: Item.Mod,
     indent: String,
     scopeSignatures: MutableMap<String, Int> = topLevelSignatureCounts,
     isLocalItem: Boolean = false,
+    outerTypeImpls: Map<String, List<Item.Impl>> = emptyMap(),
 ): String {
     val content = item.content as? ModContent.Inline ?: return ""
-    if (isSealedMarkerInlineMod(item)) {
+    if (isSealedMarkerInlineMod(item) || isRustCompilerSymbolRegistrationModule(item)) {
         return ""
     }
     val modRawName = item.ident.toString().removePrefix("r#")
@@ -265,93 +123,93 @@ internal fun KotlinJ2KEmitter.renderItemMod(
     currentModPathPrefix = prevModPath + modRawName
     scopeBuilder.enterModuleSubscope()
     return try {
-        val prevOmittedTestIdents = currentOmittedTestIdents
-        try {
-            val visibleItems = content.items.filterNot { itemHasDocOnlyCfg(it) }
-            currentOmittedTestIdents =
-                computeTransitivelyOmittedQuickcheckOrRandIdents(visibleItems, prevOmittedTestIdents)
-            val modAttachableNames =
-                visibleItems
-                    .filterNot { shouldOmitItemForUnportedQuickcheckOrRand(it) }
-                    .mapNotNull { sub ->
-                        when (sub) {
-                            is Item.Struct -> rustTypeIdentToKotlin(sub.ident.toString())
-                            is Item.Enum -> rustTypeIdentToKotlin(sub.ident.toString())
-                            is Item.Union -> rustTypeIdentToKotlin(sub.ident.toString())
-                            else -> null
-                        }
-                    }.toSet()
-            val modLocalTypeImpls = linkedMapOf<String, MutableList<Item.Impl>>()
-            val standaloneModItems = mutableListOf<Item>()
-            val nonTestOutputs = mutableListOf<String>()
-            val modTestFns = mutableListOf<String>()
-            val nestedModOutputs = mutableListOf<String>()
-            val modTestSignatures = linkedMapOf<String, Int>()
-            var emittedOmissionComment = false
-            for (sub in visibleItems) {
-                if (sub is Item.Use) {
-                    registerUseItemInScope(sub)
+        val visibleItems = content.items.filterNot { itemHasDocOnlyCfg(it) }
+        val modAttachableNames =
+            visibleItems
+                .mapNotNull { sub ->
+                    when (sub) {
+                        is Item.Struct -> rustTypeIdentToKotlin(sub.ident.toString())
+                        is Item.Enum -> rustTypeIdentToKotlin(sub.ident.toString())
+                        is Item.Union -> rustTypeIdentToKotlin(sub.ident.toString())
+                        else -> null
+                    }
+                }.toSet()
+        val modLocalTypeImpls = linkedMapOf<String, MutableList<Item.Impl>>()
+        val standaloneModItems = mutableListOf<Item>()
+        val nonTestOutputs = mutableListOf<String>()
+        val modTestFns = mutableListOf<String>()
+        val nestedModOutputs = mutableListOf<String>()
+        val modTestSignatures = linkedMapOf<String, Int>()
+        for (sub in visibleItems) {
+            if (sub is Item.Use) {
+                registerUseItemInScope(sub)
+                continue
+            }
+            if (sub is Item.Impl) {
+                val ownerType = extractDirectOwnerTypeName(sub.selfType, sub.generics)
+                if (ownerType != null && ownerType in modAttachableNames) {
+                    modLocalTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(sub)
                     continue
                 }
-                if (shouldOmitItemForUnportedQuickcheckOrRand(sub)) {
-                    if (!emittedOmissionComment) {
-                        nonTestOutputs += "$indent$OMITTED_QUICKCHECK_OR_RAND_COMMENT"
-                        emittedOmissionComment = true
-                    }
-                    continue
-                }
-                if (sub is Item.Impl) {
-                    val ownerType = extractDirectOwnerTypeName(sub.selfType, sub.generics)
-                    if (ownerType != null && ownerType in modAttachableNames) {
-                        modLocalTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(sub)
-                        continue
-                    }
-                }
-                standaloneModItems += sub
             }
-            for (sub in standaloneModItems) {
-                val isTestFn = sub is Item.Fn && hasTestAttribute(sub.attrs)
-                val targetSignatures = if (isTestFn) modTestSignatures else scopeSignatures
-                val r = renderItem(sub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures).trimEnd()
-                if (r.isBlank()) continue
-                when {
-                    sub is Item.Mod -> nestedModOutputs += r
-                    isTestFn && r.lines().any { it.trimStart() == "@kotlin.test.Test" } -> modTestFns += r
-                    else -> nonTestOutputs += r
-                }
-            }
-            if (modTestFns.isNotEmpty()) {
-                if (indent.isEmpty()) {
-                    val suiteName = allocateTopLevelTestSuiteClassName(resolveModTestSuiteCandidateName(), scopeSignatures)
-                    nonTestOutputs +=
-                        KotlinDeclarationEmitter()
-                            .emitSuiteClass(
-                                visibility = "public",
-                                className = suiteName,
-                                memberDeclarations = modTestFns,
-                            ).render()
-                } else {
-                    nonTestOutputs += modTestFns
-                }
-            }
-            val combined = mutableListOf<String>()
-            for (part in nonTestOutputs + nestedModOutputs) {
-                if (part.trim() == OMITTED_QUICKCHECK_OR_RAND_COMMENT) {
-                    if (emittedOmissionComment && combined.any { it.trim() == OMITTED_QUICKCHECK_OR_RAND_COMMENT }) {
-                        continue
-                    }
-                    emittedOmissionComment = true
-                }
-                combined += part
-            }
-            combined.joinToString("\n\n")
-        } finally {
-            currentOmittedTestIdents = prevOmittedTestIdents
+            standaloneModItems += sub
         }
+        for ((name, impls) in implsFromOutside(item, visibleItems, outerTypeImpls)) modLocalTypeImpls.getOrPut(name) { mutableListOf() } += impls
+        for (sub in standaloneModItems) {
+            val isTestFn = sub is Item.Fn && hasTestAttribute(sub.attrs)
+            val targetSignatures = if (isTestFn) modTestSignatures else scopeSignatures
+            val effectiveSub =
+                if (item.vis !is Visibility.Public &&
+                    sub is Item.Trait &&
+                    sub.vis is Visibility.Public &&
+                    isTraitDeclaredOnlyInPrivateInlineMod(rustTypeIdentToKotlin(sub.ident.cleanIdent()))
+                ) {
+                    sub.copy(vis = Visibility.Inherited)
+                } else {
+                    sub
+                }
+            val write = { renderItem(effectiveSub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures) }
+            val emission = TranslationSession.partialEmission?.takeIf { it.isInModule && !isLocalItem }
+            val r = (emission?.render(sub, write) ?: write()).trimEnd()
+            if (r.isBlank()) continue
+            when {
+                sub is Item.Mod -> nestedModOutputs += r
+                isTestFn && r.lines().any { it.trimStart() == "@kotlin.test.Test" } -> modTestFns += r
+                else -> nonTestOutputs += r
+            }
+        }
+        if (modTestFns.isNotEmpty()) {
+            if (indent.isEmpty()) {
+                val suiteName = allocateTopLevelTestSuiteClassName(resolveModTestSuiteCandidateName(), scopeSignatures)
+                nonTestOutputs +=
+                    KotlinDeclarationEmitter()
+                        .emitSuiteClass(
+                            visibility = "public",
+                            className = suiteName,
+                            memberDeclarations = modTestFns,
+                        ).render()
+            } else {
+                nonTestOutputs += modTestFns
+            }
+        }
+        (nonTestOutputs + nestedModOutputs).joinToString("\n\n")
     } finally {
         currentModPathPrefix = prevModPath
         scopeBuilder.exitModuleSubscope()
     }
+}
+
+internal fun isRustCompilerSymbolRegistrationModule(item: Item.Mod): Boolean {
+    val content = item.content as? ModContent.Inline ?: return false
+    val declarations = content.items.filterNot { it is Item.Use }
+    return declarations.isNotEmpty() &&
+        declarations.all { declaration ->
+            declaration is Item.ForeignMod && declaration.items.isNotEmpty() &&
+                declaration.items.all { foreign ->
+                    foreign is ForeignItem.Fn && foreign.vis is Visibility.Inherited &&
+                        foreign.attrs.any { it.path().isIdent("rustc_canonical_symbol") }
+                }
+        }
 }
 
 internal fun KotlinJ2KEmitter.renderItemMacro(
@@ -404,20 +262,27 @@ internal fun KotlinJ2KEmitter.renderWindowsLinkMacro(item: Item.Macro, indent: S
         } finally {
             scopeBuilder.exitDef()
         } ?: return ""
-    val retSynType = extractReturnSynType(foreignFn.sig.output)
-    ffiCollector.recordForeignFunction(
-        visibilityPrefix = "public ",
-        kotlinName = fnName,
-        rawRustName = exportedSymbol,
-        attrs = item.attrs + foreignFn.attrs,
-        params = interopParams,
-        kotlinReturnType = retRendered,
-        returnSynType = retSynType,
-        isVariadic = foreignFn.sig.variadic != null,
-        returnDefaultExpr = if (retRendered == "Unit") "" else renderFallbackDefaultForRenderedType(retRendered),
-        dllName = parsed.dllName,
+    return ForeignFnEmissionStrategy.emit(
+        ForeignFnRenderContext(
+            emitter = this,
+            foreign = foreignFn,
+            vis = "public ",
+            rawFnName = exportedSymbol,
+            fnName = fnName,
+            sig = sig,
+            retRendered = retRendered,
+            retDefault = if (retRendered == "Unit") "" else renderFallbackDefaultForRenderedType(retRendered),
+            interopParams = interopParams,
+            fnTrivia = trivia,
+            doc = doc,
+            indent = indent,
+            isLocalItem = false,
+            modLinkSpec = null,
+            isSystemAbi = false,
+            attrs = item.attrs + foreignFn.attrs,
+            dllName = parsed.dllName,
+        ),
     )
-    return "$trivia$doc$indent$sig"
 }
 
 internal fun KotlinJ2KEmitter.renderImplOrTraitMacroMembers(
@@ -559,6 +424,9 @@ internal data class ForeignFnRenderContext(
     val isLocalItem: Boolean,
     val modLinkSpec: ForeignLinkSpec?,
     val isSystemAbi: Boolean,
+    val attrs: List<Attribute> = foreign.attrs,
+    val dllName: String? = null,
+    val byValueResult: ByValueResultSpec? = null,
 )
 
 internal sealed class ForeignFnEmissionStrategy {
@@ -569,6 +437,7 @@ internal sealed class ForeignFnEmissionStrategy {
             wordSet("__rust_no_alloc_shim_is_unstable __rust_no_alloc_shim_is_unstable_v2")
 
         override fun tryRender(ctx: ForeignFnRenderContext): String? {
+            if (ctx.dllName != null) return null
             val pNames = ctx.interopParams.map { it.kotlinName }
             val shimExpr =
                 when {
@@ -595,64 +464,152 @@ internal sealed class ForeignFnEmissionStrategy {
         }
     }
 
-    object HoistedLocalExtern : ForeignFnEmissionStrategy() {
+    /**
+     * A symbol that the module itself defines in Rust, for the targets that have no C of it: ring's `bn_mul_mont`. The
+     * Kotlin function is called, for no C library has the symbol there.
+     */
+    object RustDefined : ForeignFnEmissionStrategy() {
         override fun tryRender(ctx: ForeignFnRenderContext): String? {
-            if (!ctx.isLocalItem) return null
+            if (!ctx.isLocalItem || ctx.dllName != null || ctx.foreign.sig.variadic != null) return null
+            val collector = ctx.emitter.ffiCollector
+            val symbol = collector.foreignLinkName(ctx.attrs, ctx.rawFnName)
+            val definition =
+                ctx.emitter.file.items
+                    .filterIsInstance<Item.Fn>()
+                    .firstOrNull { collector.exportedSymbolOf(it) == symbol && !itemHasDocOnlyCfg(it) } ?: return null
+            val name = listOfNotNull(ctx.emitter.headerContext.packageName, rustValueIdentToKotlin(definition.sig.ident.toString())).joinToString(".")
+            val args = ctx.interopParams.joinToString(", ") { it.kotlinName }
+            return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}${ctx.sig.replaceFirst("expect fun ", "fun ")} = $name($args)"
+        }
+    }
+
+    object HoistedExtern : ForeignFnEmissionStrategy() {
+        override fun tryRender(ctx: ForeignFnRenderContext): String? {
             val emitter = ctx.emitter
             val collector = emitter.ffiCollector
+            if (!ctx.isLocalItem && collector.emitsExpectDeclarations) return null
             val hoistedName =
                 collector.allocateHoistedExpectName(
                     enclosingFnKotlinName = emitter.currentEnclosingFunctionName,
                     baseKotlinName = ctx.fnName,
                     existingScopeNames = emitter.topLevelSignatureCounts.keys,
                 )
-            val retSynTy = extractReturnSynType(ctx.foreign.sig.output)
+            val retSynTy = extractForeignReturnSynType(ctx.foreign.sig.output)
+            // The hoisted function is declared outside the function that declares a local struct, so it cannot
+            // name the struct or its layout. It is generic in each such struct instead, and is given the layout.
+            val localStructs =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Struct>()
+                    .map { emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(it.ident.toString())) to "${it.localTypeLayoutName()}()" }
+                    .filter { (name, layoutCall) ->
+                        ctx.interopParams.any { p -> name in extractIdentifierTokens(p.kotlinType) && p.byReference?.layoutExpr?.contains(layoutCall) == true }
+                    }.distinctBy { it.first }
+            // A local newtype over an integer is that integer to C, which the function that stands in its place gives on.
+            val localIntegers =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Struct>()
+                    .mapNotNull { struct ->
+                        collector.integerNewtypeSpec(struct)?.let { emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(struct.ident.toString())) to it }
+                    }.toMap()
+            val localWidths =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Struct>()
+                    .mapNotNull { struct ->
+                        collector
+                            .pointerWidthCTypeOf(sourceSingleField(struct)?.ty)
+                            ?.let { emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(struct.ident.toString())) to it }
+                    }.toMap()
+            val ownParams =
+                ctx.interopParams.map { p ->
+                    val spec = localIntegers[p.kotlinType]?.takeIf { p.bridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT } ?: return@map p
+                    val type = emitter.numericKindToPureTypeName(spec.carriedKind)
+                    p.copy(
+                        kotlinType = type,
+                        cType = type,
+                        bridgeKind = spec.bridgeKind,
+                        pointerWidthCType = localWidths[p.kotlinType]?.takeIf { spec.bridgeKind in POINTER_WIDTH_BRIDGES },
+                    )
+                }
+            val layoutParamNames = localStructs.map { StructLayoutComputer.typeLayoutParamName(it.first) }
+            val layoutParams = localStructs.mapIndexed { idx, (name, _) -> "${layoutParamNames[idx]}: TypeLayout<$name>" }
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            val hoistedParams =
+                if (localStructs.isEmpty()) {
+                    ownParams
+                } else {
+                    ownParams.map { p ->
+                        val marshal = p.byReference ?: return@map p
+                        var layoutExpr = marshal.layoutExpr
+                        for ((idx, local) in localStructs.withIndex()) layoutExpr = layoutExpr.replace(local.second, layoutParamNames[idx])
+                        p.copy(byReference = marshal.copy(layoutExpr = layoutExpr, imports = marshal.imports + "$coreNs.mem.TypeLayout"))
+                    }
+                }
             collector.recordForeignFunction(
                 visibilityPrefix = "internal ",
                 kotlinName = hoistedName,
                 rawRustName = ctx.rawFnName,
-                attrs = ctx.foreign.attrs,
-                params = ctx.interopParams,
+                attrs = ctx.attrs,
+                params = hoistedParams,
+                kotlinTypeParams = localStructs.map { it.first },
+                layoutParams = layoutParams,
+                byValueResult = ctx.byValueResult,
                 kotlinReturnType = ctx.retRendered,
                 returnSynType = retSynTy,
                 isVariadic = ctx.foreign.sig.variadic != null,
                 returnDefaultExpr = ctx.retDefault,
+                dllName = ctx.dllName,
                 linkLibrary = ctx.modLinkSpec?.name,
                 linkKind = ctx.modLinkSpec?.kind,
                 isSystemAbi = ctx.isSystemAbi,
             )
-            val hoistedExpectDecl =
-                "internal " +
+            if (collector.emitsExpectDeclarations) {
+                val typeParamsPart = if (localStructs.isEmpty()) "" else "<${localStructs.joinToString(", ") { it.first }}> "
+                val givenText = ctx.interopParams.joinToString(", ") { "${it.kotlinName}: ${it.kotlinType}" }
+                val paramsText = ownParams.joinToString(", ") { "${it.kotlinName}: ${it.kotlinType}" }
+                val hoistedSig =
                     ctx.sig
-                        .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $hoistedName(")
+                        .replaceFirst("($givenText", "($paramsText")
+                        .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $typeParamsPart$hoistedName(")
                         .replaceFirst("> ${ctx.fnName}(", "> $hoistedName(")
-            collector.recordHoistedExpectDeclaration(hoistedExpectDecl)
-            val localSig = ctx.sig.replaceFirst("expect fun ", "fun ")
+                        .let { sig ->
+                            if (layoutParams.isEmpty()) sig else sig.replaceFirst("($paramsText", "($paramsText, ${layoutParams.joinToString(", ")}")
+                        }
+                if (layoutParams.isNotEmpty()) CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.TypeLayout")
+                collector.recordHoistedExpectDeclaration("internal $hoistedSig")
+            }
+            val wrapperSig = ctx.sig.replaceFirst("expect fun ", "fun ")
             val callArgs =
                 buildList {
-                    for (p in ctx.interopParams) add(p.kotlinName)
+                    for ((given, own) in ctx.interopParams.zip(ownParams)) {
+                        val spec = if (given.kotlinType == own.kotlinType) null else localIntegers.getValue(given.kotlinType)
+                        val conversion = if (spec == null || (spec.valueKind ?: spec.carriedKind) == spec.carriedKind) "" else ".${conversionMethodForNumericKind(spec.carriedKind)}()"
+                        add(if (spec == null) given.kotlinName else "${given.kotlinName}.${spec.fieldName}$conversion")
+                    }
+                    for (local in localStructs) add(local.second)
                     if (ctx.foreign.sig.variadic != null) add("*variadicArgs")
                 }.joinToString(", ")
-            return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}$localSig = $hoistedName($callArgs)"
+            return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}$wrapperSig = $hoistedName($callArgs)"
         }
     }
 
     object CollectedExtern : ForeignFnEmissionStrategy() {
         override fun tryRender(ctx: ForeignFnRenderContext): String {
-            val retType = extractReturnSynType(ctx.foreign.sig.output)
+            val retType = extractForeignReturnSynType(ctx.foreign.sig.output)
             ctx.emitter.ffiCollector.recordForeignFunction(
                 visibilityPrefix = ctx.vis,
                 kotlinName = ctx.fnName,
                 rawRustName = ctx.rawFnName,
-                attrs = ctx.foreign.attrs,
+                attrs = ctx.attrs,
                 params = ctx.interopParams,
                 kotlinReturnType = ctx.retRendered,
                 returnSynType = retType,
                 isVariadic = ctx.foreign.sig.variadic != null,
                 returnDefaultExpr = ctx.retDefault,
+                dllName = ctx.dllName,
                 linkLibrary = ctx.modLinkSpec?.name,
                 linkKind = ctx.modLinkSpec?.kind,
                 isSystemAbi = ctx.isSystemAbi,
+                byValueResult = ctx.byValueResult,
             )
             return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}${ctx.sig}"
         }
@@ -660,7 +617,7 @@ internal sealed class ForeignFnEmissionStrategy {
 
     companion object {
         private val STRATEGIES: List<ForeignFnEmissionStrategy> =
-            listOf(RustAllocShim, HoistedLocalExtern, CollectedExtern)
+            listOf(RustAllocShim, RustDefined, HoistedExtern, CollectedExtern)
 
         fun emit(ctx: ForeignFnRenderContext): String =
             STRATEGIES.firstNotNullOf { it.tryRender(ctx) }
@@ -703,6 +660,13 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
                         scopeBuilder.exitDef()
                     } ?: continue
                 val retDefault = if (retRendered == "Unit") "" else renderFallbackDefaultForRenderedType(retRendered)
+                val retSyn = extractForeignReturnSynType(foreign.sig.output)
+                val byValueResult =
+                    if (retSyn != null && ffiCollector.classifyReturnAbiBridge(retSyn, retRendered) == CAbiBridgeKind.BY_VALUE_OBJECT) {
+                        foreignByValueResult(retSyn, retRendered)
+                    } else {
+                        null
+                    }
                 out +=
                     ForeignFnEmissionStrategy.emit(
                         ForeignFnRenderContext(
@@ -721,6 +685,7 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
                             isLocalItem = isLocalItem,
                             modLinkSpec = modLinkSpec,
                             isSystemAbi = isSystemAbi,
+                            byValueResult = byValueResult,
                         ),
                     )
             }
@@ -780,11 +745,12 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
     val isMut = foreign.mutability is StaticMutability.Mut
     val kw = if (isMut) "var" else "val"
     val defaultExpr = renderFallbackDefaultForRenderedType(ty)
+    val valueLayout = foreignStaticValueLayout(foreign.ty, ty)
     val isUnstableAllocMarker =
         rawIdent == "__rust_no_alloc_shim_is_unstable" || rawIdent == "__rust_no_alloc_shim_is_unstable_v2"
     return when {
         isUnstableAllocMarker -> "$stTrivia$doc$indent$vis$kw $name: $ty = $defaultExpr"
-        isLocalItem -> {
+        isLocalItem || !ffiCollector.emitsExpectDeclarations -> {
             val hoistedName =
                 ffiCollector.allocateHoistedExpectName(
                     enclosingFnKotlinName = currentEnclosingFunctionName,
@@ -800,13 +766,22 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
                 kotlinType = ty,
                 isMutable = isMut,
                 defaultExpr = defaultExpr,
+                valueLayoutExpr = valueLayout?.first,
+                valueLayoutImports = valueLayout?.second.orEmpty(),
             )
             ffiCollector.recordHoistedExpectDeclaration("internal expect $kw $hoistedName: $ty")
-            if (isMut) {
-                inspector.declaredConstNames[rawIdent] = hoistedName
-                ""
-            } else {
-                "$stTrivia$doc${indent}val $name: $ty = $hoistedName"
+            when {
+                !isLocalItem ->
+                    buildString {
+                        appendLine("$stTrivia$doc$indent$vis$kw $name: $ty")
+                        append("$indent    get() = $hoistedName")
+                        if (isMut) append("\n$indent    set(value) { $hoistedName = value }")
+                    }
+                isMut -> {
+                    inspector.declaredConstNames[rawIdent] = hoistedName
+                    ""
+                }
+                else -> "$stTrivia$doc${indent}val $name: $ty = $hoistedName"
             }
         }
         else -> {
@@ -819,10 +794,34 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
                 kotlinType = ty,
                 isMutable = isMut,
                 defaultExpr = defaultExpr,
+                valueLayoutExpr = valueLayout?.first,
+                valueLayoutImports = valueLayout?.second.orEmpty(),
             )
             "$stTrivia$doc$indent${vis}expect $kw $name: $ty"
         }
     }
+}
+
+/**
+ * The Kotlin type of a function pointer in a foreign declaration: the address of a C function, which is what Rust
+ * hands C there. Null when [ty] is not a function pointer, or an `Option` of one, by what this file declares.
+ */
+internal fun extractForeignReturnSynType(output: ReturnType): SynType? =
+    extractReturnSynType(output)?.takeUnless { it.unqualifiedPath()?.lastCleanIdent() == "c_void" }
+
+internal fun KotlinJ2KEmitter.foreignFunctionPointerType(ty: SynType): String? {
+    val nullable = ffiCollector.foreignFunctionPointerNullability(ty) ?: return null
+    // A declaration a macro wrote is first seen here; its type is the address type at its call sites too.
+    inspector.recordForeignDeclarationFnPtrType(ty)
+    ffiCollector.cFnPtrImport(headerContext.packageName)?.let { CoreIntrinsicLowering.registerCoreImport(this, it) }
+    return if (nullable) "$C_FN_PTR_TYPE?" else C_FN_PTR_TYPE
+}
+
+/** [renderedType], unless it names a function-pointer alias another file of the crate declares: then the address type. */
+internal fun KotlinJ2KEmitter.foreignFunctionPointerTypeOfAlias(renderedType: String): String {
+    if (headerContext.rawAbiMode || !ffiCollector.isCrossFileFnPtrAlias(renderedType)) return renderedType
+    ffiCollector.cFnPtrImport(headerContext.packageName)?.let { CoreIntrinsicLowering.registerCoreImport(this, it) }
+    return if (renderedType.trim().endsWith("?")) "$C_FN_PTR_TYPE?" else C_FN_PTR_TYPE
 }
 
 internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
@@ -865,14 +864,41 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                 val prevParam = inExternParamType
                 currentSamNameHint = "${fnName.replaceFirstChar { it.uppercase() }}${pName.replaceFirstChar { it.uppercase() }}Callback"
                 inExternParamType = true
+                var sharedObject: Pair<String, ByReferenceMarshalSpec>? = null
                 val pType =
                     try {
-                        renderType(arg.patType.ty, null)
+                        foreignFunctionPointerType(arg.patType.ty)
+                            ?: run {
+                                sharedObject = foreignSharedReferenceAsObject(arg.patType.ty, pName)
+                                foreignFunctionPointerTypeOfAlias(sharedObject?.first ?: renderType(arg.patType.ty, null))
+                            }
                     } finally {
                         inExternParamType = prevParam
                         currentSamNameHint = prevHint
                     }
-                val bridge = ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType)
+                val sharedMarshal = sharedObject?.second
+                val objectReference =
+                    when {
+                        sharedMarshal != null -> ForeignObjectReference(sharedMarshal)
+                        isCFnPtrType(pType) -> null
+                        else -> foreignObjectReference(arg.patType.ty, pType, pName)
+                    }
+                val classified =
+                    when {
+                        objectReference != null -> null
+                        isCFnPtrType(pType) -> CAbiBridgeKind.CALLBACK_PTR
+                        else -> ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType)
+                    }
+                // A struct or union taken by value reaches C as the address of a copy, which the wrapper passes on by value.
+                val byValue = if (classified == CAbiBridgeKind.BY_VALUE_OBJECT) foreignByValueParam(arg.patType.ty, pType, pName) else null
+                val bridge =
+                    when {
+                        byValue != null -> CAbiBridgeKind.OPAQUE_PTR
+                        classified != null -> classified
+                        objectReference?.marshal != null -> CAbiBridgeKind.OPAQUE_PTR
+                        // An object taken by reference with no layout to copy it through cannot be handed to C.
+                        else -> CAbiBridgeKind.BY_VALUE_OBJECT
+                    }
                 val cParamName = rawParam?.takeIf { it != "_" } ?: "arg$paramIdx"
                 interopParamsOut +=
                     InteropParamSpec(
@@ -881,6 +907,9 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                         kotlinType = pType,
                         cType = pType,
                         bridgeKind = bridge,
+                        byReference = byValue?.second ?: objectReference?.marshal,
+                        byValueCType = byValue?.first,
+                        pointerWidthCType = if (bridge in POINTER_WIDTH_BRIDGES) ffiCollector.pointerWidthCTypeOf(arg.patType.ty) else null,
                     )
                 params += "$pName: $pType"
                 paramIdx++
@@ -895,12 +924,12 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
         if (seenCount > 0) {
             return null
         }
-        val retType = extractReturnSynType(sig.output)
+        val retType = extractForeignReturnSynType(sig.output)
         val prevHint = currentSamNameHint
         currentSamNameHint = "${fnName.replaceFirstChar { it.uppercase() }}ResultCallback"
         val renderedReturn =
             try {
-                retType?.let { renderType(it, null) } ?: "Unit"
+                retType?.let { foreignFunctionPointerType(it) ?: foreignFunctionPointerTypeOfAlias(renderType(it, null)) } ?: "Unit"
             } finally {
                 currentSamNameHint = prevHint
             }

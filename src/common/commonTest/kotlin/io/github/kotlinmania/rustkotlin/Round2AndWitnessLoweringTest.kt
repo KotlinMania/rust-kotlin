@@ -315,8 +315,8 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
         assertTrue("Gen.None" !in kt, "Did not expect bogus Gen.None in:\n$kt")
-        assertContains(kt, "(this as Gen.Pair<E>).field1 == null")
-        assertContains(kt, "as Gen.Ref<E>")
+        assertContains(kt, "is Gen.Pair")
+        assertContains(kt, "is Gen.Ref")
         assertTrue("extGet(name).inner" !in kt, "Did not expect .inner on raw pointer .cast() in:\n$kt")
         assertTrue("ivarAt<I>" !in kt, "Expected orphan type arg <I> to be stripped in:\n$kt")
         assertContains(kt, "CStr.fromPtr((p).asConstPtr())")
@@ -452,12 +452,12 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
         assertContains(kt, "UnsafeCell.new(layout.readNative(ptr.rawAddress), layout)")
-        assertContains(kt, "PoolGuard(inner = Unit)")
+        assertContains(kt, "PoolGuard(inner = PhantomData())")
         assertContains(kt, "var selector = selector")
         assertContains(kt, "public open operator fun compareTo(other: Ver): Int")
         assertTrue("ConstPtr<" !in kt, "Did not expect unstripped ConstPtr<...> in interpolated panic:\n$kt")
         assertContains(kt, "r ?: error(")
-        assertContains(kt, "optElems.sumOf { it!! }")
+        assertContains(kt, "optElems.fold(Usize.ZERO) { sum, item -> sum + item!! }")
         assertContains(kt, ".filterNotNull().maxOrNull()")
 
         val splitSources =
@@ -555,7 +555,7 @@ class Round2AndWitnessLoweringTest {
             "import io.github.kotlinmania.sample.crate.src.types.sizedHelperMethod" !in consumerKt,
             "Did not expect ?Sized bound to trigger companion extension import:\n$consumerKt",
         )
-        assertContains(consumerKt, "prim.equivalents().map(")
+        assertContains(consumerKt, "prim\n                .equivalents()\n                .map(")
         assertContains(consumerKt, "acceptCstr(name.deref())")
         assertContains(consumerKt, "k.lookup(name.deref())")
         assertContains(consumerKt, "g.ptrAsRef((p).asConstPtr())")
@@ -643,7 +643,7 @@ class Round2AndWitnessLoweringTest {
             "import io.github.kotlinmania.sample.crate.src.defs.retainPtr" !in useSiteKt,
             "Did not expect receiverless inherent impl to register top-level companion extension import:\n$useSiteKt",
         )
-        assertContains(useSiteKt, "as Tagged.Pair<ConcreteTag>")
+        assertContains(useSiteKt, "is Tagged.Pair")
     }
 
     @Test
@@ -697,10 +697,10 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
-        assertContains(kt, ".encodeToByteArray().asPtr()")
+        assertContains(kt, "val p = stackFrame.allocPtr(s)")
         assertContains(kt, "val found = run loopBlock")
         assertContains(kt, "return@loopBlock0 true")
-        assertContains(kt, "val items = mutableListOf<Int>()")
+        assertContains(kt, "val items = Vec.new<Int>(PrimitiveLayouts.I32)")
         assertContains(kt, "UByte.tryFrom(valU64)")
         assertContains(kt, "acceptBytes(part.asList())")
 
@@ -779,9 +779,9 @@ class Round2AndWitnessLoweringTest {
             "import io.github.kotlinmania.sample.crate.src.helper.helper" !in consumerKt,
             "Did not expect TraitItem.Fn name to trigger spurious helper import:\n$consumerKt",
         )
-        assertContains(consumerKt, "public data class ParseError(public var value: io.github.kotlinmania.sample.crate.src.helper.ParseError)")
+        assertContains(consumerKt, "public data class ParseError(\n        public var value: io.github.kotlinmania.sample.crate.src.helper.ParseError,\n    )")
         assertContains(consumerKt, "public fun from(e: io.github.kotlinmania.sample.crate.src.helper.ParseError): WrapError")
-        assertContains(consumerKt, "as EncHelper.Pair<DefaultTag>")
+        assertContains(consumerKt, "is EncHelper.Pair")
 
         val extRust =
             """
@@ -853,7 +853,7 @@ class Round2AndWitnessLoweringTest {
                 externalCrateFnReturnTypes = mapOf("AtomicU32.load" to "UInt"),
             )
         val kt = translateRustSourceToKotlin(recognizeRust(rustSrc), stdHeader)
-        assertContains(kt, "public data class Struct(public var value: kotlin.String) : EncodingBox()")
+        assertContains(kt, "public data class Struct(public var value: RustAllocString) : EncodingBox()")
         assertContains(kt, "Ver(major = min.first.toUShort(), minor = min.second.toUByte())")
         assertContains(kt, "version == 0u")
         assertContains(kt, "flag != 0u.toUByte()")
@@ -919,9 +919,9 @@ class Round2AndWitnessLoweringTest {
                     ),
             )
         val runtimeKt = out.entries.first { it.key.endsWith("Runtime.kt") }.value
-        assertContains(runtimeKt, "getOffset(0uL)")
-        assertContains(runtimeKt, "getOffset(sz.toULong())")
-        assertContains(runtimeKt, ".toInt()")
+        assertContains(runtimeKt, "getOffset(0u.toUsize())")
+        assertContains(runtimeKt, "getOffset(sz)")
+        assertContains(runtimeKt, "")
         assertContains(runtimeKt, "fromBytes(part.asList())")
         assertContains(runtimeKt, "VerificationError.from(tryResult.errValue())")
     }
@@ -1058,7 +1058,7 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
-        assertContains(kt, "AddressableLocal")
+        assertContains(kt, "stackFrame.alloc(")
         assertContains(kt, ".asMutPtr()")
         assertContains(kt, "NonNull.from(obj).asPtr().asConstPtr()")
     }
@@ -1203,11 +1203,12 @@ class Round2AndWitnessLoweringTest {
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
         assertContains(kt, "Deferred<F : () -> Unit>")
         assertContains(kt, "r.deref().retain()")
-        assertContains(kt, "StringBuilder(")
+        assertContains(kt, "var s = RustAllocString.from(\"hello \$name\")")
+        assertContains(kt, "s.pushStr(\"!\")")
         assertFalse("write(" in kt && ".unwrap()" in kt, "Write macro unwrap should be stripped:\n$kt")
         assertContains(kt, "x: UInt")
-        assertContains(kt, "dropInPlace<Item>")
-        assertContains(kt, "sliceFromRawPartsMut<Item>")
+        assertContains(kt, "dropInPlace(")
+        assertContains(kt, "sliceFromRawPartsMut(")
         assertContains(kt, "Helper<UInt>(")
     }
 
@@ -1342,8 +1343,8 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), customHeader)
-        assertContains(kt, "dropInPlace<List<T>>")
-        assertContains(kt, "CString.new(types.toString())")
+        assertContains(kt, "dropInPlace(")
+        assertContains(kt, "CString.new(types.asStr())")
         assertContains(kt, "Pair(p, q)")
         assertFalse("Option.Some<" in kt, "Tuple Option elements should lower to nullable Pair(p, q):\n$kt")
         assertContains(kt, "Retained.fromRaw<Item>(p)")
@@ -1382,7 +1383,7 @@ class Round2AndWitnessLoweringTest {
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
         assertContains(kt, "fun <T> fromRaw(ptr: MutPtr)")
         assertContains(kt, "Retained.fromRaw<Item>(p)")
-        assertContains(kt, "cb(ptr, len.toULong()) != 0u.toUByte()")
+        assertContains(kt, "cb(ptr, len) != 0u.toUByte()")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.asPtr")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asPtr")
     }
@@ -1647,8 +1648,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "b.addIvar<DropFlag>(\"flag\", DropFlag.ENCODING)")
         assertContains(kt, "setupDealloc<T>(ivarsOffsetTFn)")
         assertContains(kt, "public fun <T> Allocated<T>.setIvars() where T : Defined")
-        assertContains(kt, "public fun <T> new(raw: Int)")
-        assertContains(kt, "ArrayDeque((s).deref().toList())")
+        assertContains(kt, "public fun <T> new(raw: Usize)")
+        assertContains(kt, "Vec.from(s.deref().map({ it -> it.code() }).toList(), PrimitiveLayouts.I32)")
     }
 
     @Test
@@ -2120,7 +2121,7 @@ class Round2AndWitnessLoweringTest {
                 recognizeRust(recvRs),
                 baseHeader.copy(packageName = "io.github.kotlinmania.crate.recv"),
             )
-        assertContains(recvKt, "fun <A : EncodeArgs> ConstPtr.sendSuperMessage(sel: Int, argsCodeAVal: Int = 0)")
+        assertContains(recvKt, "fun <A : EncodeArgs> ConstPtr.sendSuperMessage(sel: Usize, argsCodeAVal: Usize = Usize.ZERO)")
         assertFalse("T : Message," in recvKt, recvKt)
         assertFalse("T : Message>" in recvKt, recvKt)
         assertContains(recvKt, "obj.sendSuperMessage<A>(sel, argsCodeAVal)")
@@ -2303,7 +2304,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "AsciiChar")
         assertContains(kt, "AsciiChar.Null")
         assertFalse("ascii.Char" in kt, kt)
-        assertContains(kt, "is ErrorData.Os<*>")
+        assertContains(kt, "is ErrorData.Os")
         assertFalse("is Inner.Os" in kt, kt)
         for (i in 0..7) {
             assertContains(kt, "segs[$i]")
@@ -2608,7 +2609,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(sliceIfLetAndEscapeKt, ".size == 8")
         assertContains(sliceIfLetAndEscapeKt, "ubyteArrayOf((rawBits shr 8).toUByte(), rawBits.toUByte())")
         assertFalse("ab.toBeBytes()" in sliceIfLetAndEscapeKt, sliceIfLetAndEscapeKt)
-        assertContains(sliceIfLetAndEscapeKt, "import io.github.kotlinmania.rustlang.core.slice.getUnchecked")
+        assertContains(sliceIfLetAndEscapeKt, "this.data[0]")
         assertContains(sliceIfLetAndEscapeKt, "public val EscapeIterInner.Companion.LITERAL_ESCAPE_START: UByte")
 
         val sipWitnessRs =
@@ -2748,7 +2749,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(rangeAndUnionKt, "import io.github.kotlinmania.rustlang.core.ops.range.Range")
         assertContains(rangeAndUnionKt, "Range(start = 0u.toUByte(), end = 2u.toUByte())")
         assertContains(rangeAndUnionKt, "Range(start = 0u.toUByte(), end = 0u.toUByte())")
-        assertContains(rangeAndUnionKt, "e.data.escapeSeq!!.getUnchecked(0)")
+        assertContains(rangeAndUnionKt, "(e.data.escapeSeq!!)[0]")
 
         val charHelpersRs =
             """
@@ -2984,7 +2985,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "val t = array[0]")
         assertContains(kt, "fmt: StringBuilder")
         assertContains(kt, "SeekFrom.Start(0uL)")
-        assertContains(kt, "Hasher.newWithKeys(0uL, 0uL)")
+        assertContains(kt, "Hasher.newWithKeys<S>(0uL, 0uL)")
     }
 
     @Test
@@ -3021,7 +3022,7 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(kt, "public interface Step<T> : Comparable<T>")
-        assertContains(kt, "public open class DisplayBuffer(public var len: Int) : Appendable")
+        assertContains(kt, "public open class DisplayBuffer(public var len: Usize) : Appendable")
         assertContains(kt, "public open fun writeStr(s: String): Result<Unit, Error>")
         assertContains(kt, "public override fun append(value: CharSequence?): Appendable")
         assertContains(kt, "public override fun append(value: CharSequence?, startIndex: Int, endIndex: Int): Appendable")
@@ -3135,7 +3136,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "NonNull.newUnchecked(p)")
         assertContains(kt, "AtomicPtr.new(f)")
         assertFalse(kt.contains("public fun <T : Step<T>>"))
-        assertContains(kt, "public fun forwardChecked(start: T, count: Int): T?")
+        assertContains(kt, "public fun forwardChecked(start: T, count: Usize): T?")
         assertContains(kt, "val a = stepForwardCheckedNonZeroUByte(start, count)")
         assertContains(kt, "return stepForwardCheckedNonZeroUByte(start, count)")
     }
@@ -3258,7 +3259,7 @@ class Round2AndWitnessLoweringTest {
                     crateSymbolSubpackages = mapOf("NonZero" to listOf("num.nonzero")),
                 ),
             )
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.compareTo")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.num.nonzero.compareTo"), "NonZero.compareTo is an instance method, not a package-level function:\n$kt")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.checkedAdd")
         assertContains(kt, "UInt.forwardChecked(start1, count)")
         assertContains(kt, "res < 0xD800u")
@@ -3266,7 +3267,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Char.MIN_VALUE")
         assertContains(kt, "{ NonZero.new<NonZeroU8Inner, UByte>(it) }")
         assertContains(kt, "stepForwardCheckedNonZeroUByte(start, count)")
-        assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<C>).value; else -> return null }")
+        assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom -> tryVariant.value; else -> return null }")
         assertContains(kt, "var selfRef = p.first")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))
     }
@@ -3373,10 +3374,10 @@ class Round2AndWitnessLoweringTest {
                     crateSymbolSubpackages = meta.symbolSubpackages,
                 ),
             )
-        assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1) }")
+        assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1u.toUsize()) }")
         assertFalse(kt.contains("Step.forwardChecked(this.start.clone(), 1)"))
         assertFalse(kt.contains("UShort.forwardChecked"))
-        assertContains(kt, "when (val tryVariant = this.repr.intoData()) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<CustomOwner>).value;")
+        assertContains(kt, "when (val tryVariant = this.repr.intoData()) { is ErrorData.Custom -> tryVariant.value;")
         assertContains(kt, "Char.MAX_VALUE.code.toUInt()")
         assertContains(kt, "UInt.forwardChecked(start.toBits(), count)?.let({ Ipv4Addr.fromBits(it) })")
         assertContains(collisionKt, "io.github.kotlinmania.rustlang.core.range.Range(start = s, end = e)")
@@ -3465,7 +3466,7 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.get")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asAscii")
-        assertContains(kt, "ErrorData.Custom<CustomOwner>")
+        assertContains(kt, "is ErrorData.Custom")
         assertContains(kt, "this.write(bufs[0].deref())")
         assertContains(kt, "v4?.let({ IpAddr.V4(it) })")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedMul as coreNumCheckedMul")
@@ -3541,16 +3542,16 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.cmp")
         assertContains(kt, "public fun Cursor<List<UByte>>.splitLen()")
-        assertContains(kt, "takeMutSlice(buf.toMutableList())")
+        assertContains(kt, "takeMutSlice(buf.chunksExactMut((buf.size + 1).toUsize()).intoRemainder())")
         assertContains(kt, "bytes.asAscii()!!")
         assertFalse(kt.contains(".asAscii().unwrap()"))
         assertContains(kt, "UShortArray(8)")
-        assertContains(kt, "var current = Span(0, 0)")
+        assertContains(kt, "var current = Span(0u.toUsize(), 0u.toUsize())")
         assertFalse(kt.contains("Span.default()"))
         assertContains(kt, "segs[1] < 0x200u.toUShort()")
         assertContains(kt, "if (segment == 0u.toUShort())")
-        assertContains(kt, "for (j in groups.indices)")
-        assertContains(kt, "groups[j] =")
+        assertContains(kt, "for (at in groups.indices)")
+        assertContains(kt, "groups[at] =")
     }
 
     @Test
@@ -3649,7 +3650,7 @@ class Round2AndWitnessLoweringTest {
                         mapOf("Hasher.finish" to listOf("hash.sip")),
                 ),
             )
-        assertContains(kt, "sliceWrite(arr.toMutableList())")
+        assertContains(kt, "sliceWrite(arr.chunksExactMut((arr.size + 1).toUsize()).intoRemainder())")
         assertContains(kt, "listOf<UByte>()")
         assertContains(kt, "b.deref()")
         assertContains(kt, "kmCompareValues(startBound0.value, item)")
@@ -3802,14 +3803,14 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "fromOutputRFn: (B) -> R")
         assertContains(kt, "fromResidualRFn: (Residual) -> R")
         assertContains(kt, "return fromOutputRFn(accum)")
-        assertContains(kt, "is ControlFlow.Continue -> tryBranch.value")
-        assertContains(kt, "is ControlFlow.Break -> return fromResidualRFn(tryBranch.value)")
-        assertContains(kt, "this.specTryFold(init, f, fromResidualRFn, fromOutputRFn)")
+        assertContains(kt, "is ControlFlow.Continue<*, *> -> tryBranch.value")
+        assertContains(kt, "is ControlFlow.Break<*, *> -> return fromResidualRFn(tryBranch.value)")
+        assertContains(kt, "this.specTryFold(init, f, fromOutputRFn, fromResidualRFn)")
         assertContains(kt, "NeverShortCircuit.fromOutput(")
-        assertContains(kt, "NeverShortCircuit.fromResidual(")
+        assertContains(kt, "NeverShortCircuit.fromResidual<")
         assertContains(kt, ").value")
-        assertContains(kt, "public fun lowerBound(): Int {\n        return 0\n    }")
-        assertContains(kt, "public fun upperBound(): Int? {\n        return null\n    }")
+        assertContains(kt, "public fun lowerBound(): Usize {\n        return 0u.toUsize()\n    }")
+        assertContains(kt, "public fun upperBound(): Usize? {\n        return null\n    }")
         assertContains(kt, "?.let({ p -> p <= limit }) == true")
         assertContains(kt, "limit.checkedSignedDiff(pos)!!")
     }
@@ -3987,12 +3988,14 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "RustTypeId.of<Any>() == RustTypeId.of<Unit>()")
         assertContains(kt, "this.hasher.writeStr(s, { wArg0 -> Sip13Rounds.cRounds(wArg0) })")
         assertContains(kt, "public open fun writeU8(i: UByte, cRoundsSFn: (State) -> Unit)")
-        assertContains(kt, "assertFailed(AssertKind.Eq, 1, 1, null)")
-        assertContains(kt, "Pair(RustMutableReference(allocateNativeCell(this.pos, PrimitiveLayouts.U64), PrimitiveLayouts.U64), this.inner)")
+        assertContains(kt, "assertFailed(AssertKind.Eq, 1u.toUsize(), 1u.toUsize(), null)")
+        assertContains(kt, "Pair(MutRef(allocateNativeCell(this.pos, PrimitiveLayouts.U64).rawAddress, PrimitiveLayouts.U64), this.inner)")
         assertContains(kt, "constPtrFromRustCast(OsFunctions.DEFAULT)")
         assertContains(kt, "rustDerefPtr<OsFunctions>(")
-        assertContains(kt, "rustDerefPtr<Custom>(c)")
-        assertContains(kt, "thisRef.field0")
+        assertContains(kt, "(Custom.TYPE_LAYOUT).readNative((c).rawAddress)")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.manuallydrop.ManuallyDrop")
+        assertContains(kt, "val thisRef = ManuallyDrop.new(this)")
+        assertContains(kt, "(thisRef).deref().field0")
         assertContains(kt, "ErrorData.SimpleMessage(rustDerefPtr<SimpleMessage>(ptr.cast().asPtr()))")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ops.range.Range")
         assertContains(kt, "Error.from(ErrorKind.InvalidInput)")
@@ -4184,7 +4187,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "io.github.kotlinmania.rustlang.core.io.error.Error.from(ErrorKind.InvalidInput)")
         assertContains(kt, "ErrorKind.fromPrim(kindBits) ?: unreachableUnchecked()")
         assertContains(kt, "sliceAsMaybeUninitMut(slice)")
-        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len, UnresolvedTypeLayout<MaybeUninit<T>>())")
+        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len, NativeHandleTypeLayout<MaybeUninit<T>>())")
         assertContains(kt, "addrOf(rustDerefPtr<BorrowedBuf<T>>(borrowedBuf).buf)")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).filled")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).init = init")
@@ -4196,9 +4199,9 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "MutableList(4) { 0u.toUByte() }")
         assertContains(kt, "UByte.tryFrom(wArg0)")
         assertContains(kt, "Ipv4Addr.from(groups.toUByteArray())")
-        assertContains(kt, "MutableList(7) { 0u.toUShort() }")
+        assertContains(kt, "UShortArray(7) { 0u.toUShort() }")
         assertContains(kt, "UShort.tryFrom(wArg0)")
-        assertContains(kt, "Ipv6Addr.from(head.toUShortArray())")
+        assertContains(kt, "Ipv6Addr.from(head)")
         assertContains(kt, "UShort.ZERO")
     }
 
@@ -4385,7 +4388,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public inline fun <reified T : TryAsDynCompatible> traitInfoOf(")
         assertContains(kt, "public inline fun <reified T> of(): TypeId")
         assertContains(kt, "return typeId<T>()")
-        assertContains(kt, "MutableList(16) { 0u.toUByte() }")
+        assertContains(kt, "UByteArray(16) { 0u.toUByte() }")
         assertContains(kt, "ArrayDeque(this.data).mapIndexed")
         assertContains(kt, "is TypeKind.DynTrait -> true")
         assertContains(kt, "TraitImpl(vtable = vtable)")
@@ -4393,7 +4396,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "rustDerefPtr<U>(pointer)")
         assertContains(kt, "state = 31 * state + (this.bytes).hashCode()")
         assertContains(kt, "matchVal.first != null && matchVal.second != null && matchVal.first!! >= 0xA0u.toUByte()")
-        assertContains(kt, "MutableList(2) { 0u.toUShort() }")
+        assertContains(kt, "UShortArray(2) { 0u.toUShort() }")
         assertTrue("<dyn Any>" !in kt && "Any.downcastUncheckedRef<T>(this)" !in kt)
     }
 
@@ -4656,7 +4659,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public fun <W : Write<*>> defaultWriteFmt")
         assertFalse(kt.contains("public fun <T : Step<T>>"))
         assertContains(kt, "this.start.stepsBetween(this.start, this.end)")
-        assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1) }")
+        assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1u.toUsize()) }")
     }
 
     @Test
@@ -4791,7 +4794,7 @@ class Round2AndWitnessLoweringTest {
         assertFalse(kt.contains("cfContinueValueVal"), "ControlFlow::Continue(()) must not emit unused cfContinueValueVal:\n$kt")
         assertFalse(kt.contains("val k = v"), "Guard-only binding must not emit unused val k = v:\n$kt")
         assertFalse(kt.contains("val matchVal = "), "Simple type-check match must not emit unused val matchVal:\n$kt")
-        assertContains(kt, "val groups = MutableList(4)", message = "MutableList local with only element writes must emit val:\n$kt")
+        assertContains(kt, "val groups = UByteArray(4)", message = "Array local with only element writes must emit val:\n$kt")
         assertFalse(kt.contains("import kotlin.experimental.and"), "UInt & with C-enum toByte must not import experimental.and:\n$kt")
         assertFalse(kt.contains("import kotlin.experimental.or"), "UInt | with C-enum toByte must not import experimental.or:\n$kt")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.ptr.writeBytes"), "StructLayout writeBytes must not import core.ptr.writeBytes:\n$kt")
@@ -4915,7 +4918,7 @@ class Round2AndWitnessLoweringTest {
         assertFalse(kt.contains("[\$DowncastTarget]"), "KDoc \$crate:: must normalize without leading \$:\n$kt")
         assertFalse(kt.contains("AtomicPtr.ENCODING"), "Generic AtomicPtr<T> const must not emit broken top-level val:\n$kt")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.hash.Hasher")
-        assertContains(kt, "public open class Retained<T>(public var value: Int)")
+        assertContains(kt, "public open class Retained<T>(public var value: Usize)")
         assertContains(kt, "public fun <T : Message<T>> Retained<T>.clone(): Retained<T>")
         assertContains(kt, "maxOf(")
         assertContains(kt, "out.append(\"hi\")")

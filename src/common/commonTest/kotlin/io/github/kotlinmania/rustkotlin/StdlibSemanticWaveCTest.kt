@@ -213,13 +213,13 @@ class StdlibSemanticWaveCTest {
                     ),
             )
         assertContains(output, "val (c) = okValueVal as MixedUnit.Char")
-        assertContains(output, "is ControlFlow.Continue<*, *> -> tryResult.cfContinueValue()")
+        assertContains(output, "is ControlFlow.Continue -> tryResult.cfContinueValue()")
         assertContains(output, "ControlFlow.Break<Boolean, UInt>")
         assertContains(output, "var selfMut = this")
         assertContains(output, "selfMut = next")
         assertContains(output, "sealed class Cow<B, Owned>")
         assertContains(output, "is Cow.Owned")
-        assertContains(output, "emptyList()")
+        assertContains(output, "Vec.new()")
         assertFalse(output.contains("Default.default()"), "Unexpected unresolved Default.default():\n$output")
     }
 
@@ -322,11 +322,11 @@ class StdlibSemanticWaveCTest {
                             ),
                     ),
             )
-        assertContains(output, "if (res is Result.Ok<*, *>)")
-        assertContains(output, "is Result.Ok<*, *> ->")
+        assertContains(output, "if (res is Result.Ok)")
+        assertContains(output, "is Result.Ok ->")
         assertFalse(output.contains("is Ok ->"), "Unqualified Ok variant match:\n$output")
-        assertContains(output, "is Result.Err<*, *> &&")
-        assertFalse(output.contains("!is Result.Err<*, *> &&"), "Broken compound !is in while-let:\n$output")
+        assertContains(output, "is Result.Err &&")
+        assertFalse(output.contains("!is Result.Err &&"), "Broken compound !is in while-let:\n$output")
     }
 
     @Test
@@ -647,12 +647,12 @@ class StdlibSemanticWaveCTest {
                     ),
             )
         assertContains(out, "import io.github.kotlinmania.rustlang.core.ffi.primitives.CChar")
-        assertContains(out, "import io.github.kotlinmania.rustlang.core.error.Error")
+        assertContains(out, "import io.github.kotlinmania.rustlang.core.io.error.Error")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.result.Result as RustResult")
         assertContains(out, "is RustResult.Ok<*, *> -> tryResult.okValue()")
         assertContains(out, "takeUnit(Unit, 0.toUInt())")
         assertFalse(out.contains("as Unit"), "Unconstrained `as _` must not cast to Unit:\n$out")
-        assertContains(out, "strlen(ConstPtr(0L)) + 1uL")
+        assertContains(out, "strlen(ConstPtr(0L)) + 1u")
         assertContains(out, "RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.fmt.Error>(Unit)")
     }
 
@@ -977,9 +977,9 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "public fun makeVec(x: U8x16): U8x16")
         assertFalse(out.contains("import io.github.kotlinmania.rustlang.corearch.simd\n"), "Must not emit package import:\n$out")
         assertContains(out, "Poly8x8T.splat(")
-        assertContains(out, "is Cow.Borrowed<*, *>")
-        assertContains(out, "is Cow.Owned<*, *>")
-        assertContains(out, "io.github.kotlinmania.rustlang.core.error.Error")
+        assertContains(out, "is Cow.Borrowed")
+        assertContains(out, "is Cow.Owned")
+        assertContains(out, "io.github.kotlinmania.rustlang.core.io.error.Error")
         assertFalse(out.contains(".inv()"), "Boolean IS_ZST must not emit .inv():\n$out")
         assertContains(out, "public infix fun Byte.shr(other: Int): Byte")
         assertContains(out, "return (this.toInt() shr other).toByte()")
@@ -1255,7 +1255,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "public open fun sveIntoSvbool4T(): Svbool4T")
         assertContains(out, "fun externSvabdF32M(pg1: Svbool4T): Svfloat32T")
         assertContains(out, "externSvabdF32M(pg.sveIntoSvbool4T())")
-        assertContains(out, "public fun <T> uninit(typeLayoutT: TypeLayout<T> = UnresolvedTypeLayout()): MaybeUninit<T>")
+        assertContains(out, "public fun <T> uninit(typeLayoutT: TypeLayout<T> = NativeHandleTypeLayout()): MaybeUninit<T>")
         assertContains(out, "public fun UByte.Companion.tryFrom(u: UShort): Result<UByte, TryFromIntError>")
         assertContains(out, "UByte.tryFrom(value).ok()")
         assertContains(out, "Result.Ok<UShort, kotlin.Nothing>(UShort.from(value)).unwrap()")
@@ -1353,17 +1353,18 @@ class StdlibSemanticWaveCTest {
             )
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(out, "WaveC7Sample.kt")
         assertContains(out, "import kotlin.experimental.inv")
-        assertContains(out, "is Bound.Unbounded<*> -> Bound.Unbounded()")
-        assertContains(out, "public open class Libm<T>(public var value: Unit)")
+        assertContains(out, "is Bound.Unbounded -> Bound.Unbounded()")
+        assertContains(out, "import io.github.kotlinmania.rustlang.core.marker.PhantomData")
+        assertContains(out, "public open class Libm<T>(public var value: PhantomData<T>)")
         assertContains(out, "public companion object")
         assertContains(out, "public fun Libm.Companion.acos(x: Float): Float")
-        assertContains(out, "public val n: Int = 0")
-        assertContains(out, "public fun <T> splat(value: T, n: Int = 0): Simd<T>")
-        assertContains(out, "s.nextChunk(4)")
+        assertContains(out, "public val n: Usize = data.size.toUsize()")
+        assertContains(out, "public fun <T> splat(value: T, n: Usize): Simd<T>")
+        assertContains(out, "s.nextChunk(4u.toUsize())")
         assertContains(out, "check(b != 0.toByte()) { \"non-zero\" }")
         assertContains(out, "error(\"zero\")")
         assertContains(out, "mm512MaskCmpEpu16Mask(k, a, b, MM_CMPINT_LT)")
-        assertContains(out, "simdAdd(transmuteWithLayouts<I32x4, U32x4>(a, I32x4.typeLayout(), U32x4.typeLayout()), b)")
+        assertContains(out, "simdAdd(transmuteWithLayouts<I32x4, U32x4>(a, I32x4.typeLayout(), U32x4.TYPE_LAYOUT), b)")
         assertFalse(out.contains("Iterator<Any?, Any?>"), "Sibling Iterator + DoubleEndedIterator must not duplicate Item:\n$out")
     }
 
@@ -1531,7 +1532,7 @@ class StdlibSemanticWaveCTest {
                     ),
             )
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(out, "WaveC9Sample.kt")
-        assertContains(out, "import io.github.kotlinmania.rustlang.core.clone.clone")
+        assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in out, out)
         assertContains(out, "import io.github.kotlinmania.rustlang.core.ffi.primitives.CInt")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.slice.len")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.str.len")
@@ -1540,10 +1541,10 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "buf: MutableList<UByte>")
         assertContains(out, "public fun ConstPtr.myClone(): ConstPtr {\n    return this\n}")
         assertFalse(out.contains("readNative((this).rawAddress)"), "Shared-borrow *self on raw ptr must not deref:\n$out")
-        assertContains(out, "public fun readBytes(n: Int = 0)")
+        assertContains(out, "public fun readBytes(n: Usize)")
         assertContains(out, "public override fun read(buf: MutableList<UByte>)")
         assertContains(out, "public open operator fun div(rhs: MyWrap): MyWrap")
-        assertContains(out, "val empty = \"\"")
+        assertContains(out, "val empty = RustAllocString.new()")
         assertContains(out, "f.append(")
         assertContains(out, "Ordering.Acquire")
         assertContains(out, "val c: CInt = 0")
@@ -1620,9 +1621,9 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "this.total.store(0uL, Ordering.Relaxed)")
         assertContains(out, "this.total.load(Ordering.Relaxed) == 0uL")
         assertContains(out, "c.code.toUInt()")
-        assertContains(out, "(if (flag) 1 else 0)")
+        assertContains(out, "(if (flag) 1u else 0u).toUsize()")
         assertContains(out, "public fun <F : Float> readBits(a: F): UInt = a.BITS")
-        assertContains(out, "return run { f.append(\"bad input\"); Result.Ok<Unit, Error>(Unit) }")
+        assertContains(out, "return run {\n                f.append(\"bad input\")\n                Result.Ok<Unit, Error>(Unit)\n            }")
         assertContains(out, "import $coreNs.fmt.DebugStruct")
         assertFalse(out.contains("class DebugStruct("))
 
@@ -1712,7 +1713,9 @@ class StdlibSemanticWaveCTest {
             """.trimIndent()
         val plainManagedOut = translateRustSourceToKotlin(recognizeRust(plainManagedSrc))
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(plainManagedOut, "WaveC11Managed.kt")
-        assertFalse(plainManagedOut.contains("fun typeLayout("), plainManagedOut)
+        assertContains(plainManagedOut, "public val TYPE_LAYOUT: StructTypeLayout<ManagedPair> =")
+        assertContains(plainManagedOut, "repr = ReprKind.RUST")
+        assertContains(plainManagedOut, "repr = ReprKind.TRANSPARENT")
         assertFalse(plainManagedOut.contains("fieldStorage"), plainManagedOut)
         assertFalse(plainManagedOut.contains(".asPtr()"), plainManagedOut)
 
@@ -1865,6 +1868,6 @@ class StdlibSemanticWaveCTest {
             )
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(batchMethodsOut, "WaveC11BatchMethods.kt")
         assertContains(batchMethodsOut, "public companion object")
-        assertFalse(batchMethodsOut.contains("fun typeLayout("), batchMethodsOut)
+        assertContains(batchMethodsOut, "public val TYPE_LAYOUT: StructTypeLayout<Methods> =")
     }
 }

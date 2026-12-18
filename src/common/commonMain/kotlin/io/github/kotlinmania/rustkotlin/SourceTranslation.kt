@@ -13,6 +13,7 @@ import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
@@ -29,16 +30,36 @@ internal fun translateRustSourceToKotlin(
     headerContext: FileHeaderContext = FileHeaderContext(),
 ): String = translateRustSourceToKotlinArtifacts(recognized, headerContext).first
 
+internal data class DetailedTranslationResult(
+    val text: String,
+    val companionFiles: List<CompanionInteropFile>,
+    val diagnostics: List<String>,
+)
+
 internal fun translateRustSourceToKotlinArtifacts(
     recognized: RecognizedRust,
     headerContext: FileHeaderContext = FileHeaderContext(),
 ): Pair<String, List<CompanionInteropFile>> =
+    translateRustSourceToKotlinDetailed(recognized, headerContext).let { it.text to it.companionFiles }
+
+/** [file] in the form that its versions for all architectures are divided in, when it is written for each of them. */
+internal fun preparedForEmission(file: File): File =
+    TranslationSession.partialEmission
+        ?.items
+        ?.prepare(file) ?: file
+
+internal fun translateRustSourceToKotlinDetailed(
+    recognized: RecognizedRust,
+    headerContext: FileHeaderContext = FileHeaderContext(),
+): DetailedTranslationResult =
     TranslationSessionGuard.withHeaderContext(headerContext) { allowStdlibDestructors ->
-        if (isDocOnlyCfgAttribute(recognized.file.attrs)) return@withHeaderContext "" to emptyList()
+        if (isDocOnlyCfgAttribute(recognized.file.attrs)) {
+            return@withHeaderContext DetailedTranslationResult("", emptyList(), emptyList())
+        }
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = allowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
-        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
-        val flattenedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
+        val macroExpansion = expandFileMacroRules(recognized.file, headerContext)
+        val flattenedFile = flattenPrivateDefinitionInlineMods(preparedForEmission(macroExpansion.file))
         if (headerContext.isDocExample) {
             TranslationSession.sourceLayoutFile = flattenedFile
         } else if (TranslationSession.sourceLayoutFile == null) {
@@ -57,14 +78,26 @@ internal fun translateRustSourceToKotlinArtifacts(
         val parentText = emitter.emitFile()
         val splitModCompanions =
             emitSplitInlineModCompanions(
-                expandedFile = flattenedFile,
+                expandedFile =
+                    TranslationSession.partialEmission?.let { emission ->
+                        flattenedFile.copy(items = flattenedFile.items.filter { it !is Item.Mod || emission.mentions(it) })
+                    } ?: flattenedFile,
                 source = recognized.source,
                 trivia = trivia,
                 macroDefs = macroExpansion.definitions,
                 macroWrapperSpansByTargetOffset = macroExpansion.macroWrapperSpansByTargetOffset,
                 headerContext = headerContext,
             )
-        parentText to (emitter.emitCompanionFiles() + splitModCompanions)
+        val srcLabel = headerContext.sourceFilePath ?: "<input>"
+        val diagnostics =
+            emitter.unavailableExternalCrates.map { crateName ->
+                "WARN [$srcLabel]: unavailable external Rust crate '$crateName' (no Kotlin port or crate.$crateName mapping configured)"
+            }
+        DetailedTranslationResult(
+            text = parentText,
+            companionFiles = emitter.emitCompanionFiles() + splitModCompanions,
+            diagnostics = diagnostics,
+        )
     }
 
 private val UNSIGNED_ARRAY_IDENTS: Set<String>
@@ -99,7 +132,26 @@ internal class KotlinJ2KEmitter(
     internal val sharedSamDefaultsByName: MutableMap<String, String>? = null,
     internal val sharedSamFnPtrByName: MutableMap<String, SynType.FnPtr>? = null,
     internal val itemEmitterRegistry: RustItemEmitterRegistry = RustItemEmitterRegistry.Default,
+    internal val outerScopeInspector: CrateSymbolInspector? = null,
+    internal val allowScopeObjectHoisting: Boolean = true,
+    internal val cfgModuleEmission: CfgModuleEmission? = null,
 ) {
+    /** The types that rustc infers in this file. */
+    internal val expressionTypes: ExpressionTypes? by lazy(LazyThreadSafetyMode.NONE) { TranslationSession.crateInference.typesOf(file) }
+
+    /** Whether the file writes `Result<T, E>` for the type that every Rust file knows, so that another `Result` needs its package. */
+    internal val namesStandardResult: Boolean by lazy(LazyThreadSafetyMode.NONE) {
+        var found = false
+        object : Visit() {
+            override fun visitTypePath(t: SynType.Path) {
+                val segment = t.path.singleSegment()?.takeIf { t.qself == null && it.cleanIdent() == "Result" }
+                if ((segment?.arguments as? PathArguments.AngleBracketed)?.args?.size == 2) found = true
+                super.visitTypePath(t)
+            }
+        }.visitFile(file)
+        found
+    }
+
     internal val inspector =
         CrateSymbolInspector(headerContext.selfCrateAliases).also { sym ->
             sym.declaredTypeNames.addAll(headerContext.moduleDeclaredTypeNames)
@@ -111,6 +163,9 @@ internal class KotlinJ2KEmitter(
                 val sharedInsp = CrateSymbolInspector(headerContext.selfCrateAliases).also { it.visitFile(sharedModFile) }
                 sym.mergeSharedModuleSymbols(sharedInsp)
             }
+            if (outerScopeInspector != null) {
+                sym.mergeSharedModuleSymbols(outerScopeInspector)
+            }
             sym.visitFile(file)
             sym.selfParameterizedTraits.addAll(headerContext.crateSelfParameterizedTraits)
             closeTraitSupertraitMetadata(
@@ -120,7 +175,10 @@ internal class KotlinJ2KEmitter(
                 traitDefaultlessAssocTypes = sym.traitDefaultlessAssocTypes,
                 fallbackDefaultlessAssocTypes = headerContext.crateTraitDefaultlessAssocTypes,
                 skipImplicitSupertrait = { superKt ->
-                    superKt in RUST_STD_IMPLICIT_SUPERTRAITS && superKt !in sym.declaredTraitsByName
+                    superKt in RUST_STD_IMPLICIT_SUPERTRAITS &&
+                        superKt !in sym.declaredTraitsByName &&
+                        superKt !in headerContext.crateTraitDefaultlessAssocTypes &&
+                        superKt !in headerContext.crateSelfParameterizedTraits
                 },
             )
             sym.closeFfiReferencedTypeAliases()
@@ -154,18 +212,39 @@ internal class KotlinJ2KEmitter(
                         ?: inspector.typeAliasTargets[rustTypeIdentToKotlin(simple)]
                 },
                 resolveParamEnumSpec = { ktType -> resolveSameFileEnumParamSpec(ktType) },
+                resolveImportedSymbolPkg = { simple ->
+                    importedSimpleNameToPkg[simple]
+                        ?: scopeBuilder
+                            .resolveModuleBinding(simple)
+                            ?.takeIf { !it.isModuleImport }
+                            ?.importedPath
+                            ?.substringBeforeLast('.', missingDelimiterValue = "")
+                            ?.takeIf { it.isNotEmpty() }
+                },
             )
     internal val scopeBuilder = ModuleScopeBuilder()
     internal val topLevelSignatureCounts = linkedMapOf<String, Int>()
     internal val emittedTriviaStartBytes = hashSetOf<Int>()
+    internal val pendingHoistedScopeObjects = mutableListOf<String>()
     internal val synthesizedSamDeclarations = linkedMapOf<String, String>()
     internal val synthesizedSamNamesByShape = sharedSamNamesByShape ?: linkedMapOf<String, String>()
     internal val synthesizedSamDefaultsByName = sharedSamDefaultsByName ?: linkedMapOf<String, String>()
     internal val synthesizedSamFnPtrByName = sharedSamFnPtrByName ?: linkedMapOf<String, SynType.FnPtr>()
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
+    internal val overloadableExtensionImports = linkedSetOf<String>()
+    internal val calledReturnDispatchedReceivers = linkedMapOf<String, MutableSet<String>>()
+    internal var activeIgnoredForLoopDepth: Int = 0
+
+    /** The imports of operators, whose names no expression has: `<` is the extension `compareTo`. */
+    internal val operatorImports = linkedSetOf<String>()
+    internal val runtimeDeficitReports = linkedSetOf<String>()
+    internal val hoistedLocalUseImports = mutableListOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
+    internal val builtinShadowedEnumVariantOwners = linkedMapOf<String, String>()
     internal val usedExperimentalBitwiseOps = linkedSetOf<String>()
+    internal val unavailableExternalCrates = linkedSetOf<String>()
+    internal var currentDirectStmtExpr: Expr? = null
     internal val standaloneTraitImplKeys = linkedSetOf<Pair<String, String>>()
     internal val witnessedSuppressedTraitNames = linkedSetOf<String>()
     internal var callArgumentNestingDepth: Int = 0
@@ -175,14 +254,22 @@ internal class KotlinJ2KEmitter(
     internal var activeLocalForeignFnRenames: Map<String, String> = emptyMap()
     internal var renamedTypeParamIdentifiers: Map<String, String> = emptyMap()
     internal var currentImplAssocTypes: Map<String, SynType> = emptyMap()
+    internal val activeQSelfAssocResolutions: MutableSet<Pair<String, String>> = hashSetOf()
     internal var currentTraitAssocParamNames: Set<String> = emptySet()
+    internal var currentAssocParamNameByOwner: Map<Pair<String, String>, String> = emptyMap()
     internal var currentTypeParamWitnessCalls: Map<Pair<String, String>, String> = emptyMap()
     internal val activeWitnessInspectionKeys: MutableSet<String> = mutableSetOf()
+    internal val calleeWitnessCache: MutableMap<String, List<TypeParamWitnessSpec>> = mutableMapOf()
+    internal val inFlightWitnessMemo: MutableMap<String, List<TypeParamWitnessSpec>> = mutableMapOf()
+    internal val activeWitnessInspectionDepth: MutableMap<String, Int> = mutableMapOf()
+    internal var witnessInspectionMinBackEdgeDepth: Int = Int.MAX_VALUE
     internal var currentAttachedImplTraitPath: Path? = null
     internal var currentAttachedImplSelfSynType: SynType? = null
     internal var currentAttachedImplIsRefSelf: Boolean = false
+    internal var currentStandaloneImplItem: Item.Impl? = null
     internal var currentStandaloneImplTraitPath: Path? = null
     internal var currentStandaloneImplSelfSynType: SynType? = null
+    internal var currentStandaloneImplEmittedFnName: String? = null
     internal var currentStandaloneImplReceiverlessFnTargets: Map<String, String> = emptyMap()
     internal var currentBoundedTypeName: String? = null
     internal var substitutedTypeParamTypes: Map<String, String> = emptyMap()
@@ -194,12 +281,22 @@ internal class KotlinJ2KEmitter(
     internal var currentSamNameHint: String? = null
     internal var currentEnclosingFunctionName: String? = null
     internal var currentEnclosingReturnRenderedType: String? = null
+    internal var outerEnclosingReturnRenderedType: String? = null
+    internal var currentDirectTailReturnExpr: Expr? = null
     internal var currentEnclosingReturnSynType: SynType? = null
     internal var currentExpectedParseTargetType: String? = null
     internal var currentMutableListLocals: Set<String> = emptySet()
+    internal var currentVecLocals: Set<String> = emptySet()
+
+    /** The local that stands for the array of a newtype in native memory, while a statement writes to parts of it. */
+    internal var currentHeldArrays: Map<String, String> = emptyMap()
     internal var currentDequeLocals: Set<String> = emptySet()
     internal var currentIterableLocals: Set<String> = emptySet()
     internal var currentTypedLocals: Map<String, String> = emptyMap()
+    internal var currentScrutineeSynTypes: Map<String, SynType> = emptyMap()
+    internal var currentRefTypedLocals: Set<String> = emptySet()
+    internal var currentDefaultPrimitiveLitLocals: Set<String> = emptySet()
+    internal var currentBlockStaticConstTypedLocals: Map<String, String> = emptyMap()
     internal var currentLocalClosureParamSynTypes: Map<String, List<SynType?>> = emptyMap()
     internal var currentClosureInferredParamTypes: Map<Int, String> = emptyMap()
     internal var currentClosureExpectedParamTypes: Map<Int, String> = emptyMap()
@@ -207,17 +304,46 @@ internal class KotlinJ2KEmitter(
     internal var currentSourceParameterTypes: Map<String, SynType> = emptyMap()
     internal var currentBorrowedPlaceLocals: Set<String> = emptySet()
     internal var currentAddressableLocals: Map<String, String> = emptyMap()
+    internal var currentArrayPointerLocals: Map<String, ArrayPointee> = emptyMap()
+
+    /** Whether the file needs [renderReadBackByValue]. */
+    internal var readsBackByValue: Boolean = false
+    internal var currentCopiedRead: CopiedRead? = null
+    internal var currentStackMutRefLocals: Map<String, String> = emptyMap()
+    internal var currentBlockUsesStackFrame: Boolean = false
+    internal var currentBlockStackFrameVar: String = "stackFrame"
+    internal var activeBlockStackFrameVars: Set<String> = emptySet()
+    internal var activeCallStackFrameVars: Set<String> = emptySet()
+
+    internal fun allocateBlockStackFrameVarName(): String =
+        nextAvailableStackFrameName("stackFrame", activeBlockStackFrameVars)
+
+    internal fun allocateCallStackFrameVarName(): String =
+        nextAvailableStackFrameName("callFrame", activeCallStackFrameVars)
+
+    private fun nextAvailableStackFrameName(prefix: String, active: Set<String>): String {
+        if (prefix !in active) return prefix
+        var idx = 1
+        while ("$prefix$idx" in active) {
+            idx++
+        }
+        return "$prefix$idx"
+    }
     internal var currentAddressableArrayElementTypes: Map<String, SynType> = emptyMap()
     internal var currentWitnessedTraitBounds: Map<String, Set<String>> = emptyMap()
     internal var currentTypeParamTraitBounds: Map<String, Set<String>> = emptyMap()
     internal var currentTypeParamAssocBindings: Map<String, Map<String, SynType>> = emptyMap()
     internal var currentTypeParamBoundTraitPaths: Map<String, List<Path>> = emptyMap()
     internal var currentEnclosingTraitDecl: Item.Trait? = null
+    internal var currentTraitMethodExtraSelfBounds: List<Pair<String, String>> = emptyList()
+    internal var currentTraitMethodExtraAssocBounds: Map<String, List<Pair<String, String>>> = emptyMap()
     internal var currentStructOverrideMethodNames: Set<String> = emptySet()
+    internal var currentStructOverrideMethodArities: Set<Pair<String, Int>> = emptySet()
     internal var currentAttachedStructSuperTraitBaseNames: Set<String> = emptySet()
     internal var currentStructAbstractConstSpecs: Map<String, String> = emptyMap()
     internal var currentStructAbstractReceiverlessFnNames: Set<String> = emptySet()
     internal var currentAttachedImplIsObjectOwner: Boolean = false
+    internal var currentAttachedImplIsFinalClass: Boolean = false
     internal var inTraitDefaultMethodBody: Boolean = false
     internal var currentTraitSelfTypeParam: String? = null
     internal var currentTraitDefaultMethodNeedsUncheckedCastSuppress: Boolean = false
@@ -229,7 +355,6 @@ internal class KotlinJ2KEmitter(
     internal var currentExpectedNumericKind: NumericKind? = null
     internal var currentFunctionParamNumericKinds: Map<String, List<NumericKind?>> = emptyMap()
     internal var currentFunctionParamPointerKinds: Map<String, List<String>> = emptyMap()
-    internal var currentOmittedTestIdents: Set<String> = emptySet()
     internal var currentClosureLabel: String? = null
     internal var currentLoopBreakLabel: String? = null
     internal var currentClosureTupleElemType: String? = null
@@ -241,6 +366,32 @@ internal class KotlinJ2KEmitter(
     internal var currentReceiverIsSharedBorrow: Boolean = false
     internal var currentReceiverIsMutBorrow: Boolean = false
     internal var usesRustChar: Boolean = false
+    internal var memberResolvedCloneCallCount: Int = 0
+    internal var memberResolvedLenCallCount: Int = 0
+    internal val memberResolvedCoreExtCounts: MutableMap<String, Int> = hashMapOf()
+    internal val observedCoreExtTargetPkgs: MutableMap<String, MutableSet<String>> = hashMapOf()
+    internal val observedCoreExtCallCounts: MutableMap<String, Int> = hashMapOf()
+    internal val unclassifiedCoreExtCalls: MutableSet<String> = hashSetOf()
+
+    internal fun recordMemberResolvedCoreExt(method: String) {
+        memberResolvedCoreExtCounts[method] = (memberResolvedCoreExtCounts[method] ?: 0) + 1
+    }
+
+    internal fun recordCoreExtTargetPkg(
+        method: String,
+        pkg: String,
+    ) {
+        observedCoreExtTargetPkgs.getOrPut(method) { hashSetOf() }.add(pkg)
+        observedCoreExtCallCounts[method] = (observedCoreExtCallCounts[method] ?: 0) + 1
+    }
+
+    internal fun recordUnclassifiedCoreExt(method: String) {
+        unclassifiedCoreExtCalls += method
+    }
+    internal val memberResolvedConversionCalls: MutableMap<String, MutableSet<String>> = hashMapOf()
+    internal val extensionResolvedConversionMethods: MutableSet<String> = hashSetOf()
+    internal var inWrappingMethodChain: Boolean = false
+    internal var inInlineComparatorClosure: Boolean = false
     internal var usesSourceOption: Boolean = false
     internal var usesSourceResult: Boolean = false
     internal var usesSourceResultResidual: Boolean = false
@@ -250,23 +401,50 @@ internal class KotlinJ2KEmitter(
     internal var suppressTraitAssocPlaceholders: Boolean = false
     internal var allowStarSelfProjection: Boolean = true
     internal var inSignatureInspectionDefScope: Boolean = false
+    internal var inConstItemInit: Boolean = false
     internal var activeConstParamNames: Set<String> = emptySet()
 
-    internal fun effectiveStructKotlinName(baseKtName: String): String =
-        if (baseKtName == "String" && headerContext.packageName?.endsWith(".alloc.string") == true) {
-            "RustAllocString"
-        } else {
-            baseKtName
-        }
+    /** The array type each `try_into()` of a slice makes, where that has been found. */
+    internal val sliceConversionTargets: SliceConversionTargets = SliceConversionTargets()
+
+    internal val rustPreludePath by lazy(LazyThreadSafetyMode.NONE) {
+        originalFile.rustPreludePath(headerContext.crateRustPreludePath)
+    }
+
+    internal fun effectiveStructKotlinName(baseKtName: String): String {
+        if (baseKtName != "String") return baseKtName
+        val ownedString = headerContext.ownedRustStringPath()
+        return if (headerContext.packageName == ownedString.substringBeforeLast('.')) ownedString.substringAfterLast('.') else baseKtName
+    }
     internal val computedStructLayoutCache: MutableMap<String, ComputedStructLayout?> = linkedMapOf()
+
+    /**
+     * Set while the layout of a struct declared in another file of the crate is worked out: the scope that
+     * file's module names, and the structs it declares. A field's struct is then looked up among those, as
+     * the declaring file looks it up among its own.
+     */
+    internal var declaringFileLayoutScope: DeclaringFileLayoutScope? = null
     internal val requiredTypeLayoutParamsCache: MutableMap<String, List<Pair<String, String>>> = linkedMapOf()
     internal val inferExprRenderedTypeCache: MutableMap<InferExprCacheKey, String?> = hashMapOf()
     internal val activeSourceAssocLookupKeys: MutableSet<String> = hashSetOf()
     internal var cachedFnLookupIndex: EmitterFnLookupIndex? = null
+    internal var cachedMethodLookupIndex: EmitterMethodLookupIndex? = null
+    internal var buildingMethodLookupIndex: Boolean = false
+    internal val verifiedCrateSubmoduleSymbolCache: MutableMap<Pair<String, String>, Boolean> = hashMapOf()
     internal val activeCfgProfile: CfgTargetProfile
         get() = headerContext.cfgTargetProfile ?: TranslationSession.cfgTargetProfile
 
+    internal fun isRuntimePointerWidthCfgAllowed(): Boolean =
+        !headerContext.rawAbiMode &&
+            !inConstItemInit &&
+            activeCfgProfile.targetArch == null &&
+            activeCfgProfile.targetOs == null &&
+            activeCfgProfile.pointerWidth == 64
+
     internal fun emitCompanionFiles(): List<CompanionInteropFile> = ffiCollector.emitCompanionFiles()
+
+    internal fun loweredDispatcherImports(): Set<Item.Use> =
+        (cfgModuleEmission as? CfgModuleEmission.Actual)?.dispatcher?.loweredInlineReexportUses(file).orEmpty()
 
     internal fun renderKDocFromAttributes(attrs: List<Attribute>, indent: String): String =
         io.github.kotlinmania.rustkotlin.renderKDocFromAttributes(
@@ -279,6 +457,217 @@ internal class KotlinJ2KEmitter(
     internal val literalEmitter = RustLiteralKotlinEmitter(this)
 
     internal fun emitFile(): String {
+        val (renderedItems, indexedTopLevelFnKeys, standaloneItems) = emitTopLevelBodyDeclarations(emitTestSuite = true)
+        cfgModuleEmission?.let {
+            renderedItems.addAll(
+                0,
+                renderCfgModuleTypes(it) +
+                    renderCfgModuleConstants(it) +
+                    renderCfgModuleFunctions(it) +
+                    renderCfgModuleExtensionMethods(it),
+            )
+        }
+
+        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val srcPathNorm = headerContext.portLintSourcePath?.replace('\\', '/')
+        if (headerContext.packageName?.startsWith("$activeCoreNs.ptr.") == true) {
+            if (isRawPtrImplSource(srcPathNorm, standaloneItems, "const_ptr.rs", isMut = false) &&
+                "ConstPtr" !in inspector.declaredTypeNames
+            ) {
+                CoreIntrinsicLowering.registerCoreImport(this, "$activeCoreNs.ptr.ConstPtr")
+            }
+            if (isRawPtrImplSource(srcPathNorm, standaloneItems, "mut_ptr.rs", isMut = true) &&
+                "MutPtr" !in inspector.declaredTypeNames
+            ) {
+                CoreIntrinsicLowering.registerCoreImport(this, "$activeCoreNs.ptr.MutPtr")
+            }
+        }
+
+        renderedItems.addAll(ffiCollector.renderInlineExpectDeclarations())
+
+        val preMacroBodyEmpty =
+            synthesizedSamDeclarations.isEmpty() &&
+                renderedItems.isEmpty() &&
+                ffiCollector.emitCompanionFiles().isEmpty()
+        val standaloneMacros =
+            if (headerContext.isDocExample) {
+                StandaloneMacroEmission(emptyList(), emptySet())
+            } else {
+                val existingNames =
+                    buildSet {
+                        addAll(inspector.declaredTypeNames)
+                        addAll(inspector.declaredConstNames.values)
+                        addAll(indexedTopLevelFnKeys)
+                    }
+                emitStandaloneMacroApproximations(
+                    originalFile = originalFile,
+                    existingBodyItemsEmpty = preMacroBodyEmpty && !headerContext.isModuleRootSource,
+                    includeDocExampleAnnotations = headerContext.isDocExample,
+                    declaredNames = existingNames,
+                    rawAbiMode = headerContext.rawAbiMode,
+                )
+            }
+        renderedItems.addAll(standaloneMacros.declarations)
+        sharedDeclaredTypeNames?.addAll(inspector.declaredTypeNames)
+
+        val emptiedPhantomFns =
+            if (TranslationSession.collectBatchPhantomFnStats) TranslationSession.batchEmptiedPhantomFnNames else null
+        val stillGenericPhantomFns =
+            if (TranslationSession.collectBatchPhantomFnStats) TranslationSession.batchStillGenericPhantomFnNames else null
+        fun stripItem(decl: String): String =
+            PhantomRawPointerTypeStripper.stripWithStats(decl, emptiedPhantomFns, stillGenericPhantomFns)
+        val allBodyItems =
+            buildList {
+                for (samDecl in synthesizedSamDeclarations.values) {
+                    add(stripItem(samDecl))
+                }
+                for (itemDecl in renderedItems) {
+                    add(stripItem(itemDecl))
+                }
+                for (scopeDecl in pendingHoistedScopeObjects) {
+                    add(stripItem(scopeDecl))
+                }
+            }
+        if (allBodyItems.isEmpty() &&
+            ffiCollector.emitCompanionFiles().isEmpty() &&
+            !headerContext.isDocExample &&
+            !headerContext.isModuleRootSource &&
+            !headerContext.isBatchCrateOutput
+        ) {
+            val unemittedItems = describeUnemittedSubstantiveItems(originalFile = originalFile, expandedFile = file)
+            if (unemittedItems.isNotEmpty()) {
+                throw IllegalArgumentException(
+                    "Unsupported macro-only Rust source: macro invocations (${unemittedItems.joinToString(", ")}) " +
+                        "have no standalone Kotlin item translation",
+                )
+            }
+        }
+
+        val bodyTokens = KotlinCodeTokenIndex(allBodyItems.joinToString("\n\n"))
+        val needsUnsignedArrayOptIn = UNSIGNED_ARRAY_IDENTS.any(bodyTokens::hasIdent)
+        val importLines =
+            KotlinFileImportSynthesizer(this).synthesizeImports(
+                activeCoreNs = activeCoreNs,
+                bodyTokens = bodyTokens,
+                standaloneMacrosExtraImports = standaloneMacros.extraImports,
+            )
+        val fileDocLines =
+            collectFileHeaderDocLines(
+                emittedMacroNames = standaloneMacros.emittedMacroNames,
+                hasBodyItems = allBodyItems.isNotEmpty(),
+            )
+        val renderedTrailing =
+            if (!headerContext.isModuleRootSource && sharedDeclaredTypeNames == null && trivia.trailingComments.isNotEmpty()) {
+                renderInlineComments(trivia.trailingComments, indent = "")
+            } else {
+                ""
+            }
+        return KotlinFileDocumentEmitter(headerContext)
+            .emitPortLintHeaderIfPresent()
+            .emitRuntimeDeficitReports(runtimeDeficitReports)
+            .emitUnsignedOptInIfNeeded(needsUnsignedArrayOptIn)
+            .emitPackageHeaderIfPresent()
+            .emitImportBlock(importLines)
+            .emitFileDocComments(fileDocLines)
+            .emitBodyItemsAndTrailingComments(allBodyItems, renderedTrailing)
+    }
+
+    internal fun emitHoistedFunctionScopeObject(
+        scopeName: String,
+        hoistedItems: List<Item>,
+        runFn: Item.Fn,
+    ) {
+        val outerUses = file.items.filterIsInstance<Item.Use>().filterNot(::itemHasDocOnlyCfg)
+        val scopeFile =
+            File(
+                shebang = null,
+                attrs = emptyList(),
+                items = outerUses + hoistedItems + runFn,
+            )
+        val child =
+            KotlinJ2KEmitter(
+                source = source,
+                originalFile = scopeFile,
+                file = scopeFile,
+                trivia = trivia,
+                macroDefs = macroDefs,
+                macroWrapperSpansByTargetOffset = emptyMap(),
+                headerContext =
+                    headerContext.copy(
+                        isDocExample = false,
+                        isModuleRootSource = false,
+                        testClassName = null,
+                    ),
+                sharedFfiCollector = ffiCollector,
+                sharedDeclaredTypeNames = null,
+                sharedSamNamesByShape = null,
+                sharedSamDefaultsByName = null,
+                sharedSamFnPtrByName = null,
+                itemEmitterRegistry = itemEmitterRegistry,
+                outerScopeInspector = inspector,
+                allowScopeObjectHoisting = false,
+            )
+        child.importedSimpleNameToPkg.putAll(importedSimpleNameToPkg)
+        child.samePackageUseRenames.putAll(samePackageUseRenames)
+        child.builtinShadowedEnumVariantOwners.putAll(builtinShadowedEnumVariantOwners)
+        val hoistedEnumGlobOwners =
+            hoistedItems
+                .filterIsInstance<Item.Use>()
+                .flatMap { useItem ->
+                    val leaves = mutableListOf<UseLeaf>()
+                    collectUseLeaves(useItem.tree, emptyList(), leaves)
+                    leaves.mapNotNull { leaf ->
+                        val segs = leaf.segments
+                        if (segs.size >= 2 && segs.last() == "*") {
+                            val rawOwner = segs[segs.lastIndex - 1].removePrefix("r#")
+                            if (rawOwner.firstOrNull()?.isUpperCase() == true) rustTypeIdentToKotlin(rawOwner) else null
+                        } else {
+                            null
+                        }
+                    }
+                }
+        if (hoistedEnumGlobOwners.isNotEmpty()) {
+            child.activeBlockEnumGlobOwners = child.activeBlockEnumGlobOwners + hoistedEnumGlobOwners
+        }
+        val (memberDecls, _, _) = child.emitTopLevelBodyDeclarations(emitTestSuite = false)
+        extraTypePathImports.addAll(child.extraTypePathImports)
+        operatorImports.addAll(child.operatorImports)
+        hoistedLocalUseImports.addAll(child.hoistedLocalUseImports)
+        memberResolvedCloneCallCount += child.memberResolvedCloneCallCount
+        memberResolvedLenCallCount += child.memberResolvedLenCallCount
+        for ((k, v) in child.memberResolvedCoreExtCounts) {
+            memberResolvedCoreExtCounts[k] = (memberResolvedCoreExtCounts[k] ?: 0) + v
+        }
+        for ((k, pkgs) in child.observedCoreExtTargetPkgs) {
+            observedCoreExtTargetPkgs.getOrPut(k) { hashSetOf() }.addAll(pkgs)
+        }
+        for ((k, v) in child.observedCoreExtCallCounts) {
+            observedCoreExtCallCounts[k] = (observedCoreExtCallCounts[k] ?: 0) + v
+        }
+        unclassifiedCoreExtCalls.addAll(child.unclassifiedCoreExtCalls)
+        for ((k, v) in child.importedSimpleNameToPkg) {
+            if (k !in importedSimpleNameToPkg) importedSimpleNameToPkg[k] = v
+        }
+        for ((k, v) in child.samePackageUseRenames) {
+            if (k !in samePackageUseRenames) samePackageUseRenames[k] = v
+        }
+        usedExperimentalBitwiseOps.addAll(child.usedExperimentalBitwiseOps)
+        usesRustChar = usesRustChar || child.usesRustChar
+        usesSourceOption = usesSourceOption || child.usesSourceOption
+        usesSourceResult = usesSourceResult || child.usesSourceResult
+        usesSourceResultResidual = usesSourceResultResidual || child.usesSourceResultResidual
+        val scopedMemberDecls = child.synthesizedSamDeclarations.values.toList() + memberDecls
+        if (scopedMemberDecls.isNotEmpty()) {
+            val indentedBody =
+                scopedMemberDecls
+                    .joinToString("\n\n")
+                    .lines()
+                    .joinToString("\n") { line -> if (line.isBlank()) "" else "    $line" }
+            pendingHoistedScopeObjects += "private object $scopeName {\n$indentedBody\n}"
+        }
+    }
+
+    private fun emitTopLevelBodyDeclarations(emitTestSuite: Boolean): Triple<MutableList<String>, Set<String>, List<Item>> {
         closeEnumVariantTypeParamArities()
 
         // Partition impl blocks into those belonging to a local type declared in this file
@@ -286,7 +675,6 @@ internal class KotlinJ2KEmitter(
         val localTypeImpls = linkedMapOf<String, MutableList<Item.Impl>>()
         val standaloneItems = mutableListOf<Item>()
 
-        currentOmittedTestIdents = computeTransitivelyOmittedQuickcheckOrRandIdents(file.items, emptySet())
         val sharedModFile = TranslationSession.sharedModuleFile
         if (sharedModFile != null) {
             for (sharedItem in sharedModFile.items) {
@@ -303,14 +691,22 @@ internal class KotlinJ2KEmitter(
                 }
                 continue
             }
-            if (item is Item.Impl && !shouldOmitItemForUnportedQuickcheckOrRand(item)) {
+            if (item is Item.Impl &&
+                (item.isReturnDispatchedInstance() || (emitTestSuite && TranslationSession.partialEmission?.addsMethods(item) == true))
+            ) {
+                standaloneItems += item
+                continue
+            }
+            if (item is Item.Impl) {
                 val ownerType = extractAttachableDirectOwnerTypeName(item)
                 if (ownerType != null && ownerType in inspector.attachableTypeNames) {
                     val ownerGenerics = inspector.attachableGenericsByName[ownerType]
-                    val extraConstrainedInherentInstanceImpl =
+                    val hasExtraImplTraitBounds =
                         item.traitPath == null &&
                             ownerGenerics != null &&
-                            declaresExtraNonImplicitImplTraitBounds(item, ownerGenerics, ::isImplicitStdlibSupertraitPath) &&
+                            declaresExtraNonImplicitImplTraitBounds(item, ownerGenerics, ::isImplicitStdlibSupertraitPath)
+                    val extraConstrainedInherentInstanceImpl =
+                        hasExtraImplTraitBounds &&
                             item.items.all { it !is ImplItem.Fn || it.sig.hasSelfReceiver() }
                     if (!extraConstrainedInherentInstanceImpl) {
                         val (promotedFns, keptItems) =
@@ -320,7 +716,7 @@ internal class KotlinJ2KEmitter(
                                     member is ImplItem.Fn &&
                                         !implItemHasDocOnlyCfg(member) &&
                                         member.sig.hasSelfReceiver() &&
-                                        fnWhereClauseConstrainsOwnerTypeParams(member.sig, ownerTpNames)
+                                        (hasExtraImplTraitBounds || fnWhereClauseConstrainsOwnerTypeParams(member.sig, ownerTpNames))
                                 }
                             } else {
                                 emptyList<ImplItem>() to item.items.toList()
@@ -381,17 +777,10 @@ internal class KotlinJ2KEmitter(
         val pendingTopLevelTestFns = mutableListOf<String>()
         val topLevelTestSignatures = linkedMapOf<String, Int>()
         for (item in standaloneItems) {
-            if (shouldOmitItemForUnportedQuickcheckOrRand(item)) {
-                val omissionComment =
-                    "// Omitted quickcheck/rand property test items pending quickcheck-kotlin / rand-kotlin port (Hermes Kanban card 19971811)."
-                if (renderedItems.lastOrNull() != omissionComment) {
-                    renderedItems += omissionComment
-                }
-                continue
-            }
-            val isTopLevelTestFn = item is Item.Fn && hasTestAttribute(item.attrs)
+            val isTopLevelTestFn = emitTestSuite && item is Item.Fn && hasTestAttribute(item.attrs)
             val targetSignatures = if (isTopLevelTestFn) topLevelTestSignatures else topLevelSignatureCounts
-            val rendered = renderItem(item, indent = "", localTypeImpls = localTypeImpls, scopeSignatures = targetSignatures)
+            val write = { renderItem(item, indent = "", localTypeImpls = localTypeImpls, scopeSignatures = targetSignatures) }
+            val rendered = TranslationSession.partialEmission?.takeIf { emitTestSuite }?.render(item, write) ?: write()
             if (rendered.isNotBlank()) {
                 val trimmed = rendered.trimEnd()
                 if (isTopLevelTestFn && trimmed.lines().any { it.trimStart() == "@kotlin.test.Test" }) {
@@ -412,99 +801,8 @@ internal class KotlinJ2KEmitter(
                         memberDeclarations = pendingTopLevelTestFns,
                     ).render()
         }
-
-        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-        val srcPathNorm = headerContext.portLintSourcePath?.replace('\\', '/')
-        if (headerContext.packageName?.startsWith("$activeCoreNs.ptr.") == true) {
-            if (isRawPtrImplSource(srcPathNorm, standaloneItems, "const_ptr.rs", isMut = false) &&
-                "ConstPtr" !in inspector.declaredTypeNames
-            ) {
-                CoreIntrinsicLowering.registerCoreImport(this, "$activeCoreNs.ptr.ConstPtr")
-            }
-            if (isRawPtrImplSource(srcPathNorm, standaloneItems, "mut_ptr.rs", isMut = true) &&
-                "MutPtr" !in inspector.declaredTypeNames
-            ) {
-                CoreIntrinsicLowering.registerCoreImport(this, "$activeCoreNs.ptr.MutPtr")
-            }
-        }
-
-        renderedItems.addAll(ffiCollector.renderInlineExpectDeclarations())
-
-        val preMacroBodyEmpty =
-            synthesizedSamDeclarations.isEmpty() &&
-                renderedItems.isEmpty() &&
-                ffiCollector.emitCompanionFiles().isEmpty()
-        val standaloneMacros =
-            if (headerContext.isDocExample) {
-                StandaloneMacroEmission(emptyList(), emptySet())
-            } else {
-                val existingNames =
-                    buildSet {
-                        addAll(inspector.declaredTypeNames)
-                        addAll(inspector.declaredConstNames.values)
-                        addAll(indexedTopLevelFnKeys)
-                    }
-                emitStandaloneMacroApproximations(
-                    originalFile = originalFile,
-                    existingBodyItemsEmpty = preMacroBodyEmpty && !headerContext.isModuleRootSource,
-                    includeDocExampleAnnotations = headerContext.isDocExample,
-                    declaredNames = existingNames,
-                    rawAbiMode = headerContext.rawAbiMode,
-                )
-            }
-        renderedItems.addAll(standaloneMacros.declarations)
-        sharedDeclaredTypeNames?.addAll(inspector.declaredTypeNames)
-
-        val allBodyItems =
-            buildList {
-                for (samDecl in synthesizedSamDeclarations.values) {
-                    add(PhantomRawPointerTypeStripper.strip(samDecl))
-                }
-                for (itemDecl in renderedItems) {
-                    add(PhantomRawPointerTypeStripper.strip(itemDecl))
-                }
-            }
-        if (allBodyItems.isEmpty() &&
-            ffiCollector.emitCompanionFiles().isEmpty() &&
-            !headerContext.isDocExample &&
-            !headerContext.isModuleRootSource &&
-            !headerContext.isBatchCrateOutput
-        ) {
-            val unemittedItems = describeUnemittedSubstantiveItems(originalFile = originalFile, expandedFile = file)
-            if (unemittedItems.isNotEmpty()) {
-                throw IllegalArgumentException(
-                    "Unsupported macro-only Rust source: macro invocations (${unemittedItems.joinToString(", ")}) " +
-                        "have no standalone Kotlin item translation",
-                )
-            }
-        }
-
-        val bodyTokens = KotlinCodeTokenIndex(allBodyItems.joinToString("\n\n"))
-        val needsUnsignedArrayOptIn = UNSIGNED_ARRAY_IDENTS.any(bodyTokens::hasIdent)
-        val importLines =
-            KotlinFileImportSynthesizer(this).synthesizeImports(
-                activeCoreNs = activeCoreNs,
-                bodyTokens = bodyTokens,
-                standaloneMacrosExtraImports = standaloneMacros.extraImports,
-            )
-        val fileDocLines =
-            collectFileHeaderDocLines(
-                emittedMacroNames = standaloneMacros.emittedMacroNames,
-                hasBodyItems = allBodyItems.isNotEmpty(),
-            )
-        val renderedTrailing =
-            if (!headerContext.isModuleRootSource && sharedDeclaredTypeNames == null && trivia.trailingComments.isNotEmpty()) {
-                renderInlineComments(trivia.trailingComments, indent = "")
-            } else {
-                ""
-            }
-        return KotlinFileDocumentEmitter(headerContext)
-            .emitPortLintHeaderIfPresent()
-            .emitUnsignedOptInIfNeeded(needsUnsignedArrayOptIn)
-            .emitPackageHeaderIfPresent()
-            .emitImportBlock(importLines)
-            .emitFileDocComments(fileDocLines)
-            .emitBodyItemsAndTrailingComments(allBodyItems, renderedTrailing)
+        if (readsBackByValue) renderedItems += renderReadBackByValue()
+        return Triple(renderedItems, indexedTopLevelFnKeys, standaloneItems)
     }
 
     private fun closeEnumVariantTypeParamArities() {
@@ -565,7 +863,12 @@ internal class KotlinJ2KEmitter(
                 if (targetType.isEmpty() || targetType == assocName) continue
                 val candidateParams = assocDecl.generics.kotlinTypeParamNames().distinct()
                 val strippedTarget = targetType.trim().removeSuffix("?")
-                if (strippedTarget in candidateParams || strippedTarget in activeTypeParamNames) continue
+                val projectsTypeParam =
+                    '.' in strippedTarget &&
+                        strippedTarget.substringBefore('.').trim().let { head ->
+                            head in candidateParams || head in activeTypeParamNames
+                        }
+                if (strippedTarget in candidateParams || strippedTarget in activeTypeParamNames || projectsTypeParam) continue
                 inspector.declaredTypeNames += assocName
                 val targetIds = KotlinTokenWalker(targetType).collectFilteredIdentifiers()
                 val usedParams = candidateParams.filter { it in targetIds }
@@ -808,7 +1111,7 @@ private object ImplAndModItemEmissionRule : RustItemEmissionRule() {
     override fun tryEmit(item: Item, ctx: ItemEmissionContext): String? =
         when (item) {
             is Item.Impl -> ctx.emitter.renderStandaloneItemImpl(item, ctx.indent, ctx.scopeSignatures, isLocalItem = ctx.isLocalItem)
-            is Item.Mod -> ctx.emitter.renderItemMod(item, ctx.indent, ctx.scopeSignatures, isLocalItem = ctx.isLocalItem)
+            is Item.Mod -> ctx.emitter.renderItemMod(item, ctx.indent, ctx.scopeSignatures, ctx.isLocalItem, ctx.localTypeImpls)
             else -> null
         }
 }
@@ -1003,8 +1306,13 @@ private class KotlinFileImportSynthesizer(
         bodyTokens: KotlinCodeTokenIndex,
         standaloneMacrosExtraImports: Set<String>,
     ): List<String> {
+        val loweredDispatcherImports = emitter.loweredDispatcherImports()
+        val writtenUses =
+            TranslationSession.partialEmission?.usesWithin(emitter.file.items)
+                ?: TranslationSession.sharedModuleFile?.let { emitter.file.items.flatMapTo(hashSetOf(), ::usesIn) }
         val useImportLines =
             inspector.allUseItems
+                .filterNot { it in loweredDispatcherImports || (writtenUses != null && it in inspector.blockLocalUseItems && it !in writtenUses) }
                 .flatMap { useItem ->
                     val renderedLines = emitter.renderItemUse(useItem, indent = "", bodyTokensForPubUseFilter = bodyTokens).lines()
                     if (useItem in inspector.blockLocalUseItems) {
@@ -1049,31 +1357,69 @@ private class KotlinFileImportSynthesizer(
             }
         }
         if (emitter.usesSourceResult && emitter.usesTaggedCoreResult() && !emitter.hasDeclaredResultEnum()) {
-            extraImports +=
-                if (emitter.hasConflictingResultBinding()) {
-                    "import $activeCoreNs.result.Result as RustResult"
-                } else {
-                    "import $activeCoreNs.result.Result"
-                }
+            val conflict = emitter.hasConflictingResultBinding()
+            val resIdent = if (conflict) "RustResult" else "Result"
+            if (bodyTokens.hasIdent(resIdent)) {
+                extraImports +=
+                    if (conflict) {
+                        "import $activeCoreNs.result.Result as RustResult"
+                    } else {
+                        "import $activeCoreNs.result.Result"
+                    }
+            }
         }
         val combinedExtraTypeImports = linkedSetOf<String>()
+        TranslationSession.partialEmission?.let { combinedExtraTypeImports.addAll(it.imports()) }
         combinedExtraTypeImports.addAll(emitter.extraTypePathImports)
+        for (ext in TranslationSession.returnDispatchedTraits.extensions()) {
+            val name = rustFunctionIdentToKotlin(ext.method)
+            val observedReceivers = emitter.calledReturnDispatchedReceivers[name] ?: continue
+            val receiverMatches = "*" in observedReceivers || ext.receiverType == null || ext.receiverType in observedReceivers
+            if (!receiverMatches) continue
+            val declaringPackage = (listOfNotNull(headerContext.projectNamespace) + ext.module.map(::rustModuleIdentToKotlin)).joinToString(".")
+            if (declaringPackage != headerContext.packageName && bodyTokens.hasMemberCall(name)) {
+                emitter.overloadableExtensionImports += "import $declaringPackage.$name"
+                combinedExtraTypeImports += "import $declaringPackage.$name"
+            }
+        }
+        val indexing = "import $activeCoreNs.slice.get"
+        if (indexing in emitter.operatorImports && bodyTokens.hasIndexedWrite) {
+            emitter.operatorImports += "import $activeCoreNs.slice.set"
+            combinedExtraTypeImports += "import $activeCoreNs.slice.set"
+        }
         for (macroImp in standaloneMacrosExtraImports) {
             combinedExtraTypeImports += if (macroImp.startsWith("import ")) macroImp else "import $macroImp"
         }
 
         val usesExternalCore = !headerContext.isDocExample
         val stdlibOverloadExtImports = hashSetOf<String>()
+        stdlibOverloadExtImports.addAll(emitter.overloadableExtensionImports)
+        stdlibOverloadExtImports.addAll(emitter.operatorImports)
         for (imp in combinedExtraTypeImports) {
             if (isCoreOverloadableImport(imp, activeCoreNs)) {
                 stdlibOverloadExtImports += imp
             }
         }
         for ((symSimple, symPkg) in buildAutoCoreSymbols(activeCoreNs, usesExternalCore)) {
+            if (headerContext.scalarChar &&
+                symPkg == "$activeCoreNs.char.methods" &&
+                (
+                    (symSimple in setOf("lenUtf8", "encodeUtf8") && !bodyTokens.hasUnqualifiedIdent("Char")) ||
+                        (
+                            symSimple == "isAscii" &&
+                                !bodyTokens.hasUnqualifiedIdent("Char") &&
+                                !bodyTokens.hasUnqualifiedIdent("UByte") &&
+                                !bodyTokens.hasUnqualifiedIdent("String")
+                        )
+                )
+            ) {
+                continue
+            }
             val isMemGet = symPkg == "$activeCoreNs.mem" && symSimple == "get"
             val isCharExtensionMethod =
                 symPkg == "$activeCoreNs.char.methods" ||
-                    (symPkg == "$activeCoreNs.char" && (symSimple == "rustChars" || symSimple == "rustCharIndices"))
+                    (symPkg == "$activeCoreNs.str" && symSimple == "rustChars") ||
+                    (symPkg == "$activeCoreNs.char" && symSimple == "rustCharIndices")
             val usedInBody =
                 when {
                     isMemGet -> bodyTokens.hasIdent(symSimple)
@@ -1081,9 +1427,9 @@ private class KotlinFileImportSynthesizer(
                     symSimple.firstOrNull()?.isLowerCase() == true -> bodyTokens.hasUnqualifiedCall(symSimple)
                     else -> bodyTokens.hasUnqualifiedIdent(symSimple)
                 }
-            if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet) && usedInBody) {
+            if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet || isCharExtensionMethod) && usedInBody) {
                 val imp = "import $symPkg.$symSimple"
-                if (isMemGet) stdlibOverloadExtImports += imp
+                if (isMemGet || isCharExtensionMethod) stdlibOverloadExtImports += imp
                 combinedExtraTypeImports += imp
             }
         }
@@ -1103,8 +1449,74 @@ private class KotlinFileImportSynthesizer(
             combinedExtraTypeImports += "import $activeCoreNs.char.RustChar"
         }
         if (usesExternalCore && !headerContext.rawAbiMode) {
-            for ((extName, extPkg) in buildCoreExtensionSymbols(activeCoreNs, bodyTokens)) {
-                if (canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone") &&
+            val hasAtomicOrderingImport =
+                bodyTokens.hasIdent("Ordering") &&
+                    (
+                        emitter.importedSimpleNameToPkg["Ordering"] == "$activeCoreNs.sync.atomic" ||
+                            extraImports.any { it.startsWith("import $activeCoreNs.sync.atomic.") } ||
+                            combinedExtraTypeImports.any { it.startsWith("import $activeCoreNs.sync.atomic.") }
+                    )
+            val explicitlyRegisteredCoreExtNames =
+                (extraImports + combinedExtraTypeImports)
+                    .mapNotNull { line ->
+                        if (isCoreOverloadableImport(line, activeCoreNs)) {
+                            line.removePrefix("import ").trim().substringAfterLast('.')
+                        } else {
+                            null
+                        }
+                    }.toSet()
+            for ((extName, extPkg) in buildCoreExtensionSymbols(activeCoreNs, bodyTokens, hasAtomicOrderingImport)) {
+                if (extName in explicitlyRegisteredCoreExtNames) continue
+                val memberResolvedCount = emitter.memberResolvedCoreExtCounts[extName] ?: 0
+                val targetPkgCallCount = emitter.observedCoreExtCallCounts[extName] ?: 0
+                val targetPkgs = emitter.observedCoreExtTargetPkgs[extName].orEmpty()
+                val fullyClassified =
+                    extName in TRACKED_CORE_EXT_METHODS &&
+                        extName !in emitter.unclassifiedCoreExtCalls &&
+                        (memberResolvedCount + targetPkgCallCount) >= bodyTokens.memberCallCount(extName)
+                if (fullyClassified) {
+                    if (extPkg in targetPkgs && canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone")) {
+                        val imp = "import $extPkg.$extName"
+                        stdlibOverloadExtImports += imp
+                        combinedExtraTypeImports += imp
+                    }
+                    continue
+                }
+                val isOnlyThisFmtCall =
+                    extName == "fmt" &&
+                        extPkg == "$activeCoreNs.fmt" &&
+                        !bodyTokens.hasNonThisMemberCall("fmt")
+                val isOnlyLocalMemberCloneCall =
+                    extName == "clone" &&
+                        extPkg == "$activeCoreNs.clone" &&
+                        emitter.memberResolvedCloneCallCount > 0 &&
+                        emitter.memberResolvedCloneCallCount == bodyTokens.memberCallCount("clone")
+                val isOnlyLocalMemberLenCall =
+                    extName == "len" &&
+                        extPkg in
+                        setOf(
+                            "$activeCoreNs.slice",
+                            "$activeCoreNs.str",
+                            "$activeCoreNs.ptr.constptr",
+                            "$activeCoreNs.ptr.mutptr",
+                        ) &&
+                        emitter.memberResolvedLenCallCount > 0 &&
+                        emitter.memberResolvedLenCallCount == bodyTokens.memberCallCount("len")
+                val isOnlyLocalMemberConversionCall =
+                    (
+                        (extPkg == activeCoreNs && extName in setOf("toUsize", "toIsize")) ||
+                            (extPkg == "$activeCoreNs.ffi.primitives" && extName in C_CONVERSIONS)
+                    ) &&
+                        extName !in emitter.extensionResolvedConversionMethods &&
+                        bodyTokens.allZeroArgMemberCallsMatch(
+                            extName,
+                            emitter.memberResolvedConversionCalls[extName].orEmpty(),
+                        )
+                if (!isOnlyThisFmtCall &&
+                    !isOnlyLocalMemberCloneCall &&
+                    !isOnlyLocalMemberLenCall &&
+                    !isOnlyLocalMemberConversionCall &&
+                    canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone") &&
                     bodyTokens.hasMemberCall(extName)
                 ) {
                     val imp = "import $extPkg.$extName"
@@ -1118,14 +1530,45 @@ private class KotlinFileImportSynthesizer(
 
         extraImports.addAll(
             combinedExtraTypeImports.filter { imp ->
-                shouldRetainSynthesizedImport(imp, bodyTokens)
+                imp in emitter.operatorImports || shouldRetainSynthesizedImport(imp, bodyTokens)
             },
         )
         synthesizeSpecialFallbackImports(extraImports, bodyTokens)
 
+        val rawUseImports =
+            (useImportLines + emitter.hoistedLocalUseImports)
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+                .distinct()
+        val usedUseImportLines =
+            if (headerContext.isBatchCrateOutput) {
+                rawUseImports.filter { line ->
+                    if (line.endsWith(".*") || line in emitter.operatorImports) return@filter true
+                    val afterImport = line.removePrefix("import ").trim()
+                    val impPath = afterImport.substringBefore(" as ").trim()
+                    val boundName =
+                        if (" as " in afterImport) {
+                            afterImport.substringAfterLast(" as ").trim()
+                        } else {
+                            impPath.substringAfterLast('.').trim()
+                        }
+                    if (boundName in KOTLIN_IMPLICIT_OPERATOR_NAMES) return@filter true
+                    val isPascalTypeIdent = boundName.firstOrNull()?.isUpperCase() == true && boundName.any { it.isLowerCase() }
+                    if (isPascalTypeIdent) {
+                        val camelMember = boundName.replaceFirstChar { it.lowercaseChar() }
+                        bodyTokens.hasUnqualifiedIdent(boundName) || bodyTokens.hasMemberCall(camelMember)
+                    } else {
+                        bodyTokens.hasIdent(boundName)
+                    }
+                }
+            } else {
+                rawUseImports
+            }
+
         val seenImportedSimpleNames = hashSetOf<String>()
+        val primitiveImports = shadowedPrimitivesOf(emitter.file).filter(bodyTokens::hasUnqualifiedIdent).map { "import $activeCoreNs.$it" }
         val importLines =
-            (useImportLines + extraImports)
+            (primitiveImports + usedUseImportLines + extraImports)
                 .map(String::trim)
                 .filter(String::isNotEmpty)
                 .distinct()
@@ -1150,8 +1593,15 @@ private class KotlinFileImportSynthesizer(
                             }
                         seenImportedSimpleNames.add(boundName) || line in stdlibOverloadExtImports
                     }
+                }.filter { line ->
+                    val trimmed = line.removePrefix("import ").trim()
+                    when (trimmed) {
+                        "$activeCoreNs.mem.asPtr", "$activeCoreNs.slice.asPtr" -> bodyTokens.hasIdent("asPtr")
+                        "$activeCoreNs.mem.asMutPtr", "$activeCoreNs.slice.asMutPtr" -> bodyTokens.hasIdent("asMutPtr")
+                        else -> true
+                    }
                 }.let { filtered ->
-                    if (headerContext.isBatchCrateOutput || TranslationSession.finalStructs) {
+                    if (headerContext.isBatchCrateOutput || headerContext.testClassName != null || TranslationSession.finalStructs) {
                         sortImportsForKtlint(filtered)
                     } else {
                         filtered.sorted()
@@ -1166,12 +1616,30 @@ private class KotlinFileImportSynthesizer(
         symSimple: String,
         symPkg: String,
         allowDeclaredTopFn: Boolean = false,
-    ): Boolean =
-        headerContext.packageName != symPkg &&
-            symSimple !in inspector.declaredTypeNames &&
-            symSimple !in inspector.declaredConstNames.values &&
-            symSimple !in emitter.importedSimpleNameToPkg &&
-            (allowDeclaredTopFn || !emitter.isDeclaredTopLevelFnKotlinName(symSimple))
+    ): Boolean {
+        if (headerContext.packageName == symPkg ||
+            symSimple in inspector.declaredTypeNames ||
+            symSimple in inspector.declaredConstNames.values ||
+            symSimple in emitter.importedSimpleNameToPkg ||
+            (!allowDeclaredTopFn && emitter.isDeclaredTopLevelFnKotlinName(symSimple))
+        ) {
+            return false
+        }
+        val boundPkg =
+            emitter.scopeBuilder
+                .resolveModuleBinding(symSimple)
+                ?.takeIf { !it.isModuleImport }
+                ?.importedPath
+                ?.substringBeforeLast('.', missingDelimiterValue = "")
+        if (!boundPkg.isNullOrEmpty() && boundPkg != symPkg) return false
+        val currentPkg = headerContext.packageName
+        if (currentPkg != null) {
+            val currentSubpkg = emitter.currentSubpackageString()
+            if (currentSubpkg in headerContext.crateSymbolSubpackages[symSimple].orEmpty()) return false
+            if (headerContext.externalCrateSymbolPackages.values.any { currentPkg in it[symSimple].orEmpty() }) return false
+        }
+        return true
+    }
 
     private fun buildAutoCoreSymbols(
         activeCoreNs: String,
@@ -1221,7 +1689,7 @@ private class KotlinFileImportSynthesizer(
                 if (canSynthesizeSymbolImport(variantName, ownerPkg) &&
                     variantName !in inspector.enumVariantSimpleNames &&
                     variantName !in inspector.importedEnumVariantSimpleNames &&
-                    bodyTokens.hasIdent(variantName)
+                    bodyTokens.hasUnqualifiedIdent(variantName)
                 ) {
                     combinedExtraTypeImports += "import $variantOwner.$variantName"
                 }
@@ -1232,19 +1700,22 @@ private class KotlinFileImportSynthesizer(
     private fun buildCoreExtensionSymbols(
         activeCoreNs: String,
         bodyTokens: KotlinCodeTokenIndex,
+        hasAtomicOrderingImport: Boolean = false,
     ): List<Pair<String, String>> =
         buildList {
             for (route in activeRules().coreImportRoutes("coreExtensionImportRoutes")) {
                 val active =
                     when (route.condition) {
                         "always" -> true
-                        "atomicIdent" -> bodyTokens.hasAtomicTypeIdent
+                        "atomicIdent" -> bodyTokens.hasAtomicTypeIdent || hasAtomicOrderingImport
                         "mutPtrIdent" ->
                             bodyTokens.hasIdent("MutPtr") ||
                                 bodyTokens.hasIdent("asMutPtr") ||
                                 bodyTokens.hasIdent("nullMut")
                         "constPtrIdent" -> bodyTokens.hasIdent("ConstPtr") || bodyTokens.hasIdent("asPtr")
                         "asciiCharIdent" -> bodyTokens.hasIdent("AsciiChar")
+                        "formatterIdent" -> bodyTokens.hasIdent("StringBuilder") || bodyTokens.hasIdent("Formatter")
+                        "stringBuilderFormatter" -> emitter.declaredCoreFmtFormatterPath() == null
                         else -> false
                     }
                 if (active) {
@@ -1281,7 +1752,19 @@ private class KotlinFileImportSynthesizer(
                 }
             }
             val camelFn = symSimple.replaceFirstChar { it.lowercaseChar() }
-            if (!canSynthesizeSymbolImport(camelFn, symPkg) || !bodyTokens.hasMemberCall(camelFn)) {
+            if (camelFn == "flatMap" && symPkg.endsWith(".iter.adapters.flatten")) {
+                continue
+            }
+            if (!canSynthesizeSymbolImport(camelFn, symPkg) || !bodyTokens.hasNonThisMemberCall(camelFn)) {
+                continue
+            }
+            val memberCount = emitter.memberResolvedCoreExtCounts[camelFn] ?: 0
+            val targetCount = emitter.observedCoreExtCallCounts[camelFn] ?: 0
+            if (camelFn in TRACKED_CORE_EXT_METHODS &&
+                camelFn !in emitter.unclassifiedCoreExtCalls &&
+                symPkg !in emitter.observedCoreExtTargetPkgs[camelFn].orEmpty() &&
+                (memberCount + targetCount) >= bodyTokens.memberCallCount(camelFn)
+            ) {
                 continue
             }
             val relSub =
@@ -1308,7 +1791,9 @@ private class KotlinFileImportSynthesizer(
         val rawSimple = impPath.substringAfterLast('.')
         val boundSimple = if (" as " in afterImport) afterImport.substringAfter(" as ").trim() else rawSimple
         val targetPkg = impPath.substringBeforeLast('.', missingDelimiterValue = "")
-        val isSingleUpperTypeParam = boundSimple.length == 1 && boundSimple[0] in 'A'..'Z'
+        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val isSingleUpperTypeParam =
+            boundSimple.length == 1 && boundSimple[0] in 'A'..'Z' && emitter.importedSimpleNameToPkg[boundSimple] != targetPkg
         val isEnumVariantShadowed =
             (boundSimple in inspector.enumVariantSimpleNames || boundSimple in inspector.importedEnumVariantSimpleNames) &&
                 !impPath.endsWith(".Result.$rawSimple") &&
@@ -1317,29 +1802,31 @@ private class KotlinFileImportSynthesizer(
                 impPath != "Option.$rawSimple"
         val isCoreMemGetOperator =
             boundSimple == "get" &&
-                targetPkg == "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.mem"
+                targetPkg == "$activeCoreNs.mem"
+        val isPascalTypeIdent =
+            boundSimple.firstOrNull()?.isUpperCase() == true && boundSimple.any { it.isLowerCase() }
+        val usedInBody =
+            when {
+                isCoreMemGetOperator || boundSimple in KOTLIN_IMPLICIT_OPERATOR_NAMES -> true
+                isPascalTypeIdent -> bodyTokens.hasUnqualifiedIdent(boundSimple)
+                boundSimple in TRACKED_CORE_EXT_METHODS || isCoreOverloadableImport(imp, activeCoreNs) ->
+                    bodyTokens.hasMemberCall(boundSimple) || bodyTokens.hasUnqualifiedCall(boundSimple)
+                else -> bodyTokens.hasIdent(boundSimple)
+            }
         return targetPkg != headerContext.packageName &&
             boundSimple !in inspector.declaredTypeNames &&
             !isSingleUpperTypeParam &&
             !isEnumVariantShadowed &&
-            (bodyTokens.hasIdent(boundSimple) || isCoreMemGetOperator)
+            usedInBody
     }
 
     private fun synthesizeSpecialFallbackImports(
         extraImports: MutableList<String>,
         bodyTokens: KotlinCodeTokenIndex,
     ) {
-        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-        if (!headerContext.rawAbiMode &&
-            emitter.importedSimpleNameToPkg["NonZero"] == "$activeCoreNs.num.nonzero" &&
-            canSynthesizeSymbolImport("compareTo", "$activeCoreNs.num.nonzero")
-        ) {
-            extraImports += "import $activeCoreNs.num.nonzero.compareTo"
-        }
         val projNs = headerContext.projectNamespace.nonBlankNormalizedNs()
         val libcNs = FfiInteropCollector.resolveLibcNamespace(headerContext)
-        if (libcNs != null &&
-            headerContext.packageName != libcNs &&
+        if (headerContext.packageName != libcNs &&
             projNs == libcNs &&
             headerContext.crateSymbolSubpackages.isNotEmpty() &&
             "CEnumRepr" !in inspector.declaredTypeNames &&
@@ -1378,7 +1865,37 @@ private class KotlinFileImportSynthesizer(
 
     private companion object {
         val OVERLOADABLE_CORE_SUBPKGS =
-            setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
+            setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone", "hash")
+
+        val TRACKED_CORE_EXT_METHODS =
+            setOf("clone", "len", "peekable", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
+
+        val KOTLIN_IMPLICIT_OPERATOR_NAMES =
+            setOf(
+                "get",
+                "set",
+                "plus",
+                "minus",
+                "times",
+                "div",
+                "rem",
+                "unaryPlus",
+                "unaryMinus",
+                "not",
+                "inc",
+                "dec",
+                "invoke",
+                "iterator",
+                "next",
+                "hasNext",
+                "contains",
+                "rangeTo",
+                "rangeUntil",
+                "compareTo",
+                "getValue",
+                "setValue",
+                "provideDelegate",
+            ) + (1..20).map { "component$it" }
     }
 }
 
@@ -1480,7 +1997,25 @@ private class BlanketImplAndOwnerMatcher(
                 emitter.isImplicitStdlibSupertraitPath(path) &&
                     !(isDeclaredTraitInterface && path.lastKotlinTypeName() in setOf("Default", "Hasher"))
             }
-        if (hasExtraBounds) {
+        val hasNonNominalImplBound =
+            impl.traitPath != null &&
+                (
+                    impl.generics.params
+                        .toList()
+                        .filterIsInstance<GenericParam.TypeParam>()
+                        .flatMap { it.bounds.toList() } +
+                        impl.generics.whereClause
+                            ?.predicates
+                            ?.toList()
+                            .orEmpty()
+                            .filterIsInstance<WherePredicate.TypePredicate>()
+                            .flatMap { it.bounds.toList() }
+                ).any { bound ->
+                    bound is TypeParamBound.Trait &&
+                        bound.maybe == null &&
+                        bound.path.lastKotlinTypeName()?.let(emitter::isNonNominalOnlyTrait) == true
+                }
+        if (hasExtraBounds || hasNonNominalImplBound) {
             if (impl.traitPath != null) return null
             val activeImplItems = impl.items.filterNot(::implItemHasDocOnlyCfg)
             if (activeImplItems.none { it is ImplItem.Const } &&
@@ -1583,13 +2118,33 @@ private class BlanketImplAndOwnerMatcher(
         }
 }
 
+private fun Item.initializedName(): String? =
+    when (this) {
+        is Item.Const -> ident.cleanIdent()
+        is Item.Static -> ident.cleanIdent()
+        else -> null
+    }
+
+private fun Item.initializer(): Expr? =
+    when (this) {
+        is Item.Const -> expr
+        is Item.Static -> expr
+        else -> null
+    }
+
+private fun Item.isCheck(): Boolean = this is Item.Const && (ty as? SynType.Tuple)?.elems?.isEmpty() == true
+
+/**
+ * [items] with the constants and statics in the order their initializers need: Rust lets one name another that is
+ * declared after it, where a Kotlin property would be read before it is set.
+ */
 internal fun topologicallySortConstItems(items: List<Item>): List<Item> {
     val constIndices = mutableListOf<Int>()
-    val constItems = mutableListOf<Item.Const>()
+    val constItems = mutableListOf<Item>()
     val indexByRawName = linkedMapOf<String, Int>()
     for ((idx, item) in items.withIndex()) {
-        if (item is Item.Const) {
-            val raw = item.ident.cleanIdent()
+        val raw = item.initializedName()
+        if (raw != null) {
             if (raw != "_" && raw !in indexByRawName) {
                 val cIdx = constItems.size
                 constIndices += idx
@@ -1620,22 +2175,26 @@ internal fun topologicallySortConstItems(items: List<Item>): List<Item> {
                 }
 
                 override fun visitPath(p: Path) {
-                    p.lastCleanIdent()?.let { raw ->
-                        val depIdx =
-                            indexByRawName[raw]
-                                ?: indexByRawName[KotlinNamingPolicy.Default.toConstIdentifier(raw)]
-                        if (depIdx != null && depIdx != cIdx) {
-                            deps[cIdx] += depIdx
-                        }
-                    }
+                    p.lastCleanIdent()?.let(::addDependency)
                     super.visitPath(p)
                 }
+
+                /** `assert!(A == B)` reads the constants that its tokens name. */
+                override fun visitMacro(m: Macro) {
+                    indexByRawName.keys.filter { m.tokens.hasAnyIdent(setOf(it)) }.forEach(::addDependency)
+                    super.visitMacro(m)
+                }
+
+                private fun addDependency(raw: String) {
+                    val depIdx = indexByRawName[raw] ?: indexByRawName[KotlinNamingPolicy.Default.toConstIdentifier(raw)]
+                    if (depIdx != null && depIdx != cIdx) deps[cIdx] += depIdx
+                }
             }
-        collector.visitExpr(cItem.expr)
+        cItem.initializer()?.let(collector::visitExpr)
     }
 
     val state = IntArray(constItems.size)
-    val orderedConsts = ArrayList<Item.Const>(constItems.size)
+    val orderedConsts = ArrayList<Item>(constItems.size)
     fun dfs(u: Int) {
         state[u] = 1
         for (v in deps[u]) {
@@ -1650,6 +2209,8 @@ internal fun topologicallySortConstItems(items: List<Item>): List<Item> {
     for (i in constItems.indices) {
         if (state[i] == 0) dfs(i)
     }
+    // What a check reads can be in a file that reads the constants of this one.
+    orderedConsts.sortBy { it.isCheck() }
 
     val result = items.toMutableList()
     for ((slotIdx, targetPos) in constIndices.withIndex()) {

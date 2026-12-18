@@ -51,39 +51,76 @@ stdlibGenericTypeRules:
     imports: ["{coreNs}.cell.once.OnceCell"]
     replace: "OnceCell<{0}>"
 
-  # Stdlib containers, smart pointers, cows, and integer ranges.
+  # Stdlib containers, smart pointers, and cows.
   - match: "Vec"
-    minArity: 1
+    arity: 1
     unlessDeclared: true
-    replace: "List<{0}>"
+    imports: ["{allocNs}.vec.Vec", "{allocNs}.alloc.Global"]
+    replace: "Vec<{0}, Global>"
+
+  - match: "Vec"
+    minArity: 2
+    unlessDeclared: true
+    imports: ["{allocNs}.vec.Vec"]
+    replace: "Vec<{args}>"
 
   - match: "Cow"
     minArity: 1
     unlessDeclared: true
     replace: "{last}"
 
-  - match: "Range RangeInclusive"
+  - match: "Box"
     arity: 1
-    arg0Equals: "Int"
     unlessDeclared: true
-    replace: "IntRange"
+    replace: "{0}"
 
-  - match: "Box Rc Arc NoDrop ManuallyDrop"
+  - match: "Box"
+    minArity: 2
+    unlessDeclared: true
+    imports: ["{allocNs}.boxed.Box"]
+    replace: "Box<{args}>"
+
+  - match: "Rc Arc NoDrop"
     minArity: 1
     unlessDeclared: true
     replace: "{0}"
 
-  - match: "Retained Allocated ProtocolObject"
+  - match: "Retained"
     minArity: 1
     unlessDeclaredInCrate: true
-    replace: "{0}"
+    imports: ["io.github.kotlinmania.objc2.rc.retained.Retained"]
+    replace: "Retained<{0}>"
 
-  - match: "HashMap BTreeMap"
+  - match: "Allocated"
+    minArity: 1
+    unlessDeclaredInCrate: true
+    imports: ["io.github.kotlinmania.objc2.rc.allocatedpartialinit.Allocated"]
+    replace: "Allocated<{0}>"
+
+  - match: "ProtocolObject"
+    minArity: 1
+    unlessDeclaredInCrate: true
+    imports: ["io.github.kotlinmania.objc2.runtime.protocolobject.ProtocolObject"]
+    replace: "ProtocolObject<{0}>"
+
+  - match: "BTreeMap"
+    minArity: 2
+    unlessDeclaredInCrate: true
+    imports: ["io.github.kotlinmania.btree.BTreeMap"]
+    replace: "BTreeMap<{0}, {1}>"
+
+  - match: "BTreeSet"
+    minArity: 1
+    unlessDeclaredInCrate: true
+    imports: ["io.github.kotlinmania.btree.BTreeSet"]
+    replace: "BTreeSet<{0}>"
+
+  - match: "HashMap"
     minArity: 2
     unlessDeclared: true
     replace: "MutableMap<{0}, {1}>"
 
-  - match: "HashSet BTreeSet"
+  - match: "HashSet"
     minArity: 1
     unlessDeclared: true
     replace: "MutableSet<{0}>"
@@ -94,48 +131,17 @@ builtinScalarTypes:
   i16: Short
   i32: Int
   i64: Long
-  isize: Int
+  isize: Isize
   u8: UByte
   u16: UShort
   u32: UInt
   u64: ULong
-  usize: Int
+  usize: Usize
   f64: Double
   bool: Boolean
   str: String
   char: Char
   AnyObject: Any
-
-# Self-contained `libc::<ty>` scalar typedefs when no external `libc` crate namespace is bound.
-libcSelfContainedPtrWidth64Types:
-  - value: "ULong"
-    keys: "size_t usize uintptr_t"
-  - value: "Long"
-    keys: "ssize_t isize intptr_t ptrdiff_t"
-
-libcSelfContainedPtrWidth32Types:
-  - value: "UInt"
-    keys: "size_t usize uintptr_t"
-  - value: "Int"
-    keys: "ssize_t isize intptr_t ptrdiff_t"
-
-libcSelfContainedFixedScalarTypes:
-  - value: "Byte"
-    keys: "int8_t"
-  - value: "UByte"
-    keys: "uint8_t"
-  - value: "Short"
-    keys: "int16_t"
-  - value: "UShort"
-    keys: "uint16_t"
-  - value: "Int"
-    keys: "int32_t pid_t clockid_t wchar_t"
-  - value: "UInt"
-    keys: "uint32_t uid_t gid_t socklen_t useconds_t mode_t"
-  - value: "Long"
-    keys: "int64_t off_t time_t suseconds_t"
-  - value: "ULong"
-    keys: "uint64_t dev_t ino_t rlim_t"
 
 # ==============================================================================
 # Primitive Layout Constants & Numeric Operation Catalog (`PrimitiveNumericOpCatalog`)
@@ -143,22 +149,39 @@ libcSelfContainedFixedScalarTypes:
 
 primitiveLayoutsByKtType:
   Boolean: BOOL
+  kotlin.Boolean: BOOL
   Byte: I8
+  kotlin.Byte: I8
   UByte: U8
+  kotlin.UByte: U8
   CVoid: U8
   Short: I16
+  kotlin.Short: I16
   UShort: U16
+  kotlin.UShort: U16
   Int: I32
+  kotlin.Int: I32
   UInt: U32
+  kotlin.UInt: U32
   Long: I64
+  kotlin.Long: I64
   ULong: U64
+  kotlin.ULong: U64
+  I128: I128
+  U128: U128
+  Isize: ISIZE
+  Usize: USIZE
   Float: F32
   kotlin.Float: F32
   Double: F64
+  kotlin.Double: F64
   F16: F16_LAYOUT
   F128: F128_LAYOUT
   Char: CHAR
+  kotlin.Char: CHAR
+  RustChar: RUST_CHAR
   Unit: UNIT
+  kotlin.Unit: UNIT
 
 integerBitCountMethods:
   count_ones: countOnes
@@ -337,7 +360,7 @@ methodCallPatternRules:
     noTurbofish: true
     unlessSelfRecursive: "{coreNs}.ptr.{ptrSubpkg}#withAddr"
     imports: ["{coreNs}.ptr.{ptrSubpkg}.withAddr"]
-    replace: "{recvAtom}.withAddr({arg0I32})"
+    replace: "{recvAtom}.withAddr({arg0Usize})"
 
   - receiver: rawPtr
     match: "add sub offset wrapping_add wrapping_sub wrapping_offset"
@@ -345,7 +368,7 @@ methodCallPatternRules:
     noTurbofish: true
     unlessSelfRecursive: "{coreNs}.ptr.{ptrSubpkg}#{ktMethod}"
     imports: ["{coreNs}.ptr.{ptrSubpkg}.{ktMethod}"]
-    replace: "{recvAtom}.{ktMethod}({arg0I32}, {pointeeLayout})"
+    replace: "{recvAtom}.{ktMethod}({offset0}, {pointeeLayout})"
 
   - receiver: rawPtr
     match: "byte_add byte_sub byte_offset wrapping_byte_add wrapping_byte_sub wrapping_byte_offset"
@@ -353,7 +376,7 @@ methodCallPatternRules:
     noTurbofish: true
     unlessSelfRecursive: "{coreNs}.ptr.{ptrSubpkg}#{ktMethod}"
     imports: ["{coreNs}.ptr.{ptrSubpkg}.{ktMethod}"]
-    replace: "{recvAtom}.{ktMethod}({arg0I32})"
+    replace: "{recvAtom}.{ktMethod}({offset0})"
 
   - receiver: rawPtr
     match: "read read_unaligned read_volatile"
@@ -377,7 +400,7 @@ methodCallPatternRules:
     noTurbofish: true
     unlessSelfRecursive: "{coreNs}.ptr.{ptrSubpkg}#{ktMethod}"
     imports: ["{coreNs}.ptr.{ptrSubpkg}.{ktMethod}"]
-    replace: "{recvAtom}.{ktMethod}({arg0}, {arg1I32}, {pointeeLayout})"
+    replace: "{recvAtom}.{ktMethod}({arg0}, {arg1Usize}, {pointeeLayout})"
 
   - receiver: rawPtr
     match: "copy_from copy_from_nonoverlapping"
@@ -385,7 +408,7 @@ methodCallPatternRules:
     noTurbofish: true
     unlessSelfRecursive: "{coreNs}.ptr.mutptr#{ktMethod}"
     imports: ["{coreNs}.ptr.mutptr.{ktMethod}"]
-    replace: "{recvAtom}.{ktMethod}({arg0ConstPtr}, {arg1I32}, {pointeeLayout})"
+    replace: "{recvAtom}.{ktMethod}({arg0ConstPtr}, {arg1Usize}, {pointeeLayout})"
 
   - receiver: rawPtr
     match: "write_bytes"
@@ -393,7 +416,7 @@ methodCallPatternRules:
     noTurbofish: true
     unlessSelfRecursive: "{coreNs}.ptr.mutptr#writeBytes"
     imports: ["{coreNs}.ptr.mutptr.writeBytes"]
-    replace: "{recvAtom}.writeBytes({arg0U8}, {arg1I32}, {pointeeLayout})"
+    replace: "{recvAtom}.writeBytes({arg0U8}, {arg1Usize}, {pointeeLayout})"
 
   - receiver: rawPtr
     match: "offset_from offset_from_unsigned"
@@ -418,9 +441,9 @@ methodCallPatternRules:
   - { phase: preArg, match: "cast_mut cast_const", arity: 0, noTurbofish: true, requireRawAbi: true, replace: "{recv}" }
   - { phase: preArg, match: "cast", arity: 0, requireRawAbi: true, replace: "{recv}" }
 
-  - { phase: preArg, receiver: stringLikeOrRefCell, match: "len", arity: 0, noTurbofish: true, replace: "{derefRecv}.length" }
-  - { phase: preArg, receiver: sizedCollectionOrRefCell, match: "len", arity: 0, noTurbofish: true, replace: "{derefRecv}.size" }
-  - { phase: preArg, receiver: arrayElemKind, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size" }
+  - { phase: preArg, receiver: stringLikeOrRefCell, match: "len", arity: 0, noTurbofish: true, replace: "{derefRecv}.length.toUsize()" }
+  - { phase: preArg, receiver: sizedCollectionOrRefCell, match: "len", arity: 0, noTurbofish: true, replace: "{derefRecv}.size.toUsize()" }
+  - { phase: preArg, receiver: arrayElemKind, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size.toUsize()" }
   - { phase: preArg, receiver: refCellGuard, match: "is_empty", arity: 0, noTurbofish: true, replace: "{recvAtom}.value.isEmpty()" }
 
   - phase: preArg
@@ -447,14 +470,15 @@ methodCallPatternRules:
   - { phase: preArg, receiver: fmtOrQueue, match: "pop_front", arity: 0, replace: "{recv}.removeFirstOrNull()" }
   - { phase: preArg, receiver: dequeIter, match: "next", arity: 0, noTurbofish: true, replace: "{recv}.removeFirstOrNull()" }
   - { phase: preArg, receiver: dequeIter, match: "next_back", arity: 0, noTurbofish: true, replace: "{recv}.removeLastOrNull()" }
-  - { phase: preArg, receiver: dequeIter, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size" }
+  - { phase: preArg, receiver: dequeIter, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size.toUsize()" }
   - { phase: preArg, receiver: dequeIter, match: "clone", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
-  - { phase: preArg, receiver: vec, match: "pop", arity: 0, noTurbofish: true, replace: "{recv}.removeLastOrNull()" }
-  - { phase: preArg, receiver: vec, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size" }
+  - { phase: preArg, receiver: vec, match: "drain", arity: 1, noTurbofish: true, argGuard: rangeFullArg0, replace: "{recvAtom}.asSlice().toList().also {{ {recvAtom}.clear() }}" }
+  - { phase: preArg, receiver: vec, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recvAtom}.asSlice())" }
   - { phase: preArg, receiver: listOrIterable, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
-  - { phase: preArg, receiver: vec, match: "clone", arity: 0, noTurbofish: true, replace: "{recv}.toMutableList()" }
-  - { phase: preArg, receiver: vec, match: "last_mut", arity: 0, noTurbofish: true, replace: "{recv}.lastOrNull()" }
-  - { phase: preArg, receiver: vec, match: "first_mut", arity: 0, noTurbofish: true, replace: "{recv}.firstOrNull()" }
+  - { phase: preArg, receiver: vec, match: "last_mut", arity: 0, noTurbofish: true, replace: "{recv}.last()" }
+  - { phase: preArg, receiver: vec, match: "first_mut", arity: 0, noTurbofish: true, replace: "{recv}.first()" }
+  - { phase: preArg, receiver: listOrIterable, match: "first first_mut", arity: 0, noTurbofish: true, replace: "{recv}.firstOrNull()" }
+  - { phase: preArg, receiver: listOrIterable, match: "last last_mut", arity: 0, noTurbofish: true, replace: "{recv}.lastOrNull()" }
   - { phase: preArg, receiver: intoSubstParam, match: "into", arity: 0, noTurbofish: true, replace: "{recv}" }
   - { phase: preArg, receiver: sharedBorrowRecv, match: "into_token_stream", arity: 0, noTurbofish: true, replace: "TokenStream.new().also {{ tokens -> {recvAtom}.toTokens(tokens) }}" }
 
@@ -469,6 +493,8 @@ methodCallPatternRules:
     unlessSelfRecursive: "{coreNs}.str#rustChars"
     imports: ["{coreNs}.str.rustChars"]
     replace: "{recvAtom}.rustChars()"
+  - { receiver: stringOrCharSeq, match: "split_at", arity: 1, noTurbofish: true, replace: "run {{ val s = {recv}; val i = {idx0}; Pair(s.substring(0, i), s.substring(i)) }}" }
+  - { receiver: stringOrCharSeq, match: "bytes", arity: 0, noTurbofish: true, replace: "ArrayDeque({recvAtom}.encodeToByteArray().map {{ it.toUByte() }})" }
 
   - receiver: charOrCharLit
     match: "to_digit"
@@ -488,32 +514,32 @@ methodCallPatternRules:
   - { receiver: charsIter, match: "enumerate", arity: 0, noTurbofish: true, replace: "{recvAtom}.enumerate()" }
 
   - { receiver: fmtBuilder, match: "write_str write_char pad write_fmt", arity: 1, noTurbofish: true, replace: "{recv}.append({arg0})" }
+  - { receiver: fmtBuilder, match: "alternate", arity: 0, noTurbofish: true, replace: "false" }
   - { receiver: appendable, match: "write_str write_char", arity: 1, noTurbofish: true, replace: "{recv}.append({arg0})" }
 
   - { receiver: any, match: "append_all", arity: 1, noTurbofish: true, replace: "for (item in {arg0}) item.toTokens({recv})" }
-  - { receiver: stringOrStrLit, match: "find", arity: 1, noTurbofish: true, argGuard: closureArg0, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}" }
+  - { receiver: stringOrStrLit, match: "find", arity: 1, noTurbofish: true, argGuard: closureArg0, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}?.toUsize()" }
   - { receiver: any, match: "find", arity: 1, noTurbofish: true, argGuard: closureArg0, replace: "{recvAtom}.find({arg0})" }
-  - { receiver: any, match: "find", arity: 1, noTurbofish: true, replace: "{recv}.indexOf({arg0}).takeIf {{ it >= 0 }}" }
-  - { receiver: any, match: "position", arity: 1, noTurbofish: true, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}" }
-  - { receiver: any, match: "rposition", arity: 1, noTurbofish: true, replace: "{recvAtom}.indexOfLast({arg0}).takeIf {{ it >= 0 }}" }
-  - { receiver: any, match: "enumerate", arity: 0, noTurbofish: true, replace: "{recvAtom}.mapIndexed {{ index, item -> Pair(index, item) }}" }
+  - { receiver: stringOrUninferred, match: "find", arity: 1, noTurbofish: true, replace: "{recv}.indexOf({arg0}).takeIf {{ it >= 0 }}?.toUsize()" }
+  - { receiver: any, match: "position", arity: 1, noTurbofish: true, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}?.toUsize()" }
+  - { receiver: any, match: "rposition", arity: 1, noTurbofish: true, replace: "{recvAtom}.indexOfLast({arg0}).takeIf {{ it >= 0 }}?.toUsize()" }
+  - { receiver: any, match: "enumerate", arity: 0, noTurbofish: true, replace: "{recvAtom}.mapIndexed {{ index, item -> Pair(index.toUsize(), item) }}" }
   - { receiver: any, match: "debug_struct", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugStruct", replace: "DebugStruct({recv}, {arg0})" }
   - { receiver: any, match: "debug_tuple", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugTuple", replace: "DebugTuple({recv}, {arg0})" }
-  - { receiver: any, match: "push_back", arity: 1, noTurbofish: true, replace: "{recv}.addLast({arg0})" }
-  - { receiver: vecOrMutableList, match: "extend_from_slice", arity: 1, noTurbofish: true, replace: "{recv}.addAll({arg0})" }
+  - { receiver: fmtOrQueue, match: "push_back", arity: 1, noTurbofish: true, replace: "{recv}.addLast({arg0})" }
+  - { receiver: mutableListOnly, match: "extend_from_slice", arity: 1, noTurbofish: true, replace: "{recv}.addAll({arg0})" }
 
-  - { receiver: vec, match: "push", arity: 1, noTurbofish: true, replace: "{recv}.add({arg0})" }
-  - { receiver: vec, match: "insert", arity: 2, noTurbofish: true, replace: "{recv}.add({arg0}, {arg1})" }
-  - { receiver: vec, match: "clone_from", arity: 1, noTurbofish: true, replace: "run {{ {recv}.clear(); {recv}.addAll({arg0}) }}" }
   - { receiver: map, match: "insert", arity: 2, noTurbofish: true, replace: "{recvAtom}.put({arg0}, {arg1})" }
   - { receiver: map, match: "clone", arity: 0, noTurbofish: true, replace: "{recvAtom}.toMutableMap()" }
   - { receiver: map, match: "get get_mut", arity: 1, noTurbofish: true, replace: "{recvAtom}.get({arg0})" }
   - { receiver: set, match: "clone", arity: 0, noTurbofish: true, replace: "{recvAtom}.toMutableSet()" }
-  - { receiver: vec, match: "get get_mut", arity: 1, noTurbofish: true, argGuard: nonRangeArg0, replace: "{recv}.getOrNull({idx0})" }
-  - { receiver: indexedSliceOrArray, match: "get get_mut", arity: 1, noTurbofish: true, argGuard: nonRangeArg0, replace: "{recvAtom}.getOrNull({idx0})" }
+  - { receiver: vec, match: "get get_mut", arity: 1, noTurbofish: true, argGuard: nonRangeArg0, replace: "{recv}.getChecked({arg0Usize})" }
+  - { receiver: indexedSliceOrArray, match: "get get_mut", arity: 1, noTurbofish: true, argGuard: nonRangeArg0, replace: "{recvAtom}.getOrNull({listIndex0})" }
   - { receiver: set, match: "insert", minArity: 1, maxArity: 2, noTurbofish: true, argGuard: setInsertArgs, replace: "{recvAtom}.add({arg0})" }
   - { receiver: nonVecFieldOrNullableLocal, match: "clone_from", arity: 1, noTurbofish: true, replace: "{recv} = {arg0}" }
 
+  - { receiver: stringOrUninferred, match: "strip_prefix", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{recvAtom}.takeIf {{ it.startsWith({charArg0}) }}?.substring(1)" }
+  - { receiver: stringOrUninferred, match: "strip_suffix", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{recvAtom}.takeIf {{ it.endsWith({charArg0}) }}?.dropLast(1)" }
   - { receiver: stringOrUninferred, match: "strip_prefix", arity: 1, noTurbofish: true, replace: "{recvAtom}.takeIf {{ it.startsWith({arg0}) }}?.removePrefix({arg0})" }
   - { receiver: stringOrUninferred, match: "strip_suffix", arity: 1, noTurbofish: true, replace: "{recvAtom}.takeIf {{ it.endsWith({arg0}) }}?.removeSuffix({arg0})" }
   - { receiver: stringSplitRecv, match: "trim_start_matches", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{derefStrRecv}.trimStart({charArg0})" }
@@ -522,6 +548,8 @@ methodCallPatternRules:
   - { receiver: stringSplitRecv, match: "trim_start_matches", arity: 1, noTurbofish: true, argGuard: charPatOrClosureArg0, replace: "{derefStrRecv}.trimStart({cb0})" }
   - { receiver: stringSplitRecv, match: "trim_end_matches", arity: 1, noTurbofish: true, argGuard: charPatOrClosureArg0, replace: "{derefStrRecv}.trimEnd({cb0})" }
   - { receiver: stringSplitRecv, match: "trim_matches", arity: 1, noTurbofish: true, argGuard: charPatOrClosureArg0, replace: "{derefStrRecv}.trim({cb0})" }
+
+  - { receiver: stringSplitRecv, match: "splitn", arity: 2, noTurbofish: true, replace: "{derefStrRecv}.split({arg1}, limit = {count0})" }
 
   - receiver: stringSplitRecv
     match: "split_once"
@@ -555,11 +583,17 @@ methodCallPatternRules:
   - { receiver: stringOrCharSeq, match: "to_uppercase", arity: 0, noTurbofish: true, replace: "{recvAtom}.uppercase()" }
   - { receiver: uninferredRecv, match: "to_lowercase", arity: 0, noTurbofish: true, unlessAnyInstanceMethod: "toLowercase", replace: "{recvAtom}.lowercase()" }
   - { receiver: uninferredRecv, match: "to_uppercase", arity: 0, noTurbofish: true, unlessAnyInstanceMethod: "toUppercase", replace: "{recvAtom}.uppercase()" }
-  - { receiver: listOrByteSlice, match: "to_vec", arity: 0, noTurbofish: true, replace: "{recvAtom}.toMutableList()" }
+  - { receiver: vec, match: "to_vec", arity: 0, noTurbofish: true, replace: "{recvAtom}.clone()" }
+  - receiver: listOrByteSlice
+    match: "to_vec"
+    arity: 0
+    noTurbofish: true
+    imports: ["{allocNs}.vec.Vec"]
+    replace: "Vec.from({recvAtom})"
 
   - { receiver: any, match: "filter_map", arity: 1, noTurbofish: true, unlessAnyInstanceMethod: "filterMap", replace: "{recvAtom}.mapNotNull({cb0})" }
   - { receiver: dequeOrIter, match: "as_slice", arity: 0, noTurbofish: true, replace: "{recvAtom}.toList()" }
-  - { receiver: dequeOrIter, match: "size_hint", arity: 0, noTurbofish: true, replace: "run {{ val n = {recvAtom}.size; Pair(n, n) }}" }
+  - { receiver: dequeOrIter, match: "size_hint", arity: 0, noTurbofish: true, replace: "run {{ val n = {recvAtom}.size.toUsize(); Pair(n, n) }}" }
   - { receiver: dequeOrIter, match: "copied cloned", arity: 0, noTurbofish: true, replace: "{recv}" }
   - { receiver: rustAny, match: "is", arity: 0, requireTypeArgs: true, replace: "{recvAtom}.isType{typeArgs}()" }
   - { receiver: rustAny, match: "downcast_ref", arity: 0, requireTypeArgs: true, replace: "{recvAtom}.downcastRef{typeArgs}()" }
@@ -572,7 +606,7 @@ methodCallPatternRules:
   - { receiver: erasedOption, match: "unwrap", arity: 0, noTurbofish: true, replace: "{recvAtom}!!" }
   - { receiver: erasedOption, match: "expect", arity: 1, noTurbofish: true, replace: "({recv} ?: error({arg0}))" }
   - { receiver: erasedOption, match: "clone cloned copied flatten", arity: 0, noTurbofish: true, replace: "{recv}" }
-  - { receiver: erasedOption, match: "into_iter", arity: 0, noTurbofish: true, replace: "ArrayDeque(listOfNotNull({recv}))" }
+  - { receiver: erasedOption, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque(listOfNotNull({recv}))" }
   - { receiver: erasedOption, match: "map and_then", arity: 1, noTurbofish: true, replace: "{recvAtom}?.let({cb0})" }
   - { receiver: erasedOption, match: "map_or_else", arity: 2, noTurbofish: true, replace: "({recvAtom}?.let({cb1}) ?: {zeroClosure0})" }
 
@@ -672,28 +706,52 @@ calleePatternRules:
     rawAbiReplace: "0L"
     replace: "{nullPtrCtor}{turbofish}(0L)"
 
-  - { match: "drop", matchSuffix: "mem.drop", arity: 1, unlessDeclaredTopFns: "drop", replace: "({arg0}).let {{ }}" }
+  - { match: "drop", matchSuffix: "mem.drop", arity: 1, unlessDeclaredTopFns: "drop", imports: ["{coreNs}.mem.drop"], replace: "drop({arg0})" }
   - { matchSuffix: "TypeId.of RustTypeId.of", arity: 0, unlessDeclaredTypes: "TypeId", replace: "RustTypeId.of{turbofish}()" }
   - { match: "Cow.Borrowed Cow.Owned", matchSuffix: "Cow.Borrowed Cow.Owned", arity: 1, unlessDeclaredTypes: "Cow", replace: "{arg0}" }
   - { match: "Box.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Box", replace: "{arg0}" }
   - { match: "Rc.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Rc", replace: "{arg0}" }
   - { match: "Arc.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Arc", replace: "{arg0}" }
   - { match: "NoDrop.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "NoDrop", replace: "{arg0}" }
-  - { match: "ManuallyDrop.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "ManuallyDrop", replace: "{arg0}" }
   - { matchSuffix: "Arc.clone", arity: 1, unlessDeclaredTypes: "Arc", calleeGuard: noCalleeTypeArgs, replace: "{derefRefArg0}" }
   - { matchSuffix: "Rc.clone", arity: 1, unlessDeclaredTypes: "Rc", calleeGuard: noCalleeTypeArgs, replace: "{derefRefArg0}" }
-  - { match: "Vec.new", matchOnBase: false, arity: 0, unlessDeclaredTypes: "Vec", replace: "mutableListOf()" }
-  - { match: "Vec.withCapacity", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Vec", replace: "ArrayList({arg0})" }
-  - { match: "Vec.from", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Vec", replace: "{arg0}.toMutableList()" }
+  - match: "Vec.new"
+    matchOnBase: false
+    arity: 0
+    unlessDeclaredTypes: "Vec"
+    imports: ["{allocNs}.vec.Vec", "{allocNs}.vec.new"]
+    replace: "Vec.new{turbofish}()"
+
+  - match: "Vec.withCapacity"
+    matchOnBase: false
+    arity: 1
+    unlessDeclaredTypes: "Vec"
+    imports: ["{allocNs}.vec.Vec", "{allocNs}.vec.withCapacity"]
+    replace: "Vec.withCapacity{turbofish}({arg0Usize})"
+
+  - match: "Vec.from"
+    matchOnBase: false
+    arity: 1
+    unlessDeclaredTypes: "Vec"
+    calleeGuard: strArg0
+    imports: ["{allocNs}.vec.fromVecUByte"]
+    replace: "fromVecUByte({arg0})"
+
+  - match: "Vec.from"
+    matchOnBase: false
+    arity: 1
+    unlessDeclaredTypes: "Vec"
+    imports: ["{allocNs}.vec.Vec"]
+    replace: "Vec.from({arg0})"
   - { match: "VecDeque.from", matchOnBase: false, arity: 1, unlessDeclaredTypes: "VecDeque", replace: "ArrayDeque({arg0})" }
-  - { match: "String.new String.withCapacity", matchSuffix: "String.new String.withCapacity", maxArity: 1, unlessDeclaredTypes: "String", replace: "\"\"" }
-  - { match: "String.from", arity: 1, unlessDeclaredTypes: "String", calleeGuard: strArg0, replace: "{arg0}" }
-  - { match: "String.from", arity: 1, unlessDeclaredTypes: "String", replace: "({arg0}).toString()" }
-  - { match: "HashMap.new BTreeMap.new HashMap.withCapacity BTreeMap.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashMap BTreeMap", replace: "mutableMapOf{turbofish}()" }
-  - { match: "HashSet.new BTreeSet.new HashSet.withCapacity BTreeSet.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashSet BTreeSet", replace: "mutableSetOf{turbofish}()" }
-  - { match: "empty iter.empty", matchOnBase: false, arity: 0, unlessTopSignatures: "empty", replace: "ArrayDeque()" }
-  - { match: "once", matchSuffix: "iter.once", arity: 1, unlessTopSignatures: "once", unlessDeclaredTopFns: "once", replace: "listOf{turbofish}({arg0})" }
-  - { match: "min cmp.min", matchOnBase: false, arity: 2, unlessDeclaredTopFns: "min", replace: "minOf({arg0}, {arg1})" }
+  - { match: "BTreeMap.new", matchOnBase: false, arity: 0, unlessCrateTypes: "BTreeMap", imports: ["io.github.kotlinmania.btree.BTreeMap"], replace: "BTreeMap.new{turbofish}()" }
+  - { match: "BTreeSet.new", matchOnBase: false, arity: 0, unlessCrateTypes: "BTreeSet", imports: ["io.github.kotlinmania.btree.BTreeSet"], replace: "BTreeSet.new{turbofish}()" }
+  - { match: "HashMap.new HashMap.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashMap", replace: "mutableMapOf{turbofish}()" }
+  - { match: "HashSet.new HashSet.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashSet", replace: "mutableSetOf{turbofish}()" }
+  - { match: "empty iter.empty", matchOnBase: false, arity: 0, calleeGuard: "isStdIterCall", unlessTopSignatures: "empty", replace: "ArrayDeque()" }
+  - { match: "once", matchSuffix: "iter.once", arity: 1, calleeGuard: "isStdIterCall", unlessTopSignatures: "once", unlessDeclaredTopFns: "once", replace: "listOf{turbofish}({arg0})" }
+  - { match: "min cmp.min", matchOnBase: false, arity: 2, unlessDeclaredTopFns: "min", imports: ["{coreNs}.cmp.min"], replace: "min({arg0}, {arg1})" }
+  - { match: "max cmp.max", matchOnBase: false, arity: 2, unlessDeclaredTopFns: "max", imports: ["{coreNs}.cmp.max"], replace: "max({arg0}, {arg1})" }
 
   # Raw slice views, `MaybeUninit`, `ptr::from_ref`/`from_mut`, and `any::type_name`
   - match: "fromRawParts from_raw_parts"
@@ -701,14 +759,14 @@ calleePatternRules:
     arity: 2
     calleeGuard: notPtrFromRawParts
     imports: ["{coreNs}.mem.linearSliceView"]
-    replace: "linearSliceView({arg0}, {arg1I32}, {arg0PointeeLayout})"
+    replace: "linearSliceView({arg0}, {arg1Usize}, {arg0PointeeLayout})"
 
   - match: "fromRawPartsMut from_raw_parts_mut"
     matchSuffix: "slice.fromRawPartsMut slice.from_raw_parts_mut"
     arity: 2
     calleeGuard: notPtrFromRawParts
     imports: ["{coreNs}.mem.linearMutSliceView"]
-    replace: "linearMutSliceView({arg0}, {arg1I32}, {arg0PointeeLayout})"
+    replace: "linearMutSliceView({arg0}, {arg1Usize}, {arg0PointeeLayout})"
 
   - matchSuffix: "MaybeUninit.zeroed"
     arity: 0
@@ -725,9 +783,15 @@ calleePatternRules:
     imports: ["{coreNs}.mem.maybeuninit.MaybeUninit"]
     replace: "MaybeUninit.new({arg0}, {maybeUninitArg0Layout})"
 
-  - matchSuffix: "slice.fromRef slice.from_ref slice.fromMut slice.from_mut"
+  - matchSuffix: "slice.fromRef slice.from_ref"
     arity: 1
-    replace: "listOf({arg0})"
+    imports: ["{coreNs}.slice.raw.fromRef"]
+    replace: "fromRef({arg0})"
+
+  - matchSuffix: "slice.fromMut slice.from_mut"
+    arity: 1
+    imports: ["{coreNs}.slice.raw.fromMut"]
+    replace: "fromMut({arg0})"
 
   - match: "fromRef from_ref fromMut from_mut"
     matchSuffix: "ptr.fromRef ptr.from_ref ptr.fromMut ptr.from_mut"
@@ -740,14 +804,16 @@ calleePatternRules:
     replace: "{quotedSelfType}"
 
   # Formatting trait UFCS (`Display::fmt`, `Debug::fmt`, etc.) and integer companion `min`/`max`
+  - { arity: 2, calleeGuard: fmtDisplayOwnedString, replace: "{arg1}.append({neutralAtom0}.asStr())" }
+  - { arity: 2, calleeGuard: fmtTraitMethodStrArg0, replace: "{arg1}.append({arg0})" }
   - { arity: 2, calleeGuard: fmtTraitMethod, replace: "{arg1}.append(({arg0}).toString())" }
 
-  - match: "Byte.min UByte.min Short.min UShort.min Int.min UInt.min Long.min ULong.min"
+  - match: "Byte.min UByte.min Short.min UShort.min Int.min UInt.min Long.min ULong.min Isize.min Usize.min"
     matchOnBase: false
     arity: 2
     replace: "minOf({arg0}, {arg1})"
 
-  - match: "Byte.max UByte.max Short.max UShort.max Int.max UInt.max Long.max ULong.max"
+  - match: "Byte.max UByte.max Short.max UShort.max Int.max UInt.max Long.max ULong.max Isize.max Usize.max"
     matchOnBase: false
     arity: 2
     replace: "maxOf({arg0}, {arg1})"
@@ -770,20 +836,40 @@ numericReceiverKindMethods:
   - "unchecked_add unchecked_sub unchecked_mul unchecked_div unchecked_rem unchecked_neg"
   - "unchecked_shl unchecked_shr checked_add checked_sub checked_mul checked_div checked_rem"
   - "checked_div_euclid checked_rem_euclid checked_shl checked_shr checked_pow"
-  - "saturating_add saturating_sub saturating_mul overflowing_add overflowing_sub overflowing_mul"
+  - "saturating_add saturating_sub saturating_mul saturating_div overflowing_add overflowing_sub overflowing_mul"
+  - "saturating_pow wrapping_pow overflowing_pow clamp"
   - "overflowing_shl overflowing_shr div_euclid rem_euclid rotate_left rotate_right"
   - "pow powf powi min max atan2 hypot log mul_add to_digit"
 
+# The methods that Rust's own numbers have, and C's number types in the library have not.
+methodsOfRustNumbers:
+  - "count_ones count_zeros leading_zeros trailing_zeros leading_ones trailing_ones checked_neg checked_abs"
+  - "wrapping_neg wrapping_abs saturating_neg saturating_abs overflowing_neg overflowing_abs unchecked_neg"
+  - "reverse_bits next_power_of_two checked_next_power_of_two wrapping_next_power_of_two checked_shl checked_shr"
+  - "checked_pow wrapping_shl wrapping_shr overflowing_shl overflowing_shr unchecked_shl unchecked_shr rotate_left"
+  - "rotate_right pow checked_add checked_sub checked_mul checked_div checked_rem checked_div_euclid"
+  - "checked_rem_euclid wrapping_add wrapping_sub wrapping_mul wrapping_div wrapping_rem saturating_add"
+  - "saturating_sub saturating_mul overflowing_add overflowing_sub overflowing_mul unchecked_add unchecked_sub"
+  - "unchecked_mul unchecked_div unchecked_rem div_euclid rem_euclid to_be from_be swap_bytes to_le from_le"
+  - "saturating_div saturating_pow wrapping_pow overflowing_pow clamp powf powi min max atan2 hypot log mul_add"
+  - "to_digit abs signum is_negative is_positive unsigned_abs abs_diff isqrt ilog ilog2 ilog10 div_ceil"
+  - "next_multiple_of midpoint to_be_bytes to_le_bytes to_ne_bytes is_power_of_two checked_ilog checked_ilog2"
+  - "checked_ilog10 checked_isqrt try_into sqrt floor ceil round trunc fract is_nan is_finite is_infinite to_bits"
+
+# The functions of a number type that answer with one of it, and those that answer with a `Result` of one.
+makersOfRustNumbers: "from from_be_bytes from_le_bytes from_ne_bytes from_be from_le from_bits min_value max_value default"
+fallibleMakersOfRustNumbers: "try_from from_str_radix from_str"
+
 u32ShiftOrExpMethods:
   - "wrapping_shl wrapping_shr checked_shl checked_shr overflowing_shl overflowing_shr"
-  - "unchecked_shl unchecked_shr rotate_left rotate_right pow checked_pow"
+  - "unchecked_shl unchecked_shr rotate_left rotate_right pow checked_pow saturating_pow wrapping_pow overflowing_pow"
 
 atomicSingleValueMethods: "store swap fetch_add fetch_sub fetch_and fetch_or fetch_xor fetch_max fetch_min"
 stringLikeTypes: "String CharSequence StringBuilder"
 optionBorrowIdentityMethods: "as_deref as_deref_mut as_ref as_mut"
 sizedCollectionPrefixes: ["List<", "MutableList<", "Set<", "MutableSet<", "Map<", "MutableMap<", "Collection<", "ArrayDeque<"]
 intoIterCollectionPrefixes: ["Iterable<", "Collection<", "List<", "MutableList<", "Set<", "MutableSet<"]
-stdlibIntTypes: "Byte Short Int Long I128 UByte UShort UInt ULong U128"
+stdlibIntTypes: "Byte Short Int Long I128 Isize UByte UShort UInt ULong U128 Usize"
 
 tryIntoFromOnlyTargetsBySrc:
   Byte: "Short Long I128"
@@ -794,13 +880,13 @@ tryIntoFromOnlyTargetsBySrc:
   UInt: "Long I128 ULong U128"
   ULong: "I128 U128"
 
-coreSliceOrPtrMethods: "asPtr asMutPtr chunksMut chunks"
-nonSliceCoreOwnerTypes: "MaybeUninit ConstPtr MutPtr AddressableLocal AddressableArrayLocal"
+coreSliceOrPtrMethods: "asPtr asMutPtr chunksMut chunks chunksExact chunksExactMut binarySearch binarySearchBy binarySearchByKey partitionPoint splitAt splitAtMut splitAtChecked splitAtMutChecked splitAtUnchecked splitAtMutUnchecked copyWithin rotateLeft rotateRight swapWithSlice"
+nonSliceCoreOwnerTypes: "MaybeUninit ConstPtr MutPtr AddressableLocal Ref MutRef SliceRef SliceMut"
 peekMacroMethods: "peek peek2 peek3"
-callbackWrapMethods: "map map_err and_then or_else"
+callbackWrapMethods: "map map_err and_then or_else any all filter find position take_while skip_while for_each flat_map filter_map"
 
-integerCompanionMinMaxOwners: "Byte UByte Short UShort Int UInt Long ULong"
-companionConvertPrimitivesExtra: "I128 U128 Boolean Float Double F16 F128"
+integerCompanionMinMaxOwners: "Byte UByte Short UShort Int UInt Long ULong Isize Usize"
+companionConvertPrimitivesExtra: "I128 U128 Isize Usize Boolean Float Double F16 F128"
 knownStdUfcsReceiverMethods:
   - "clone cmp partialCmp eq ne hash fmt deref derefMut asRef borrow borrowMut"
   - "toString toOwned writeFmt write writeAll flush read readExact readToEnd readToString"
@@ -820,34 +906,57 @@ primitiveArraySpecs:
 
 numericKindByElem:
   Byte: I8
+  kotlin.Byte: I8
   UByte: U8
+  kotlin.UByte: U8
   Short: I16
+  kotlin.Short: I16
   UShort: U16
+  kotlin.UShort: U16
   Int: I32
+  kotlin.Int: I32
   UInt: U32
+  kotlin.UInt: U32
   Long: I64
+  kotlin.Long: I64
   ULong: U64
+  kotlin.ULong: U64
   I128: I128
   U128: U128
+  Isize: ISIZE
+  Usize: USIZE
   F16: F16
   Float: F32
   kotlin.Float: F32
   Double: F64
+  kotlin.Double: F64
   F128: F128
 
 strPrimitiveParseMethods:
   Boolean: "toBooleanStrictOrNull()"
+  kotlin.Boolean: "toBooleanStrictOrNull()"
   Byte: "toByteOrNull()"
+  kotlin.Byte: "toByteOrNull()"
   UByte: "toUByteOrNull()"
+  kotlin.UByte: "toUByteOrNull()"
   Short: "toShortOrNull()"
+  kotlin.Short: "toShortOrNull()"
   UShort: "toUShortOrNull()"
+  kotlin.UShort: "toUShortOrNull()"
   Int: "toIntOrNull()"
+  kotlin.Int: "toIntOrNull()"
   UInt: "toUIntOrNull()"
+  kotlin.UInt: "toUIntOrNull()"
   Long: "toLongOrNull()"
+  kotlin.Long: "toLongOrNull()"
   ULong: "toULongOrNull()"
+  kotlin.ULong: "toULongOrNull()"
+  Isize: "toLongOrNull()?.takeIf { it in Isize.MIN.toLong()..Isize.MAX.toLong() }?.toIsize()"
+  Usize: "toULongOrNull()?.takeIf { it <= Usize.MAX.toULong() }?.toUsize()"
   Float: "toFloatOrNull()"
   kotlin.Float: "toFloatOrNull()"
   Double: "toDoubleOrNull()"
+  kotlin.Double: "toDoubleOrNull()"
 
 mapSimpleNames: "MutableMap Map LinkedHashMap HashMap"
 setSimpleNames: "MutableSet Set LinkedHashSet HashSet"
@@ -855,7 +964,7 @@ indexedSliceBases: "List MutableList Array ArrayDeque"
 
 nonOptionMethodNames: "ok_or ok_or_else is_ok is_err is_some is_none map_err to_lowercase to_uppercase"
 optionChainPreservingMethods: "map and_then flatten or or_else as_ref as_mut cloned copied filter"
-nullableNewWrapperOwners: "NonNull NonZero Alignment"
+nullableNewWrapperOwners: "NonNull NonZero Alignment NonZeroU8 NonZeroU16 NonZeroU32 NonZeroU64 NonZeroU128 NonZeroUsize NonZeroI8 NonZeroI16 NonZeroI32 NonZeroI64 NonZeroI128 NonZeroIsize"
 layoutQueryFnIdents: "size_of size_of_val align_of align_of_val"
 mutPtrContainerBases: "NonNull Unique BoxRaw"
 endianIntMethods: "to_be from_be swap_bytes to_le from_le"
@@ -887,6 +996,8 @@ intSuffixNumericKinds:
   u64: U64
   i128: I128
   u128: U128
+  isize: ISIZE
+  usize: USIZE
 
 numericCoerceSuffixByKind:
   U8: "toUByte()"
@@ -897,6 +1008,21 @@ numericCoerceSuffixByKind:
   I16: "toShort()"
   I32: "toInt()"
   I64: "toLong()"
+  ISIZE: "toIsize()"
+  USIZE: "toUsize()"
+  C_CHAR: "toCChar()"
+  C_SCHAR: "toCSchar()"
+  C_UCHAR: "toCUchar()"
+  C_SHORT: "toCShort()"
+  C_USHORT: "toCUshort()"
+  C_INT: "toCInt()"
+  C_UINT: "toCUint()"
+  C_LONG: "toCLong()"
+  C_ULONG: "toCUlong()"
+  C_LONGLONG: "toCLonglong()"
+  C_ULONGLONG: "toCUlonglong()"
+  C_FLOAT: "toCFloat()"
+  C_DOUBLE: "toCDouble()"
   F32: "toFloat()"
   F64: "toDouble()"
 
@@ -945,6 +1071,21 @@ numericSuffixByKind:
   F128: ".toF128()"
   I128: ".toI128()"
   U128: ".toU128()"
+  ISIZE: ".toIsize()"
+  USIZE: ".toUsize()"
+  C_CHAR: ".toCChar()"
+  C_SCHAR: ".toCSchar()"
+  C_UCHAR: ".toCUchar()"
+  C_SHORT: ".toCShort()"
+  C_USHORT: ".toCUshort()"
+  C_INT: ".toCInt()"
+  C_UINT: ".toCUint()"
+  C_LONG: ".toCLong()"
+  C_ULONG: ".toCUlong()"
+  C_LONGLONG: ".toCLonglong()"
+  C_ULONGLONG: ".toCUlonglong()"
+  C_FLOAT: ".toCFloat()"
+  C_DOUBLE: ".toCDouble()"
 
 boxedIntFromSuffixByKind:
   I8: fromByte
@@ -958,27 +1099,30 @@ boxedIntFromSuffixByKind:
 
 zeroOrNullPointerLiterals: "0 0L 0u 0uL null"
 kotlinBuiltinValueTypeNames: "Byte Short Int Long UByte UShort UInt ULong Float Double Boolean Char String Unit Any"
-cPointerWidthUnsignedTypeNames: "size_t SizeT uintptr_t UintptrT rsize_t RsizeT __size_t"
-cPointerWidthSignedTypeNames: "ssize_t SsizeT ptrdiff_t PtrdiffT intptr_t IntptrT __ssize_t"
+cPointerWidthUnsignedTypeNames: "size_t SizeT c_size_t CSizeT uintptr_t UintptrT rsize_t RsizeT __size_t"
+cPointerWidthSignedTypeNames: "ssize_t SsizeT c_ssize_t CSsizeT ptrdiff_t PtrdiffT c_ptrdiff_t CPtrdiffT intptr_t IntptrT __ssize_t"
 
 companionCapableValueTypes:
   - "Byte Short Int Long UByte UShort UInt ULong Float Double Boolean Char String"
   - "kotlin.Byte kotlin.Short kotlin.Int kotlin.Long kotlin.UByte kotlin.UShort kotlin.UInt kotlin.ULong"
-  - "kotlin.Float kotlin.Double kotlin.Boolean kotlin.Char kotlin.String I128 U128 F16 F128 RustChar"
+  - "kotlin.Float kotlin.Double kotlin.Boolean kotlin.Char kotlin.String I128 U128 Isize Usize F16 F128 RustChar"
+  - "CChar CSchar CUchar CShort CUshort CInt CUint CLong CUlong CLonglong CUlonglong CFloat CDouble"
 
 iteratorAssocTraits: "Iterator DoubleEndedIterator ExactSizeIterator FusedIterator AsyncIterator"
 
 witnessMutRefScalars:
-  - "Byte UByte Short UShort Int UInt Long ULong I128 U128"
+  - "Byte UByte Short UShort Int UInt Long ULong I128 U128 Isize Usize"
   - "Float kotlin.Float Double Char RustChar ConstPtr MutPtr"
+  - "CChar CSchar CUchar CShort CUshort CInt CUint CLong CUlong CLonglong CUlonglong CFloat CDouble"
 
 zeroArgSelfProducerMethods:
   - "zero one min_value max_value nan infinity neg_infinity neg_zero"
   - "epsilon min_positive_value max_finite min_finite"
 
 externalOverridableStdlibTraits:
-  - "Read Write BufRead Seek Clone Iterator DoubleEndedIterator ExactSizeIterator"
+  - "Read Write BufRead Seek Clone Iterator DoubleEndedIterator ExactSizeIterator Extend"
   - "BitOr BitAnd BitXor Not Add Sub Mul Div Rem Neg Shl Shr PanicPayload"
+  - "AddAssign SubAssign MulAssign DivAssign RemAssign BitAndAssign BitOrAssign BitXorAssign ShlAssign ShrAssign"
   - "AsRef AsMut Borrow BorrowMut"
 
 coreOpsForwardRefTraits:
@@ -1008,6 +1152,21 @@ literalCodecTypes:
   U32: UInt
   I64: Long
   U64: ULong
+  ISIZE: Isize
+  USIZE: Usize
+  C_CHAR: CChar
+  C_SCHAR: CSchar
+  C_UCHAR: CUchar
+  C_SHORT: CShort
+  C_USHORT: CUshort
+  C_INT: CInt
+  C_UINT: CUint
+  C_LONG: CLong
+  C_ULONG: CUlong
+  C_LONGLONG: CLonglong
+  C_ULONGLONG: CUlonglong
+  C_FLOAT: CFloat
+  C_DOUBLE: CDouble
 
 extendedScalarPointedPrimitives: "isize usize i128 u128 f16 f32 f64 f128 char"
 addressBackedSysRoots: "libc wasip1 windows_sys wasi"

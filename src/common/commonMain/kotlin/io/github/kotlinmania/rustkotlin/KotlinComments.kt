@@ -609,6 +609,11 @@ private class DoctestWrapperFunctionUnwrapper(
     fun unwrap(): List<String> {
         val imports = mutableListOf<String>()
         var idx = nextNonTriviaIndex(0)
+        while (punctAt(idx) == '@' && identTextAt(idx + 1) == "file" && punctAt(idx + 2) == ':') {
+            var endTok = idx + 1
+            while (endTok < tokens.size && tokens[endTok] !is KotlinLexToken.Newline) endTok++
+            idx = nextNonTriviaIndex(endTok)
+        }
         while (identTextAt(idx) == "import") {
             val importStart = tokens[idx].start
             var endTok = idx + 1
@@ -618,7 +623,7 @@ private class DoctestWrapperFunctionUnwrapper(
             idx = nextNonTriviaIndex(endTok)
         }
         var funIdx = idx
-        if (identTextAt(funIdx) == "public") {
+        if (identTextAt(funIdx) in setOf("public", "internal", "private")) {
             funIdx = nextNonTriviaIndex(funIdx + 1)
         }
         if (identTextAt(funIdx) != "fun") return emittedLines
@@ -1125,6 +1130,16 @@ internal class ProseVocabularySanitizer(
         }
         if (cursor < len && source[cursor] == '!' && source.getOrNull(cursor + 1) != '=') {
             cursor++
+        }
+        if (segments.size == 2 && segments[1] == "class" && (cursor >= len || source[cursor] != '(')) {
+            val owner =
+                when {
+                    segments[0] == "macro_rules" -> "macroRules"
+                    segments[0].first().isUpperCase() -> rustTypeIdentToKotlin(segments[0])
+                    else -> rustValueIdentToKotlin(segments[0])
+                }
+            sb.append(owner).append("::class")
+            return cursor
         }
         val filteredSegs = if (segments.size > 1 && segments[0] in setOf("crate", "self", "super")) segments.drop(1) else segments
         val renderedPath =

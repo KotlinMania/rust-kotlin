@@ -166,7 +166,7 @@ class BatchTransliterationDefectsTest {
                     ),
                 ).text
             assertContains(kt, "public val CURRENT_TARGET: String = \"\"")
-            assertContains(kt, "public val STDLIB_SYMBOLS: List<UByte> = byteArrayOf()")
+            assertContains(kt, "public val STDLIB_SYMBOLS: List<UByte> = emptyList()")
             assertContains(kt, "public val BANNER: String = \"banner-ok\"")
             assertContains(kt, "\"2.0.16\"")
             assertContains(kt, "\"assert_cmd\"")
@@ -250,7 +250,7 @@ class BatchTransliterationDefectsTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(codexKt, "+ 1 >= totalEntries")
+        assertContains(codexKt, "+ 1u >= totalEntries")
         assertFalse(codexKt.contains("Cannot expose an address"))
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(codexKt, "HistoryState.kt")
 
@@ -303,7 +303,7 @@ class BatchTransliterationDefectsTest {
                     ),
                 rawAbiMode = false,
             )
-        assertEquals("I64", crateMeta.numericTypeKinds["PySsizeT"])
+        assertEquals("ISIZE", crateMeta.numericTypeKinds["PySsizeT"])
         val refcountKt =
             renderSingleKotlinFile(
                 refcountSource,
@@ -320,10 +320,10 @@ class BatchTransliterationDefectsTest {
                 ),
             ).text
         assertContains(refcountKt, ".obRefcnt.obRefcnt)!!).toInt()) < 0")
-        assertContains(refcountKt, ".obRefcnt.obRefcnt)!!) < 0L")
+        assertContains(refcountKt, ".obRefcnt.obRefcnt)!!) < 0)")
         assertContains(refcountKt, "targetLayout.writeNative(targetPtr.rawAddress, currentValue)")
-        assertContains(refcountKt, "currentValue.obRefcnt.obRefcnt = (currentValue.obRefcnt.obRefcnt!!) + (1L)")
-        assertContains(refcountKt, "currentValue.obRefcnt.obRefcnt = 1L")
+        assertContains(refcountKt, "currentValue.obRefcnt.obRefcnt = (currentValue.obRefcnt.obRefcnt!!) + (1.toIsize())")
+        assertContains(refcountKt, "currentValue.obRefcnt.obRefcnt = 1.toIsize()")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(refcountKt, "Refcount.kt")
 
         val nonNumericPtrErr =
@@ -431,8 +431,8 @@ class BatchTransliterationDefectsTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(convertKt, "A : ConvertArgument<Inner, WritebackOnDrop>")
-        assertContains(convertKt, "B : ConvertArgument<Inner, WritebackOnDrop>")
+        assertContains(convertKt, "A : ConvertArgument<InnerA, WritebackOnDropA>")
+        assertContains(convertKt, "B : ConvertArgument<InnerB, WritebackOnDropB>")
 
         val encodeSource =
             """
@@ -504,7 +504,7 @@ class BatchTransliterationDefectsTest {
             ).text
         assertContains(helperKt, "as Helper.BitField<E1>")
         assertContains(helperKt, "as Helper.BitField<E2>")
-        assertContains(helperKt, "as Helper.Indirection<E1>")
-        assertContains(helperKt, "as Helper.Indirection<E2>")
+        assertContains(helperKt, "is Helper.Indirection")
+        assertFalse(helperKt.contains("as Helper.Indirection<*>"))
     }
 }

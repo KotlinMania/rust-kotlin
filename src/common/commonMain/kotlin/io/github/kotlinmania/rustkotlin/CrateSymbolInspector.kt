@@ -29,7 +29,6 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UseTree
-import io.github.kotlinmania.syn.Variant
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 
@@ -213,30 +212,27 @@ internal fun extractStringMetaAttribute(attrs: List<Attribute>, attrIdent: Strin
     return null
 }
 
-internal fun extractActiveModulePathOverrideStem(attrs: List<Attribute>): String? {
-    fun normalizeStem(rawPath: String): String? =
-        rawPath
-            .trim()
-            .substringAfterLast('/')
-            .removeSuffix(".rs")
-            .takeIf { it.isNotEmpty() }
+internal fun extractActiveModulePathOverrideStem(attrs: List<Attribute>): String? =
+    extractActiveModulePathOverride(attrs)
+        ?.trim()
+        ?.substringAfterLast('/')
+        ?.removeSuffix(".rs")
+        ?.takeIf { it.isNotEmpty() }
 
-    extractStringMetaAttribute(attrs, "path")?.let { raw ->
-        return normalizeStem(raw)
-    }
+internal fun extractActiveModulePathOverride(attrs: List<Attribute>): String? {
+    extractStringMetaAttribute(attrs, "path")?.let { return it }
     for (attr in attrs) {
         val meta = attr.meta
         if (meta is Meta.List && meta.path.isIdent("cfg_attr")) {
             val clauses = RustTokenCursor(meta.tokens.clone().toList()).splitByTopLevelPunct(',')
-            if (clauses.size < 2 || !evalCfgExpressionTokens(clauses[0])) continue
+            if (clauses.size < 2 || evalCfgTriState(clauses[0], forRuntimeCfgMacro = false) != true) continue
             for (clause in clauses.drop(1)) {
                 if (clause.size >= 3 &&
                     (clause[0] as? TokenTree.Ident)?.value?.toString() == "path" &&
                     (clause[1] as? TokenTree.Punct)?.value?.asChar() == '='
                 ) {
                     val lit = clause[2] as? TokenTree.Literal ?: continue
-                    val strVal = unquoteCfgStringLiteral(lit) ?: continue
-                    return normalizeStem(strVal)
+                    return unquoteCfgStringLiteral(lit) ?: continue
                 }
             }
         }
@@ -255,10 +251,25 @@ internal enum class NumericKind {
     U32,
     U64,
     U128,
+    ISIZE,
+    USIZE,
     F16,
     F32,
     F64,
     F128,
+    C_CHAR,
+    C_SCHAR,
+    C_UCHAR,
+    C_SHORT,
+    C_USHORT,
+    C_INT,
+    C_UINT,
+    C_LONG,
+    C_ULONG,
+    C_LONGLONG,
+    C_ULONGLONG,
+    C_FLOAT,
+    C_DOUBLE,
 }
 
 internal fun unwrapSynType(ty: SynType): SynType =
@@ -381,6 +392,9 @@ internal fun String.simpleKotlinTypeName(): String = asKotlinRenderedType()?.sim
 internal fun File.findStructByKotlinName(ownerName: String): Item.Struct? =
     items.filterIsInstance<Item.Struct>().singleOrNull { rustTypeIdentToKotlin(it.ident.toString()) == ownerName }
 
+internal fun File.findUnionByKotlinName(ownerName: String): Item.Union? =
+    items.filterIsInstance<Item.Union>().singleOrNull { rustTypeIdentToKotlin(it.ident.toString()) == ownerName }
+
 internal fun extractSimpleSelfOwnerTypeName(selfTy: SynType, generics: Generics): String? {
     val typeParams = generics.kotlinTypeParamNames().toSet()
     return when (val u = unwrapSynType(selfTy)) {
@@ -430,8 +444,8 @@ internal fun closeTraitSupertraitMetadata(
         selfClosedChanged = false
         for ((ktTrait, superNames) in traitSupertraits) {
             val simpleTrait = ktTrait.substringAfterLast('.')
-            if (simpleTrait in selfParameterizedTraits) continue
-            if (superNames.any { it in selfParameterizedTraits || it in KNOWN_SELF_PARAMETERIZED_TRAITS }) {
+            if (simpleTrait == "Copy" || simpleTrait in selfParameterizedTraits) continue
+            if (superNames.any { !skipImplicitSupertrait(it) && (it in selfParameterizedTraits || it in KNOWN_SELF_PARAMETERIZED_TRAITS) }) {
                 selfParameterizedTraits += simpleTrait
                 selfClosedChanged = true
             }
@@ -522,6 +536,7 @@ internal class CrateSymbolInspector(
     val declaredTypeNames: MutableSet<String> = linkedSetOf()
     val attachableTypeNames: MutableSet<String> = linkedSetOf()
     val unitStructNames: MutableSet<String> = linkedSetOf()
+    val cloneDerivingTypes: MutableSet<String> = linkedSetOf()
     val enumTypeNames: MutableSet<String> = linkedSetOf()
     val unionTypeNames: MutableSet<String> = linkedSetOf()
     val associatedTypeDecls: MutableMap<String, AssocTypeDecl> = linkedMapOf()
@@ -529,6 +544,7 @@ internal class CrateSymbolInspector(
     val typeAliasTargets: MutableMap<String, SynType> = linkedMapOf()
     val declaredConstNames: MutableMap<String, String> = linkedMapOf()
     val declaredConstTypes: MutableMap<String, SynType> = linkedMapOf()
+    val threadLocalStaticNames: MutableSet<String> = linkedSetOf()
     val implConstTypesByOwner: MutableMap<Pair<String, String>, SynType> = linkedMapOf()
     val tupleStructArityByType: MutableMap<String, Int> = linkedMapOf()
     val tupleEnumVariantArity: MutableMap<Pair<String, String>, Int> = linkedMapOf()
@@ -548,6 +564,7 @@ internal class CrateSymbolInspector(
     }
     val instanceMethodsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val companionMethodsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
+    val companionMethodAritiesByType: MutableMap<String, MutableSet<Pair<String, Int>>> = linkedMapOf()
     val nullableFieldsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val dequeIterFieldsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val vecFieldsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
@@ -567,6 +584,15 @@ internal class CrateSymbolInspector(
     val methodConstArrayParamBindings: MutableMap<String, Map<String, Pair<Int, String>>> = linkedMapOf()
     val collidingInlineForeignFnRenames: MutableMap<Pair<String, String>, String> = linkedMapOf()
     val collidingTopLevelForeignFnRenames: MutableMap<String, String> = linkedMapOf()
+
+    /** The attributes of each foreign function the file declares at its top level, by the function's Rust name. */
+    val topLevelForeignFnAttrs: MutableMap<String, List<Attribute>> = linkedMapOf()
+
+    /**
+     * The function-pointer types written as a parameter or the result of a foreign function, by the nodes
+     * themselves. Rust hands C a function's address there, so each is the address type wherever it is rendered.
+     */
+    val foreignDeclarationFnPtrTypes: MutableList<SynType.FnPtr> = mutableListOf()
     private val inlineModStack: ArrayDeque<String> = ArrayDeque()
     private val outerTopLevelFnArities: MutableSet<Pair<String, Int>> = linkedSetOf()
     private val inlineModForeignFns: MutableList<Triple<String, String, Int>> = mutableListOf()
@@ -581,10 +607,15 @@ internal class CrateSymbolInspector(
     val ffiReferencedTypeNames: MutableSet<String> = linkedSetOf()
     val allUseItems: MutableList<Item.Use> = mutableListOf()
     val blockLocalUseItems: MutableSet<Item.Use> = linkedSetOf()
+    private val inlineModulesOfUses = mutableListOf<Pair<Item.Use, Int>>()
+
+    /** How many inline modules of the file are around [use], or null where it was not read with the file. */
+    fun inlineModulesAround(use: Item.Use): Int? = inlineModulesOfUses.firstOrNull { it.first === use }?.second
     val enumVariantSimpleNames: MutableSet<String> = linkedSetOf()
     val enumVariantsByOwner: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val fieldlessEnumWithoutDiscriminantsByName: MutableSet<String> = linkedSetOf()
     val importedEnumVariantSimpleNames: MutableSet<String> = linkedSetOf()
+    val importedEnumGlobOwners: MutableSet<String> = linkedSetOf()
     val cLikeReprEnumsByName: MutableMap<String, Item.Enum> = linkedMapOf()
     var hasImportedEnumGlob: Boolean = false
     var hasLocalNoneVariant: Boolean = false
@@ -593,10 +624,12 @@ internal class CrateSymbolInspector(
     fun mergeSharedModuleSymbols(other: CrateSymbolInspector) {
         declaredTypeNames.addAll(other.declaredTypeNames)
         unitStructNames.addAll(other.unitStructNames)
+        cloneDerivingTypes.addAll(other.cloneDerivingTypes)
         unionTypeNames.addAll(other.unionTypeNames)
         typeAliasTargets.putAll(other.typeAliasTargets)
         declaredConstNames.putAll(other.declaredConstNames)
         declaredConstTypes.putAll(other.declaredConstTypes)
+        threadLocalStaticNames.addAll(other.threadLocalStaticNames)
         implConstTypesByOwner.putAll(other.implConstTypesByOwner)
         structFieldNamesByType.putAll(other.structFieldNamesByType)
         structFieldSynTypesByType.putAll(other.structFieldSynTypesByType)
@@ -614,6 +647,7 @@ internal class CrateSymbolInspector(
         localExternalModulePathOverrides.putAll(other.localExternalModulePathOverrides)
         allUseItems.addAll(other.allUseItems)
         blockLocalUseItems.addAll(other.blockLocalUseItems)
+        inlineModulesOfUses.addAll(other.inlineModulesOfUses)
         enumTypeNames.addAll(other.enumTypeNames)
         enumVariantSimpleNames.addAll(other.enumVariantSimpleNames)
         for ((owner, variants) in other.enumVariantsByOwner) {
@@ -621,6 +655,7 @@ internal class CrateSymbolInspector(
         }
         fieldlessEnumWithoutDiscriminantsByName.addAll(other.fieldlessEnumWithoutDiscriminantsByName)
         importedEnumVariantSimpleNames.addAll(other.importedEnumVariantSimpleNames)
+        importedEnumGlobOwners.addAll(other.importedEnumGlobOwners)
         cLikeReprEnumsByName.putAll(other.cLikeReprEnumsByName)
         ffiReferencedTypeNames.addAll(other.ffiReferencedTypeNames)
         referencedUnqualifiedTypeIdents.addAll(other.referencedUnqualifiedTypeIdents)
@@ -634,6 +669,8 @@ internal class CrateSymbolInspector(
         enumVariantFieldTypes.putAll(other.enumVariantFieldTypes)
         collidingInlineForeignFnRenames.putAll(other.collidingInlineForeignFnRenames)
         collidingTopLevelForeignFnRenames.putAll(other.collidingTopLevelForeignFnRenames)
+        topLevelForeignFnAttrs.putAll(other.topLevelForeignFnAttrs)
+        foreignDeclarationFnPtrTypes.addAll(other.foreignDeclarationFnPtrTypes)
         selfParameterizedTraits.addAll(other.selfParameterizedTraits)
         traitSupertraits.putAll(other.traitSupertraits)
         traitSupertraitBindings.putAll(other.traitSupertraitBindings)
@@ -641,6 +678,9 @@ internal class CrateSymbolInspector(
         traitResultMethods.putAll(other.traitResultMethods)
         instanceMethodsByType.putAll(other.instanceMethodsByType)
         companionMethodsByType.putAll(other.companionMethodsByType)
+        other.companionMethodAritiesByType.forEach { (k, v) ->
+            companionMethodAritiesByType.getOrPut(k) { linkedSetOf() }.addAll(v)
+        }
         if (other.hasImportedEnumGlob) hasImportedEnumGlob = true
     }
 
@@ -714,6 +754,13 @@ internal class CrateSymbolInspector(
         super.visitExprPath(e)
     }
 
+    private val hiddenModules = mutableListOf<Item.Mod>()
+
+    /** Whether `test::run` in [file] can only be what [module] imports by its own name: `mod test { use crate::testutil as test; … }`. */
+    private fun isHiddenByItsOwnImport(module: Item.Mod, name: String, file: File): Boolean =
+        (module.content as ModContent.Inline).items.any { use -> use is Item.Use && moduleUseLeaves(use).any { it.alias == name } } &&
+            file.items.none { it !== module && Regex("\\b$name ::").containsMatchIn(it.toTokenStream().toString()) }
+
     internal val attachableGenericsByName: MutableMap<String, Generics> = linkedMapOf()
     private val pendingImplChecks: MutableList<Pair<Item.Impl, QuadImplConstSpec>> = mutableListOf()
 
@@ -728,7 +775,7 @@ internal class CrateSymbolInspector(
                     is Item.Mod -> {
                         val modRaw = item.ident.toString().removePrefix("r#")
                         if (item.content is ModContent.Inline) {
-                            localInlineModuleNames += modRaw
+                            if (isHiddenByItsOwnImport(item, modRaw, f)) hiddenModules += item else localInlineModuleNames += modRaw
                         } else if (item.content == null) {
                             localExternalModuleNames += modRaw
                             extractActiveModulePathOverrideStem(item.attrs)?.takeIf { it != modRaw }?.let { stem ->
@@ -824,11 +871,28 @@ internal class CrateSymbolInspector(
         for (arg in sig.inputs.toList()) {
             if (arg is FnArg.Typed) {
                 recordFfiReferencedType(arg.patType.ty)
+                recordForeignDeclarationFnPtrType(arg.patType.ty)
             }
         }
         val out = sig.output
         if (out is ReturnType.TypeReturn) {
             recordFfiReferencedType(out.ty)
+            recordForeignDeclarationFnPtrType(out.ty)
+        }
+    }
+
+    /** Records [ty] when it is a function pointer, or an `Option` of one. */
+    internal fun recordForeignDeclarationFnPtrType(ty: SynType) {
+        val unwrapped = unwrapSynType(ty)
+        if (unwrapped is SynType.FnPtr) {
+            if (foreignDeclarationFnPtrTypes.none { it === unwrapped }) foreignDeclarationFnPtrTypes += unwrapped
+            return
+        }
+        if (unwrapped is SynType.Path && unwrapped.qself == null) {
+            val lastSeg = unwrapped.path.segments.last() ?: return
+            if (lastSeg.cleanIdent() != "Option") return
+            val inner = lastSeg.arguments.firstAngleTypeArg()?.let(::unwrapSynType) as? SynType.FnPtr ?: return
+            if (foreignDeclarationFnPtrTypes.none { it === inner }) foreignDeclarationFnPtrTypes += inner
         }
     }
 
@@ -852,6 +916,7 @@ internal class CrateSymbolInspector(
                                 }
                             } else {
                                 topLevelForeignFns += cleanRawFnIdent to foreignArity
+                                topLevelForeignFnAttrs.getOrPut(cleanRawFnIdent) { foreign.attrs }
                             }
                         }
                         recordForeignFnReferencedTypes(foreign.sig)
@@ -940,8 +1005,13 @@ internal class CrateSymbolInspector(
         super.visitStmt(s)
     }
 
+    override fun visitImplItem(i: ImplItem) {
+        if (!implItemHasDocOnlyCfg(i)) super.visitImplItem(i)
+    }
+
     override fun visitItemUse(i: Item.Use) {
         allUseItems += i
+        inlineModulesOfUses += i to inlineModStack.size
         if (blockDepth > 0) {
             blockLocalUseItems += i
         }
@@ -975,6 +1045,7 @@ internal class CrateSymbolInspector(
                 val parent = prefix.lastOrNull()
                 if (parent != null && parent.firstOrNull()?.isUpperCase() == true) {
                     hasImportedEnumGlob = true
+                    importedEnumGlobOwners += rustTypeIdentToKotlin(parent.removePrefix("r#"))
                 }
             }
             is UseTree.Group -> tree.items.toList().forEach { collectImportedEnumVariants(it, prefix) }
@@ -1040,6 +1111,10 @@ internal class CrateSymbolInspector(
 
     override fun visitItemStatic(i: Item.Static) {
         val raw = i.ident.toString().removePrefix("r#")
+        if (i.attrs.any { it.path().isIdent("__km_thread_local") }) {
+            threadLocalStaticNames += raw
+            threadLocalStaticNames += rustConstIdentToKotlin(raw)
+        }
         registerTopLevelConstOrStatic(raw, i.ty)
         super.visitItemStatic(i)
     }
@@ -1070,6 +1145,9 @@ internal class CrateSymbolInspector(
             declaredTypeNames += name
             attachableTypeNames += name
             recordTypeDefaultArgs(name, i.generics)
+        }
+        if (hasDeriveTrait(i.attrs, "Clone") || hasDeriveTrait(i.attrs, "Copy")) {
+            cloneDerivingTypes += name
         }
         when (val fields = i.fields) {
             is Fields.Unnamed -> {
@@ -1136,7 +1214,7 @@ internal class CrateSymbolInspector(
             recordTypeDefaultArgs(name, i.generics)
         }
         val enumTypeParams = i.generics.kotlinTypeParamNames()
-        val variantsList = i.variants.toList()
+        val variantsList = i.variants.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) }
         if (enumTypeParams.isEmpty() && variantsList.isNotEmpty() && variantsList.all { it.fields is Fields.Unit }) {
             val hasScalarOrCRepr =
                 i.attrs.any { attr ->
@@ -1215,7 +1293,7 @@ internal class CrateSymbolInspector(
             if (traitReferencesSelfOutsideReceiver(i)) {
                 selfParameterizedTraits += ktTraitName
             }
-            val superEntries = extractTraitSupertraitBindings(i) { it !in declaredTypeNames }
+            val superEntries = extractTraitSupertraitBindings(i) { false }
             if (superEntries.isNotEmpty()) {
                 traitSupertraits[ktTraitName] = superEntries.map { it.first }.distinct()
                 traitSupertraitBindings[ktTraitName] = superEntries
@@ -1255,7 +1333,7 @@ internal class CrateSymbolInspector(
         val rawMod = i.ident.toString().removePrefix("r#")
         if (blockDepth == 0) {
             if (i.content is ModContent.Inline) {
-                localInlineModuleNames += rawMod
+                if (hiddenModules.none { it === i }) localInlineModuleNames += rawMod
             } else {
                 localExternalModuleNames += rawMod
                 extractActiveModulePathOverrideStem(i.attrs)?.takeIf { it != rawMod }?.let { stem ->
@@ -1280,6 +1358,12 @@ internal class CrateSymbolInspector(
         val ownerName = extractSimpleSelfOwnerTypeName(i.selfType, i.generics)
         val implHasTypeParams = i.generics.typeParamIdentNames().isNotEmpty()
         val implConsts = i.generics.kotlinConstParamNames()
+        val isBoundedTraitImpl =
+            i.traitPath != null &&
+                declaresExtraNonImplicitImplTraitBounds(i, Generics()) { path ->
+                    val raw = path.lastIdentText()?.removePrefix("r#") ?: return@declaresExtraNonImplicitImplTraitBounds false
+                    raw == "Sized" || rustTypeIdentToKotlin(raw) in RUST_STD_IMPLICIT_SUPERTRAITS
+                }
 
         fun recordImplFn(implItem: ImplItem.Fn) {
             if (ownerName == null || isDocOnlyCfgAttribute(implItem.attrs)) return
@@ -1300,7 +1384,10 @@ internal class CrateSymbolInspector(
                     pendingImplChecks += i to spec
                 }
             } else {
-                companionMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
+                if (!isBoundedTraitImpl) {
+                    companionMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
+                    companionMethodAritiesByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt to valueArity)
+                }
                 val combinedConsts = (implConsts + fnConsts).distinct()
                 if (combinedConsts.isNotEmpty()) {
                     val assocKey = "$ownerName.$fnKt"
@@ -1503,19 +1590,6 @@ internal fun traitReferencesSelfOutsideReceiver(traitItem: Item.Trait): Boolean 
 internal fun synTypeReferencesIdent(ty: SynType?, target: String): Boolean =
     ty != null && synNodeMentionsRawIdent(target) { it.visitType(ty) }
 
-internal fun fieldsReferenceIdent(fields: Fields, target: String): Boolean =
-    when (fields) {
-        is Fields.Named -> {
-            val named = fields.fields.named.toList()
-            named.any { synTypeReferencesIdent(it.ty, target) }
-        }
-        is Fields.Unnamed -> {
-            val unnamed = fields.fields.unnamed.toList()
-            unnamed.any { synTypeReferencesIdent(it.ty, target) }
-        }
-        is Fields.Unit -> false
-    }
-
 /**
  * `core::mem::needs_drop` is an optimization hint: core/src/mem/mod.rs explicitly
  * permits conservative true results. Only prove false for built-in non-owning
@@ -1561,20 +1635,9 @@ internal fun validateSupportedRustSemantics(
     allowStdlibDestructors: Boolean = false,
 ) {
     if (allowStdlibDestructors) return
-    val unsupportedDestructorSymbols = linkedSetOf<String>()
+    var hasUnsupportedNeedsDrop = false
     val symbols = CrateSymbolInspector().also { it.visitFile(file) }
     val localTypes = symbols.declaredTypeNames
-    // A marker impl has no executable destructor-suppression behavior. Core's
-    // cell.rs mentions ManuallyDrop only in such an impl and its import. Keep
-    // rejecting value/type uses rather than mistaking a name import for a drop.
-    val markerTraits =
-        file.items
-            .filterIsInstance<Item.Trait>()
-            .filter { trait ->
-                trait.items.isEmpty() && trait.attrs.any { (it.meta as? Meta.PathMeta)?.path?.isIdent("marker") == true }
-            }.map { it.ident.toString().removePrefix("r#") }
-            .toSet()
-
     val visitor =
         object : Visit() {
             override fun visitItem(i: Item) {
@@ -1586,57 +1649,9 @@ internal fun validateSupportedRustSemantics(
                 super.visitExpr(e)
             }
 
-            override fun visitItemStruct(i: Item.Struct) {
-                if (fieldsReferenceIdent(i.fields, "ManuallyDrop")) {
-                    unsupportedDestructorSymbols += "ManuallyDrop"
-                }
-                super.visitItemStruct(i)
-            }
-
-            override fun visitVariant(v: Variant) {
-                if (fieldsReferenceIdent(v.fields, "ManuallyDrop")) {
-                    unsupportedDestructorSymbols += "ManuallyDrop"
-                }
-                super.visitVariant(v)
-            }
-
-            override fun visitItemUnion(i: Item.Union) {
-                val unionFields = i.fields.named.toList()
-                if (unionFields.any { synTypeReferencesIdent(it.ty, "ManuallyDrop") }) {
-                    unsupportedDestructorSymbols += "ManuallyDrop"
-                }
-                super.visitItemUnion(i)
-            }
-
-            override fun visitItemImpl(i: Item.Impl) {
-                val traitName =
-                    i.traitPath
-                        ?.path
-                        ?.segments
-                        ?.last()
-                        ?.ident
-                        ?.toString()
-                        ?.removePrefix("r#")
-                if (i.items.isEmpty() && traitName in markerTraits &&
-                    i.traitPath?.path?.isIdent(traitName.orEmpty()) == true &&
-                    synTypeReferencesIdent(i.selfType, "ManuallyDrop")
-                ) {
-                    // Visit bounds and the trait itself: only the impl target
-                    // is a compile-time assertion, not a stored ManuallyDrop.
-                    visitGenerics(i.generics)
-                    i.traitPath?.path?.let { visitPath(it) }
-                    return
-                }
-                super.visitItemImpl(i)
-            }
-
             override fun visitPath(p: Path) {
                 val segments = p.segments.toList().map { it.ident.toString().removePrefix("r#") }
-                for (name in segments) {
-                    if (name == "needs_drop" || name == "ManuallyDrop") {
-                        unsupportedDestructorSymbols += name
-                    }
-                }
+                if ("needs_drop" in segments) hasUnsupportedNeedsDrop = true
                 if (segments.size >= 3 && segments[0] in setOf("core", "std") &&
                     segments[1] == "cell" && segments[2] == "UnsafeCell" && "UnsafeCell" in localTypes
                 ) {
@@ -1649,10 +1664,9 @@ internal fun validateSupportedRustSemantics(
             }
         }
     visitor.visitFile(file)
-    if (unsupportedDestructorSymbols.isNotEmpty()) {
+    if (hasUnsupportedNeedsDrop) {
         throw IllegalArgumentException(
-            "Unsupported Rust destructor-suppression semantics (${unsupportedDestructorSymbols.joinToString(", ")}): " +
-                "Kotlin has no deterministic Drop or ManuallyDrop/needs_drop runtime equivalent",
+            "Unsupported Rust destructor-suppression semantics (needs_drop): this form of the Rust predicate cannot be resolved to a conservative result",
         )
     }
 }

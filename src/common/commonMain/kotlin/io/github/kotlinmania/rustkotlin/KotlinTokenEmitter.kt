@@ -573,6 +573,8 @@ internal open class KotlinDeclarationEmitter(
         typeText: String,
         initializerExpr: String,
         multilineBatchIndent: Boolean = false,
+        useComputedGetter: Boolean = false,
+        isLazy: Boolean = false,
     ): KotlinDeclarationEmitter =
         apply {
             emitLeadingPreformatted(leadingHeader)
@@ -585,14 +587,35 @@ internal open class KotlinDeclarationEmitter(
             ident(name)
             punct(':')
             raw(typeText)
-            operator("=")
-            if (multilineBatchIndent && '\n' in initializerExpr) {
+            if (useComputedGetter) {
                 newline()
                 indented {
-                    raw(KotlinTokenIndenter(initializerExpr, indentUnit).rewrite().removePrefix(indentUnit))
+                    if (multilineBatchIndent && '\n' in initializerExpr) {
+                        raw("get() =")
+                        newline()
+                        indented {
+                            raw(KotlinTokenIndenter(initializerExpr, indentUnit).rewrite().removePrefix(indentUnit))
+                        }
+                    } else {
+                        raw("get() = $initializerExpr")
+                    }
                 }
+            } else if (isLazy) {
+                raw("by lazy {")
+                newline()
+                indented { raw(if (multilineBatchIndent) KotlinTokenIndenter(initializerExpr, indentUnit).rewrite().removePrefix(indentUnit) else initializerExpr) }
+                newline()
+                raw("}")
             } else {
-                raw(initializerExpr)
+                operator("=")
+                if (multilineBatchIndent && '\n' in initializerExpr) {
+                    newline()
+                    indented {
+                        raw(KotlinTokenIndenter(initializerExpr, indentUnit).rewrite().removePrefix(indentUnit))
+                    }
+                } else {
+                    raw(initializerExpr)
+                }
             }
         }
 
@@ -647,6 +670,14 @@ internal class KotlinFileDocumentEmitter(
                     lineComment("port-lint: ${headerContext.portLintDirective} $relPath")
                 }
             }
+        }
+
+    fun emitRuntimeDeficitReports(reports: Set<String>): KotlinFileDocumentEmitter =
+        apply {
+            for (report in reports) {
+                lineComment("port-deficit: $report")
+            }
+            if (reports.isNotEmpty()) blankLine()
         }
 
     fun emitUnsignedOptInIfNeeded(needed: Boolean): KotlinFileDocumentEmitter =

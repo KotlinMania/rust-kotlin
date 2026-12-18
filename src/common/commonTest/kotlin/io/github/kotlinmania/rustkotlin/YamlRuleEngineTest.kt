@@ -119,14 +119,14 @@ class YamlRuleEngineTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource, FileHeaderContext(packageName = "sample.rules")).text
-        assertContains(kt, "MutableMap<String, List<UByte>>")
+        assertContains(kt, "MutableMap<RustAllocString, Vec<UByte, Global>>")
         assertContains(kt, "OnceCell<Int>")
         assertContains(kt, "MaybeUninit<ULong>")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.isNull")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.writeBytes")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.offsetFrom")
         assertContains(kt, "!ptr.isNull()")
-        assertContains(kt, "ptr.writeBytes(0.toUByte(), 4, PrimitiveLayouts.U32)")
+        assertContains(kt, "ptr.writeBytes(0.toUByte(), 4u.toUsize(), PrimitiveLayouts.U32)")
         assertContains(kt, "ptr.offsetFrom((other).asConstPtr(), PrimitiveLayouts.U32)")
         assertContains(kt, "if (cond) 10 else 20")
         assertContains(kt, "(bits).toRawBits().toUInt()")
@@ -165,17 +165,19 @@ class YamlRuleEngineTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource, FileHeaderContext(packageName = "sample.wave2")).text
-        assertContains(kt, "ArrayList(4)")
+        assertContains(kt, "Vec.withCapacity<Int>(4u.toUsize(), PrimitiveLayouts.I32)")
         assertContains(kt, "val boxed = 7")
-        assertContains(kt, "items.add(boxed)")
+        assertContains(kt, "items.push(boxed)")
         assertContains(kt, "val cow: String = text")
         assertContains(kt, ".takeIf { it.startsWith(\"pre_\") }?.removePrefix(\"pre_\")")
-        assertContains(kt, "(stripped).let { }")
-        assertContains(kt, "6.283185307179586")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.drop")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f64.TAU")
+        assertContains(kt, "drop(stripped)")
+        assertContains(kt, "val tau = TAU")
         assertContains(kt, "1.1920929E-7f")
         assertContains(kt, "32u")
         assertContains(kt, "opt?.let({ v -> v + 1 }) ?: 0")
-        assertContains(kt, "minOf(mapped, items.size)")
+        assertContains(kt, "minOf(mapped, items.len().toInt())")
     }
 
     @Test
@@ -209,8 +211,9 @@ class YamlRuleEngineTest {
         val kt = renderSingleKotlinFile(rustSource, headerCtx).text
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.MutPtr")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts")
-        assertContains(kt, "AddressableLocal(12, PrimitiveLayouts.I32)")
-        assertContains(kt, "return rawLen.toLong()")
+        assertContains(kt, "stackFrame.alloc(PrimitiveLayouts.I32, 12)")
+        assertContains(kt, "return withStackFrame { stackFrame ->")
+        assertContains(kt, "rawLen.toLong()")
     }
 
     @Test
@@ -235,13 +238,13 @@ class YamlRuleEngineTest {
                     when (srcFile.name) {
                         "type-and-method-patterns.yml" ->
                             original.replace(
-                                "replace: \"ArrayList({arg0})\"",
+                                "replace: \"Vec.withCapacity{turbofish}({arg0Usize})\"",
                                 "replace: \"CustomVecPool.allocate({arg0})\"",
                             )
                         "paths-consts-and-c-abi.yml" ->
                             original
                                 .replace(
-                                    "- { name: TAU, f32: \"6.2831855f\", f64: \"6.283185307179586\" }",
+                                    "- { name: TAU, f32: \"{coreNs}.num.f32.TAU\", f64: \"{coreNs}.num.f64.TAU\" }",
                                     "- { name: TAU, f32: \"6.28f\", f64: \"CustomMath.TAU_CONST\" }",
                                 ).replace(
                                     "- { match: \"unimplemented todo\", emptyTokens: true, replace: \"error(\\\"unsupported\\\")\" }",
@@ -268,7 +271,7 @@ class YamlRuleEngineTest {
                     renderSingleKotlinFile(rustSnippet, FileHeaderContext(packageName = "sample.custom")).text
                 }
             assertContains(customRendered, "CustomPanic.todoAbort()")
-            assertContains(customRendered, "CustomVecPool.allocate(16)")
+            assertContains(customRendered, "CustomVecPool.allocate(16u.toUsize())")
             assertContains(customRendered, "CustomMath.TAU_CONST")
 
             val inputRs = KmPath("$customDir/probe.rs")
@@ -285,13 +288,14 @@ class YamlRuleEngineTest {
             )
             val cliKt = SystemFileSystem.readString(outputKt)
             assertContains(cliKt, "CustomPanic.todoAbort()")
-            assertContains(cliKt, "CustomVecPool.allocate(16)")
+            assertContains(cliKt, "CustomVecPool.allocate(16u.toUsize())")
             assertContains(cliKt, "CustomMath.TAU_CONST")
 
             val restoredDefault = renderSingleKotlinFile(rustSnippet, FileHeaderContext(packageName = "sample.restored")).text
             assertContains(restoredDefault, "error(\"unsupported\")")
-            assertContains(restoredDefault, "ArrayList(16)")
-            assertContains(restoredDefault, "6.283185307179586")
+            assertContains(restoredDefault, "Vec.withCapacity<Int>(16u.toUsize(), PrimitiveLayouts.I32)")
+            assertContains(restoredDefault, "import io.github.kotlinmania.rustlang.core.num.f64.TAU")
+            assertContains(restoredDefault, "return TAU")
         } finally {
             cleanupCustomDir()
         }
@@ -347,7 +351,7 @@ class YamlRuleEngineTest {
         assertContains(kt, "2u.toUByte()")
         assertContains(kt, "check(flag) { \"bad \$label\" }")
         assertContains(kt, "val cloned = shared")
-        assertContains(kt, "val owned = \"hello\"")
+        assertContains(kt, "val owned = RustAllocString.from(\"hello\")")
         assertContains(kt, "MutPtr(0L)")
         assertContains(kt, "val idx = s.indexOf(':')")
         assertContains(kt, "label.uppercase()")

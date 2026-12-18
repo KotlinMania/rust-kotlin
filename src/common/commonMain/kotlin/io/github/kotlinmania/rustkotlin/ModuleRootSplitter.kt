@@ -5,6 +5,7 @@ import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UseTree
@@ -114,6 +115,12 @@ internal sealed class ModuleRootChunkBucket(
         if (idx == 0) "$modulePascalName$stem.kt" else "$modulePascalName$stem${idx + 1}.kt"
 }
 
+/** `sealed::Sealed`, the marker [isSealedMarkerInlineMod] leaves out: neither a bound nor an impl of it is written. */
+internal fun isSealedMarkerPath(path: Path): Boolean {
+    val segments = path.segments.toList().map { it.ident.toString() }
+    return segments.size >= 2 && segments.last() == "Sealed" && segments[segments.size - 2] in setOf("private", "sealed")
+}
+
 internal fun isSealedMarkerInlineMod(item: Item.Mod): Boolean {
     val content = item.content as? ModContent.Inline ?: return false
     return item.vis !is Visibility.Public &&
@@ -161,6 +168,7 @@ internal fun selectSplitCandidateInlineModsForFile(file: File): List<Item.Mod> {
                 !itemHasDocOnlyCfg(modItem) &&
                 !hasCfgTestModAttribute(modItem.attrs) &&
                 !isSealedMarkerInlineMod(modItem) &&
+                !isRustCompilerSymbolRegistrationModule(modItem) &&
                 modItem.ident.toString().removePrefix("r#") !in setOf("tests", "test")
         }
     if (candidates.isEmpty()) return emptyList()
@@ -439,7 +447,7 @@ internal fun emitSplitInlineModCompanions(
                     macroWrapperSpansByTargetOffset = macroWrapperSpansByTargetOffset,
                     headerContext = childHeader,
                 )
-            val childText = childEmitter.emitFile()
+            val childText = TranslationSession.partialEmission?.within(rawMod) { childEmitter.emitFile() } ?: childEmitter.emitFile()
             if (hasEmittedKotlinDeclarations(childText)) {
                 out +=
                     CompanionInteropFile(
@@ -529,14 +537,21 @@ internal fun translateModuleRootIntoFocusedChunks(
     source: String,
     modulePascalName: String,
     headerContext: FileHeaderContext,
+    cfgModuleEmission: CfgModuleEmission? = null,
 ): List<ModuleRootChunkTranslation> =
     TranslationSessionGuard.withHeaderContext(headerContext, preserveSharedModuleFile = true) { sessionAllowStdlibDestructors ->
         val recognized = recognizeRust(source)
         if (isDocOnlyCfgAttribute(recognized.file.attrs)) return@withHeaderContext emptyList()
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = sessionAllowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
-        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
-        val expandedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
+        val module =
+            when (cfgModuleEmission) {
+                is CfgModuleEmission.Common -> recognized.file.copy(items = cfgModuleEmission.dispatcher.commonItems(recognized.file))
+                is CfgModuleEmission.Actual -> recognized.file.copy(items = cfgModuleEmission.dispatcher.actualItems(recognized.file))
+                null -> recognized.file
+            }
+        val macroExpansion = expandFileMacroRules(module, headerContext)
+        val expandedFile = flattenPrivateDefinitionInlineMods(preparedForEmission(macroExpansion.file))
         if (TranslationSession.sourceLayoutFile == null) TranslationSession.sourceLayoutFile = expandedFile
 
         val substantiveItems =
@@ -549,7 +564,7 @@ internal fun translateModuleRootIntoFocusedChunks(
                     else -> true
                 }
             }
-        if (substantiveItems.isEmpty()) {
+        if (substantiveItems.isEmpty() && cfgModuleEmission == null) {
             return@withHeaderContext emptyList()
         }
 
@@ -635,7 +650,8 @@ internal fun translateModuleRootIntoFocusedChunks(
                 portLintSourcePath = null,
                 portLintDirective = "none",
                 isModuleRootSource = true,
-                moduleDeclaredTypeNames = fullInspector.declaredTypeNames.toSet(),
+                moduleDeclaredTypeNames = fullInspector.declaredTypeNames + cfgModuleEmission?.dispatcher?.typeNames.orEmpty(),
+                moduleDeclaredNominalTypeNames = (fullInspector.declaredTypeNames - fullInspector.typeAliasTargets.keys),
             )
         val sharedDeclaredTypeNames = fullInspector.declaredTypeNames.toMutableSet()
         val sharedSamNamesByShape = linkedMapOf<String, String>()
@@ -654,6 +670,17 @@ internal fun translateModuleRootIntoFocusedChunks(
                         ?: fullInspector.typeAliasTargets[rustTypeIdentToKotlin(simple)]
                 },
                 resolveParamEnumSpec = { ktType -> latestEmitter?.resolveSameFileEnumParamSpec(ktType, fullInspector) },
+                resolveImportedSymbolPkg = { simple ->
+                    val em = latestEmitter
+                    em?.importedSimpleNameToPkg?.get(simple)
+                        ?: em
+                            ?.scopeBuilder
+                            ?.resolveModuleBinding(simple)
+                            ?.takeIf { !it.isModuleImport }
+                            ?.importedPath
+                            ?.substringBeforeLast('.', missingDelimiterValue = "")
+                            ?.takeIf { it.isNotEmpty() }
+                },
             )
         fun headerForChunk(chunkFileName: String): FileHeaderContext =
             if (chunkHeader.testClassName != null) {
@@ -682,11 +709,18 @@ internal fun translateModuleRootIntoFocusedChunks(
                 sharedSamNamesByShape = if (includeSharedState) sharedSamNamesByShape else null,
                 sharedSamDefaultsByName = if (includeSharedState) sharedSamDefaultsByName else null,
                 sharedSamFnPtrByName = if (includeSharedState) sharedSamFnPtrByName else null,
+                cfgModuleEmission = cfgModuleEmission,
             )
         }
 
         val emittedChunks = mutableListOf<ModuleRootChunkTranslation>()
-        for ((chunkFileName, chunkItems) in plannedChunks) {
+        val chunks =
+            if (cfgModuleEmission != null) {
+                listOf("${modulePascalName}Functions.kt" to substantiveItems)
+            } else {
+                plannedChunks
+            }
+        for ((chunkFileName, chunkItems) in chunks) {
             val emitter = buildChunkEmitter(chunkFileName, chunkItems, includeSharedState = true)
             latestEmitter = emitter
             val text = emitter.emitFile()
