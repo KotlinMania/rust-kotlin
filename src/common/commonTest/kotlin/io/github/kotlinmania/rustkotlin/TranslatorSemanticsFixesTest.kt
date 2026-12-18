@@ -1740,4 +1740,50 @@ class TranslatorSemanticsFixesTest {
         assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in kt, kt)
         assertFalse("import io.github.kotlinmania.rustlang.core.ptr.mutptr.len" in kt, kt)
     }
+
+    @Test
+    fun crossFileDerefTargetResolvesInsteadOfTargetAssocPlaceholderOnLenCalls() {
+        val files =
+            translateCrate(
+                "deref-target-len",
+                "lib.rs" to "pub mod boxed_limbs;\npub mod caller;",
+                "boxed_limbs.rs" to
+                    """
+                    use core::marker::PhantomData;
+                    use core::ops::{Deref, DerefMut};
+                    pub struct BoxedLimbs<M> {
+                        limbs: [u64; 2],
+                        m: PhantomData<M>,
+                    }
+                    impl<M> Deref for BoxedLimbs<M> {
+                        type Target = [u64];
+                        fn deref(&self) -> &Self::Target {
+                            &self.limbs
+                        }
+                    }
+                    impl<M> DerefMut for BoxedLimbs<M> {
+                        fn deref_mut(&mut self) -> &mut Self::Target {
+                            &mut self.limbs
+                        }
+                    }
+                    """.trimIndent(),
+                "caller.rs" to
+                    """
+                    use crate::boxed_limbs::BoxedLimbs;
+                    use core::ops::Deref;
+                    pub struct Elem<M> {
+                        pub limbs: BoxedLimbs<M>,
+                    }
+                    pub fn check_len<M>(a: &Elem<M>, _s: &str, _p: *const u8) -> usize {
+                        a.limbs.deref().len() + a.limbs.len()
+                    }
+                    """.trimIndent(),
+            )
+        val callerKt = files("common/commonMain:caller/Caller.kt")
+        assertContains(callerKt, "a.limbs.deref().size.toUsize()")
+        assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in callerKt, callerKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in callerKt, callerKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.mutptr.len" in callerKt, callerKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.slice.len" in callerKt, callerKt)
+    }
 }

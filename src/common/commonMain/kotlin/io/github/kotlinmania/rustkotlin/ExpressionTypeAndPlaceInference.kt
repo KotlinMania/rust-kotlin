@@ -2574,6 +2574,12 @@ private class ExprTypeInferenceEngine(
                         ?: inner
                 return if (rawMethod == "as_mut_ptr") "MutPtr<$pointee>" else "ConstPtr<$pointee>"
             }
+            if (rawMethod == "deref" || rawMethod == "deref_mut") {
+                val cleanRecv = lazyRecvType?.removeSuffix("?")?.trim()
+                if (!cleanRecv.isNullOrEmpty()) {
+                    resolveDerefCallReturnType(rawMethod, cleanRecv)?.let { return it }
+                }
+            }
             if (recvParsed != null &&
                 recvParsed.typeArgs.isNotEmpty() &&
                 recvParsed.simpleName !in setOf("Option", "RustOption")
@@ -2675,7 +2681,11 @@ private class ExprTypeInferenceEngine(
                         KotlinTokenWalker(substituted)
                             .collectFilteredIdentifiers()
                             .any { it in formalSet && it !in emitter.activeTypeParamNames && it !in subst }
-                    if (!remainingUnbound && substituted.isNotEmpty() && substituted !in setOf("Any", "Any?", "*")) {
+                    if (!remainingUnbound &&
+                        substituted.isNotEmpty() &&
+                        substituted !in setOf("Any", "Any?", "*", "Target") &&
+                        !substituted.endsWith(".Target")
+                    ) {
                         return substituted
                     }
                     emitter.extraTypePathImports.clear()
@@ -3541,6 +3551,20 @@ private class ExprTypeInferenceEngine(
         }
     }
 
+    private fun resolveDerefCallReturnType(
+        rawMethod: String,
+        recvTy: String,
+    ): String? {
+        val derefTarget = emitter.resolveDirectDerefTarget(recvTy) ?: return null
+        val cleanTarget = derefTarget.removeSuffix("?").trim()
+        if (cleanTarget.isEmpty() || cleanTarget == "Target" || cleanTarget.endsWith(".Target")) return null
+        return if (rawMethod == "deref_mut" && cleanTarget.startsWith("List<")) {
+            "MutableList<${cleanTarget.removePrefix("List<")}"
+        } else {
+            cleanTarget
+        }
+    }
+
     private fun resolveBareMethodAssocReturn(
         ownerKt: String,
         recvTy: String,
@@ -3634,6 +3658,9 @@ private class ExprTypeInferenceEngine(
         emitter.mutablePlaceReturnType(rawOwnerKt, rawMethod)?.let { return it }
         if (ownerKt != rawOwnerKt) {
             emitter.mutablePlaceReturnType(ownerKt, rawMethod)?.let { return it }
+        }
+        if ((rawMethod == "deref" || rawMethod == "deref_mut") && expr.args.isEmpty()) {
+            resolveDerefCallReturnType(rawMethod, recvTy)?.let { return it }
         }
         val explicitMethodTypeArgs =
             expr.turbofish
