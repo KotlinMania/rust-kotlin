@@ -1294,6 +1294,7 @@ internal class MatchArmBindingExtractor(
                     subjectAlreadySmartCast = subjectAlreadySmartCast,
                     mutRefWritebackTarget = mutRefWritebackTarget,
                     writebackLinesOut = writebackLinesOut,
+                    knownSubjectType = knownSubjectType,
                     knownSubjectSynType = knownSubjectSynType,
                 )
             is Pat.Struct -> {
@@ -1479,6 +1480,7 @@ internal class MatchArmBindingExtractor(
         subjectAlreadySmartCast: Boolean,
         mutRefWritebackTarget: String?,
         writebackLinesOut: MutableList<String>?,
+        knownSubjectType: String? = null,
         knownSubjectSynType: SynType? = null,
     ): List<String> {
         val elems = pat.elems.toList()
@@ -1499,11 +1501,18 @@ internal class MatchArmBindingExtractor(
                     "($subjectText)!!"
                 }
             val someSyn = unwrapSynTypePathArg(effectiveSubjectSyn, setOf("Option"), 0)
+            val someRenderedTy =
+                (knownSubjectType ?: emitter.resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false))
+                    ?.trim()
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
             return extract(
                 elems[0],
                 erasedAccess,
                 indent,
                 subjectAlreadySmartCast = subjectAlreadySmartCast && erasedAccess == subjectText,
+                knownSubjectType = someRenderedTy,
                 knownSubjectSynType = someSyn,
             )
         }

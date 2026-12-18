@@ -623,6 +623,18 @@ internal class KotlinJ2KEmitter(
         extraTypePathImports.addAll(child.extraTypePathImports)
         operatorImports.addAll(child.operatorImports)
         hoistedLocalUseImports.addAll(child.hoistedLocalUseImports)
+        memberResolvedCloneCallCount += child.memberResolvedCloneCallCount
+        memberResolvedLenCallCount += child.memberResolvedLenCallCount
+        for ((k, v) in child.memberResolvedCoreExtCounts) {
+            memberResolvedCoreExtCounts[k] = (memberResolvedCoreExtCounts[k] ?: 0) + v
+        }
+        for ((k, pkgs) in child.observedCoreExtTargetPkgs) {
+            observedCoreExtTargetPkgs.getOrPut(k) { hashSetOf() }.addAll(pkgs)
+        }
+        for ((k, v) in child.observedCoreExtCallCounts) {
+            observedCoreExtCallCounts[k] = (observedCoreExtCallCounts[k] ?: 0) + v
+        }
+        unclassifiedCoreExtCalls.addAll(child.unclassifiedCoreExtCalls)
         for ((k, v) in child.importedSimpleNameToPkg) {
             if (k !in importedSimpleNameToPkg) importedSimpleNameToPkg[k] = v
         }

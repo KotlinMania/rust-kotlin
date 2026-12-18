@@ -1205,7 +1205,11 @@ internal fun KotlinJ2KEmitter.sanitizeBatchBlockLocals(lines: MutableList<String
             }
             continue
         }
-        if (tailLines.isNotEmpty() && !KotlinTokenWalker(decl.rhs).hasUnclosedDelimiters()) continue
+        if (tailLines.isNotEmpty()) {
+            if (!KotlinTokenWalker(decl.rhs).hasUnclosedDelimiters()) continue
+            val prefixBeforeLast = (listOf(decl.rhs) + tailLines.dropLast(1)).joinToString("\n")
+            if (!KotlinTokenWalker(prefixBeforeLast).hasUnclosedDelimiters()) continue
+        }
         val fullRhs = if (tailLines.isEmpty()) decl.rhs else (listOf(decl.rhs).filter { it.isNotEmpty() } + tailLines).joinToString("\n")
         if (!afterWalker.containsIdentifier(decl.ident)) {
             val keptLine =
@@ -3651,6 +3655,8 @@ internal fun KotlinJ2KEmitter.registerInferredListElemImportIfNeeded(elemType: S
         '?' in clean ||
         resolveNumericKind(clean) != null ||
         clean in setOf("Boolean", "Char", "String", "Unit", "Any", "Nothing") ||
+        clean in activeTypeParamNames ||
+        (clean.length == 1 && clean[0] in 'A'..'Z') ||
         clean in inspector.declaredTypeNames ||
         clean in importedSimpleNameToPkg
     ) {

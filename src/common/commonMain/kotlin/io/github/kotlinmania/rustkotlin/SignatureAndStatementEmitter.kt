@@ -3222,6 +3222,7 @@ private class TypeParamWitnessAnalyzer(
     ) {
         for (ident in KotlinTokenWalker(renderedTy).collectFilteredIdentifiers()) {
             if (ident.firstOrNull()?.isUpperCase() == true &&
+                !(ident.length == 1 && ident[0] in 'A'..'Z') &&
                 ident !in emitter.activeTypeParamNames &&
                 ident !in emitter.inspector.declaredTypeNames &&
                 ident !in emitter.importedSimpleNameToPkg &&

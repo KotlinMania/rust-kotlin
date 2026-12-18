@@ -255,7 +255,6 @@ internal class CallLoweringContext(
         resolvedStandaloneStatic?.let { callee = emitter.bindOrQualifyResolvedCrossSymbol(it.kotlinFunction) }
         resolveLocalStructStaticCall()?.let { callee = it }
         val plainCalleeBase = calleeShape.basePath
-        registerPrimitiveConvertImportIfNeeded(plainCalleeBase)
         emitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase)
         val calleeParamNumericKinds = resolveCalleeParamNumericKinds(plainCalleeBase)
         val subslicePreStmts = mutableListOf<String>()
@@ -1205,6 +1204,7 @@ internal class CallLoweringContext(
                 }
             }
         }
+        registerPrimitiveConvertImportIfNeeded(plainCalleeBase)
         return renderFinalCallWithAdapters(plainCalleeBase, explicitGenericArgs, fullArgs, savedParseTarget, subslicePreStmts, subslicePostStmts)
     }
 

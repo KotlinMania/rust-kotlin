@@ -1200,4 +1200,117 @@ class TranslatorSemanticsFixesTest {
         assertContains(fnReturnTypes["Input.len"].orEmpty(), "Usize")
         assertContains(fnReturnTypes["Input.offset"].orEmpty(), "Isize")
     }
+
+    @Test
+    fun preservesMultilineTupleStructDestructuringAndEliminatesResidualUnusedImports() {
+        val files =
+            translateCrate(
+                "residualimports",
+                "lib.rs" to "pub mod der;\npub mod elem;\npub mod iter;\npub mod wrap;",
+                "der.rs" to
+                    """
+                    #[repr(u8)]
+                    pub enum Tag {
+                        BitString = 0x03,
+                    }
+
+                    impl Tag {
+                        pub const fn into(self) -> u8 {
+                            self as u8
+                        }
+                    }
+
+                    impl From<Tag> for usize {
+                        fn from(tag: Tag) -> Self {
+                            Self::from(Tag::into(tag))
+                        }
+                    }
+
+                    pub fn expect_tag(tag: Tag, actual_tag: u8) -> bool {
+                        usize::from(tag) == usize::from(actual_tag)
+                    }
+                    """.trimIndent(),
+                "elem.rs" to
+                    """
+                    #[derive(Clone, Copy)]
+                    pub struct Elem {
+                        pub limbs: [u64; 2],
+                    }
+
+                    #[cfg(test)]
+                    mod tests {
+                        use super::Elem;
+
+                        fn consume_elem() -> Elem {
+                            Elem { limbs: [1, 2] }
+                        }
+
+                        #[test]
+                        fn elem_copy_uses_clone_without_ext_import() {
+                            let a = consume_elem();
+                            let mut actual = a;
+                            actual.limbs[0] = 3;
+                            assert!(actual.limbs[0] != a.limbs[0]);
+                        }
+                    }
+                    """.trimIndent(),
+                "iter.rs" to
+                    """
+                    pub struct ArrayFlatMap<I> {
+                        pub inner: I,
+                    }
+
+                    impl<I: ExactSizeIterator> Iterator for ArrayFlatMap<I> {
+                        type Item = u8;
+                        fn next(&mut self) -> Option<Self::Item> {
+                            None
+                        }
+                    }
+
+                    impl<I: ExactSizeIterator> ExactSizeIterator for ArrayFlatMap<I> {}
+
+                    impl<I> ArrayFlatMap<I> {
+                        pub fn new(inner: I) -> Option<Self> {
+                            Some(Self { inner })
+                        }
+                    }
+
+                    #[cfg(test)]
+                    mod tests {
+                        use super::ArrayFlatMap;
+
+                        #[test]
+                        fn if_let_some_exact_size_iter_len_does_not_import_slice_len() {
+                            let src = [1u8, 2u8];
+                            if let Some(mapped) = ArrayFlatMap::new(src.iter()) {
+                                let _n = mapped.len();
+                            }
+                        }
+                    }
+                    """.trimIndent(),
+                "wrap.rs" to
+                    """
+                    pub struct My<T>(pub T);
+
+                    pub fn compute(a: u64, b: u64, c: u64) -> My<u64> {
+                        My(a + b + c)
+                    }
+
+                    pub fn use_multiline_destructure(very_long_first_arg: u64, very_long_second_arg: u64, very_long_third_arg: u64) -> u64 {
+                        let My(out) = compute(very_long_first_arg, very_long_second_arg, very_long_third_arg);
+                        out
+                    }
+                    """.trimIndent(),
+            )
+        val der = files("common/commonMain:der/Der.kt")
+        assertFalse("import io.github.kotlinmania.rustlang.core.convert.num.from" in der, der)
+        val elemTest = files("common/commonTest:elem/ElemInlineTests.kt")
+        assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in elemTest, elemTest)
+        val iterTest = files("common/commonTest:iter/IterInlineTests.kt")
+        assertFalse("import io.github.kotlinmania.rustlang.core.slice.len" in iterTest, iterTest)
+        assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in iterTest, iterTest)
+        val wrap = files("common/commonMain:wrap/Wrap.kt")
+        assertContains(wrap, "val tupleStructVal = compute(")
+        assertContains(wrap, "val out = tupleStructVal.value")
+    }
 }
