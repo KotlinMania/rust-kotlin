@@ -2505,6 +2505,7 @@ internal fun KotlinJ2KEmitter.renderExprWhile(expr: Expr.While, indent: String, 
                         indent = indent,
                         selfTypeName = selfTypeName,
                         leadingInjectedLines = bindingLines,
+                        discardLastStmtValue = true,
                     )
                 }
             return "while (true) $bodyBlock"
