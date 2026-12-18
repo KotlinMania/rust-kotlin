@@ -2171,7 +2171,7 @@ private fun KotlinJ2KEmitter.renderAndLetChainIf(
         val failureBranches =
             chain.map { part ->
                 if (part is Expr.Let) placement += "    "
-                renderElseBranchSuffix(ifExpr, placement, selfTypeName).ifEmpty { " else {}" }.also { placement += "    " }
+                renderElseBranchSuffix(ifExpr, placement, selfTypeName).also { placement += "    " }
             }
         var usedAfter = collectUsedRawIdentsInBlock(ifExpr.thenBranch)
         val subsequentUses =
@@ -2224,7 +2224,8 @@ private fun KotlinJ2KEmitter.renderAndLetChainIf(
                         usedBodyIdents = subsequentUses[index],
                     )
                 recordOptionLetPatternLocalTypes(part.pat, part.expr, selfTypeName)
-                "run {\n${branchIndent}val $subject = $rhs\n${branchIndent}if ($check) ${renderSuccess(bindings)}$failure\n$stepIndent}"
+                val trailingUnit = if (failure.isEmpty()) "\n${branchIndent}Unit" else ""
+                "run {\n${branchIndent}val $subject = $rhs\n${branchIndent}if ($check) ${renderSuccess(bindings)}$failure$trailingUnit\n$stepIndent}"
             }
         }
 
@@ -2370,8 +2371,8 @@ private fun KotlinJ2KEmitter.tryRenderLetCondIf(
                     "when (val $subjectVar = $rhsText) {\n${armIndent}null -> $elseBody\n${armIndent}else -> $thenBlock\n$indent}"
                 }
             boolCond != null -> {
-                val failure = if (unwrappedPat is Pat.Tuple) " else $elseBody" else elsePart
-                "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if ($boolCond) $thenBlock$failure\n$indent}"
+                val trailingUnit = if (ifExpr.elseBranch == null && unwrappedPat is Pat.Tuple) "\n${armIndent}Unit" else ""
+                "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if ($boolCond) $thenBlock$elsePart$trailingUnit\n$indent}"
             }
             typeCheckTarget != null ->
                 if (subjectHasVar) {

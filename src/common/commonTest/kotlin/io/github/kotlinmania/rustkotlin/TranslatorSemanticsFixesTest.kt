@@ -1552,4 +1552,26 @@ class TranslatorSemanticsFixesTest {
         assertContains(commonKt, "@kotlin.jvm.JvmName(\"ContextInnerOverload2\")")
         assertContains(commonKt, "public fun Context<KeyB>.inner(): UInt = 2u")
     }
+
+    @Test
+    fun letTupleAndLetChainWithoutElseOmitEmptyElseBlock() {
+        val kt =
+            renderSingleKotlinFile(
+                source =
+                    """
+                    pub fn demo(cond: bool, x: Option<u32>, y: Option<u32>) -> u32 {
+                        if let (Some(a), Some(b)) = (x, y) {
+                            return a + b;
+                        }
+                        if cond && let Some(a) = x {
+                            return a;
+                        }
+                        0
+                    }
+                    """.trimIndent(),
+            ).text
+        assertFalse("else {}" in kt, kt)
+        assertFalse("else {" in kt, kt)
+        assertContains(kt, "Unit\n    }")
+    }
 }
