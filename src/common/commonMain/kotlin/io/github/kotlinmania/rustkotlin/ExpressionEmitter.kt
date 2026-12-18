@@ -942,17 +942,47 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
         is Expr.While -> renderExprWhile(expr, indent, selfTypeName)
         is Expr.ForLoop -> renderExprForLoop(expr, indent, selfTypeName)
         is Expr.Loop -> {
-            if (loopHasValueBreak(expr.body)) {
+            val rustLabel =
+                expr.label
+                    ?.name
+                    ?.ident
+                    ?.toString()
+                    ?.removePrefix("r#")
+            if (loopHasValueBreak(expr.body, rustLabel)) {
                 val loopLabel = "loopBlock${closureLabelCounter++}"
                 val prevLoopLabel = currentLoopBreakLabel
+                val prevLabeledValueLabels = currentLabeledLoopValueBreakLabels
+                val prevLabeledBreakLabels = currentLabeledLoopBreakLabels
+                val ktWhileLabel =
+                    rustLabel?.let { "${rustValueIdentToKotlin(it)}Loop${closureLabelCounter++}" }
                 currentLoopBreakLabel = loopLabel
+                if (rustLabel != null) {
+                    currentLabeledLoopValueBreakLabels = currentLabeledLoopValueBreakLabels + (rustLabel to loopLabel)
+                    if (ktWhileLabel != null) {
+                        currentLabeledLoopBreakLabels = currentLabeledLoopBreakLabels + (rustLabel to ktWhileLabel)
+                    }
+                }
                 val body =
                     try {
                         renderBlock(expr.body, "$indent    ", selfTypeName)
                     } finally {
                         currentLoopBreakLabel = prevLoopLabel
+                        currentLabeledLoopValueBreakLabels = prevLabeledValueLabels
+                        currentLabeledLoopBreakLabels = prevLabeledBreakLabels
                     }
-                "run $loopLabel@{\n$indent    while (true) $body\n$indent    error(\"unreachable\")\n$indent}"
+                val whileHeader = if (ktWhileLabel != null) "$ktWhileLabel@ while (true)" else "while (true)"
+                "run $loopLabel@{\n$indent    $whileHeader $body\n$indent    error(\"unreachable\")\n$indent}"
+            } else if (rustLabel != null) {
+                val ktWhileLabel = "${rustValueIdentToKotlin(rustLabel)}Loop${closureLabelCounter++}"
+                val prevLabeledBreakLabels = currentLabeledLoopBreakLabels
+                currentLabeledLoopBreakLabels = currentLabeledLoopBreakLabels + (rustLabel to ktWhileLabel)
+                val body =
+                    try {
+                        renderBlock(expr.body, indent, selfTypeName)
+                    } finally {
+                        currentLabeledLoopBreakLabels = prevLabeledBreakLabels
+                    }
+                "$ktWhileLabel@ while (true) $body"
             } else {
                 val body = renderBlock(expr.body, indent, selfTypeName)
                 "while (true) $body"
@@ -992,15 +1022,31 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
             if (valExpr != null) "$retKw $valExpr" else retKw
         }
         is Expr.Break -> {
+            val rustLabel =
+                expr.label
+                    ?.ident
+                    ?.toString()
+                    ?.removePrefix("r#")
             val valExpr = expr.expr?.let { renderExpr(it, indent, selfTypeName) }
-            val activeLoopLabel = currentLoopBreakLabel
+            val activeLoopLabel = rustLabel?.let { currentLabeledLoopValueBreakLabels[it] } ?: currentLoopBreakLabel
             if (valExpr != null && activeLoopLabel != null) {
                 "return@$activeLoopLabel $valExpr"
+            } else if (rustLabel != null) {
+                currentLabeledLoopBreakLabels[rustLabel]?.let { "break@$it" }
+                    ?: currentLabeledLoopValueBreakLabels[rustLabel]?.let { "return@$it Unit" }
+                    ?: "break"
             } else {
                 "break"
             }
         }
-        is Expr.Continue -> "continue"
+        is Expr.Continue -> {
+            val rustLabel =
+                expr.label
+                    ?.ident
+                    ?.toString()
+                    ?.removePrefix("r#")
+            rustLabel?.let { currentLabeledLoopBreakLabels[it] }?.let { "continue@$it" } ?: "continue"
+        }
         is Expr.Let -> renderIfLetCondition(expr.pat, expr.expr, indent, selfTypeName)
         is Expr.Macro ->
             CoreIntrinsicLowering.renderConstEvalSelectMacro(expr.mac, this, indent, selfTypeName)
@@ -1855,6 +1901,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     val hasDirectReturn = exprContainsDirectClosureReturn(expr.body)
     val prevLabel = currentClosureLabel
     val prevLoopBreakLabel = currentLoopBreakLabel
+    val prevLabeledLoopValueBreakLabels = currentLabeledLoopValueBreakLabels
+    val prevLabeledLoopBreakLabels = currentLabeledLoopBreakLabels
     val prevEnclosingRet = currentEnclosingReturnRenderedType
     val prevEnclosingSynRet = currentEnclosingReturnSynType
     val prevExpectedKind = currentExpectedNumericKind
@@ -1872,6 +1920,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     currentClosureExpectedParamTypes = emptyMap()
     currentClosureExpectedReturnType = null
     currentLoopBreakLabel = null
+    currentLabeledLoopValueBreakLabels = emptyMap()
+    currentLabeledLoopBreakLabels = emptyMap()
     inLocalInitializerPosition = false
     val assignedLabel =
         if (hasDirectReturn) {
@@ -2193,6 +2243,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         scopeBuilder.exitDef()
         currentClosureLabel = prevLabel
         currentLoopBreakLabel = prevLoopBreakLabel
+        currentLabeledLoopValueBreakLabels = prevLabeledLoopValueBreakLabels
+        currentLabeledLoopBreakLabels = prevLabeledLoopBreakLabels
         currentEnclosingReturnRenderedType = prevEnclosingRet
         outerEnclosingReturnRenderedType = prevOuterEnclosingRet
         currentEnclosingReturnSynType = prevEnclosingSynRet
@@ -2241,17 +2293,52 @@ internal fun endsInEndlessLoop(body: Expr): Boolean {
     return !visitor.matched
 }
 
-internal fun loopHasValueBreak(block: Block): Boolean {
+internal fun loopHasValueBreak(block: Block, loopLabel: String? = null): Boolean {
+    var nestedLoopDepth = 0
     val visitor =
         object : ScopedPredicateAstVisitor(skipNestedClosures = true) {
-            override fun visitExprLoop(e: Expr.Loop) {}
+            override fun visitExprLoop(e: Expr.Loop) {
+                if (loopLabel == null) return
+                nestedLoopDepth++
+                try {
+                    super.visitExprLoop(e)
+                } finally {
+                    nestedLoopDepth--
+                }
+            }
 
-            override fun visitExprWhile(e: Expr.While) {}
+            override fun visitExprWhile(e: Expr.While) {
+                if (loopLabel == null) return
+                nestedLoopDepth++
+                try {
+                    super.visitExprWhile(e)
+                } finally {
+                    nestedLoopDepth--
+                }
+            }
 
-            override fun visitExprForLoop(e: Expr.ForLoop) {}
+            override fun visitExprForLoop(e: Expr.ForLoop) {
+                if (loopLabel == null) return
+                nestedLoopDepth++
+                try {
+                    super.visitExprForLoop(e)
+                } finally {
+                    nestedLoopDepth--
+                }
+            }
 
             override fun visitExprBreak(e: Expr.Break) {
-                if (e.expr != null) markMatched()
+                if (e.expr == null) return
+                val breakLabel =
+                    e.label
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#")
+                if ((nestedLoopDepth == 0 && (breakLabel == null || breakLabel == loopLabel)) ||
+                    (nestedLoopDepth > 0 && loopLabel != null && breakLabel == loopLabel)
+                ) {
+                    markMatched()
+                }
             }
         }
     visitor.visitBlock(block)

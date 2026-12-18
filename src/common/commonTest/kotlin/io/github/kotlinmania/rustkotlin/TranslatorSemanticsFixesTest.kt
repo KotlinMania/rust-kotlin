@@ -1786,4 +1786,184 @@ class TranslatorSemanticsFixesTest {
         assertFalse("import io.github.kotlinmania.rustlang.core.ptr.mutptr.len" in callerKt, callerKt)
         assertFalse("import io.github.kotlinmania.rustlang.core.slice.len" in callerKt, callerKt)
     }
+
+    @Test
+    fun crateResultTypeAliasSubstitutesTypeParamForOkAndErrConstructors() {
+        val files =
+            translateCrate(
+                "result-alias-subst",
+                "lib.rs" to
+                    """
+                    pub enum Error { Version }
+                    pub enum Status<T> { Complete(T), Partial }
+                    pub type Result<T> = core::result::Result<Status<T>, Error>;
+                    pub fn parse(flag: u8) -> Result<u8> {
+                        if flag == 0 {
+                            Ok(Status::Partial)
+                        } else if flag == 1 {
+                            Ok(Status::Complete(flag))
+                        } else {
+                            Err(Error::Version)
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val fnsKt = files("common/commonMain:DemoFunctions.kt")
+        assertContains(fnsKt, "RustResult.Ok<Status<UByte>, Error>(Status.Partial())")
+        assertContains(fnsKt, "RustResult.Ok<Status<UByte>, Error>(Status.Complete(flag))")
+        assertContains(fnsKt, "RustResult.Err<Status<UByte>, Error>(Error.Version)")
+    }
+
+    @Test
+    fun macroRulesMultiPunctFatArrowStopDoesNotSplitInclusiveRangePattern() {
+        val rust =
+            """
+            macro_rules! next {
+                (${'$'}bytes:ident) => {
+                    match ${'$'}bytes.next() {
+                        Some(b) => b,
+                        None => return None,
+                    }
+                };
+            }
+            macro_rules! expect {
+                (${'$'}bytes:ident.next() == ${'$'}pat:pat => ${'$'}ret:expr) => {
+                    expect!(next!(${'$'}bytes) => ${'$'}pat |? ${'$'}ret)
+                };
+                (${'$'}e:expr => ${'$'}pat:pat |? ${'$'}ret:expr) => {
+                    match ${'$'}e {
+                        v@${'$'}pat => v,
+                        _ => return ${'$'}ret,
+                    }
+                };
+            }
+            pub fn parse_digit(bytes: &mut core::slice::Iter<u8>) -> Option<u8> {
+                let d = expect!(bytes.next() == b'0'..=b'9' => None);
+                Some(d - b'0')
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("expect(bytes" in kt, kt)
+        assertContains(kt, "48u.toUByte()..57u.toUByte()")
+    }
+
+    @Test
+    fun labeledLoopValueBreakAndContinueTargetOuterLoop() {
+        val rust =
+            """
+            pub fn scan(bytes: &[u8]) -> &[u8] {
+                let mut i = 0usize;
+                let value_slice = 'value: loop {
+                    'ws: loop {
+                        if i >= bytes.len() {
+                            break 'value &bytes[0..0];
+                        }
+                        if bytes[i] == b' ' {
+                            i += 1;
+                            continue 'ws;
+                        }
+                        break 'value &bytes[i..];
+                    }
+                };
+                value_slice
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "val valueSlice =")
+        assertContains(kt, "run loopBlock")
+        assertContains(kt, "continue@wsLoop")
+        assertContains(kt, "return@loopBlock")
+    }
+
+    @Test
+    fun tryFromSliceWitnessForByteArrayAndTypeAliasGeneratesLengthCheckedUByteArray() {
+        val rust =
+            """
+            pub const BLOCK_SIZE: usize = 8;
+            pub type ByteBlock = [u8; BLOCK_SIZE];
+            pub fn peek_n<U>(buf: &[u8], n: usize) -> Option<U>
+            where
+                U: for<'a> TryFrom<&'a [u8]>,
+            {
+                let sub = buf.get(..n)?;
+                U::try_from(sub).ok()
+            }
+            pub fn use_both(buf: &[u8]) -> (Option<[u8; 8]>, Option<ByteBlock>) {
+                (peek_n::<[u8; 8]>(buf, 8), peek_n::<ByteBlock>(buf, BLOCK_SIZE))
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("UByteArray.tryFrom(" in kt, kt)
+        assertFalse("ByteBlock.tryFrom(" in kt, kt)
+        assertContains(kt, "wArg0.toUByteArray()")
+        assertContains(kt, "TryFromSliceError")
+    }
+
+    @Test
+    fun crossModuleCrateRootSingleArgFnValueAndToNeBytesIterCopiedEnumerate() {
+        val files =
+            translateCrate(
+                "fn-ref-and-iter",
+                "lib.rs" to
+                    """
+                    pub mod simd;
+                    pub fn is_token(b: u8) -> bool { b > 32 }
+                    """.trimIndent(),
+                "simd.rs" to
+                    """
+                    use crate::is_token;
+                    pub fn match_block(f: fn(u8) -> bool, block: [u8; 8]) -> usize {
+                        for (i, b) in block.iter().copied().enumerate() {
+                            if !f(b) { return i; }
+                        }
+                        8
+                    }
+                    pub fn run_check(x: usize) -> usize {
+                        let _ = match_block(is_token, [0u8; 8]);
+                        for (i, b) in x.to_ne_bytes().iter().copied().enumerate() {
+                            if b != 0 { return i; }
+                        }
+                        8
+                    }
+                    """.trimIndent(),
+            )
+        val simdKt = files("common/commonMain:simd/Simd.kt")
+        assertContains(simdKt, "matchBlock(::isToken")
+        assertContains(simdKt, "block.mapIndexed")
+        assertContains(simdKt, "toLeBytes().mapIndexed")
+        assertFalse(".iter()" in simdKt, simdKt)
+    }
+
+    @Test
+    fun disabledBareCfgFlagPrunesSimdModulesDuringPartitioning() {
+        val input = "/crate/src/lib.rs"
+        val sources =
+            mapOf(
+                input to "pub mod simd;",
+                "/crate/src/simd/mod.rs" to
+                    """
+                    mod swar;
+                    #[cfg(not(all(httparse_simd, target_arch = "x86_64")))]
+                    pub use self::swar::*;
+                    #[cfg(all(httparse_simd, target_arch = "x86_64"))]
+                    mod sse42;
+                    #[cfg(all(httparse_simd, target_arch = "x86_64"))]
+                    pub use self::sse42::*;
+                    """.trimIndent(),
+                "/crate/src/simd/swar.rs" to "pub fn scan() -> usize { 1 }",
+                "/crate/src/simd/sse42.rs" to "pub fn scan() -> usize { 2 }",
+            )
+        val files =
+            TestFilesHarness(
+                extraFiles = sources,
+                existingOutputContents = mapOf("/output/gradle.properties" to "project.namespace=io.github.kotlinmania.simddemo"),
+                directories = mapOf("/crate/src" to sources.keys.toList()),
+                rustKotlinProperties = RustKotlinProperties(projectNamespace = "io.github.kotlinmania.simddemo"),
+            )
+        files.run("translate", "-r", "--cfg", "!httparse_simd", "-o", "/output", "/crate/src")
+        val swarPath = "/output/src/common/commonMain/kotlin/io/github/kotlinmania/simddemo/simd/swar/Swar.kt"
+        val ssePath = "/output/src/targets/x86_64/x86_64Main/kotlin/io/github/kotlinmania/simddemo/simd/sse42/Sse42.kt"
+        assertContains(files.writes.keys, swarPath)
+        assertFalse(ssePath in files.writes.keys, files.writes.keys.toString())
+    }
 }

@@ -4389,7 +4389,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public inline fun <reified T> of(): TypeId")
         assertContains(kt, "return typeId<T>()")
         assertContains(kt, "UByteArray(16) { 0u.toUByte() }")
-        assertContains(kt, "ArrayDeque(this.data).mapIndexed")
+        assertContains(kt, "this.data.mapIndexed")
         assertContains(kt, "is TypeKind.DynTrait -> true")
         assertContains(kt, "TraitImpl(vtable = vtable)")
         assertContains(kt, "?.let({ it.getVtable() })")

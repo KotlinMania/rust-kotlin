@@ -285,6 +285,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
 ) {
     private val prevClosureLabel = emitter.currentClosureLabel
     private val prevLoopBreakLabel = emitter.currentLoopBreakLabel
+    private val prevLabeledLoopValueBreakLabels = emitter.currentLabeledLoopValueBreakLabels
+    private val prevLabeledLoopBreakLabels = emitter.currentLabeledLoopBreakLabels
     private val prevEnclosingFn = emitter.currentEnclosingFunctionName
     private val prevEnclosingRet = emitter.currentEnclosingReturnRenderedType
     private val prevEnclosingSynRet = emitter.currentEnclosingReturnSynType
@@ -324,6 +326,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
     ) {
         emitter.currentClosureLabel = null
         emitter.currentLoopBreakLabel = null
+        emitter.currentLabeledLoopValueBreakLabels = emptyMap()
+        emitter.currentLabeledLoopBreakLabels = emptyMap()
         if (updateEnclosingFunctionName) {
             emitter.currentEnclosingFunctionName = rustFunctionIdentToKotlin(sig.ident.toString())
         }
@@ -411,6 +415,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.scopeBuilder.exitDef()
         emitter.currentClosureLabel = prevClosureLabel
         emitter.currentLoopBreakLabel = prevLoopBreakLabel
+        emitter.currentLabeledLoopValueBreakLabels = prevLabeledLoopValueBreakLabels
+        emitter.currentLabeledLoopBreakLabels = prevLabeledLoopBreakLabels
         if (updateEnclosingFunctionName) emitter.currentEnclosingFunctionName = prevEnclosingFn
         emitter.currentEnclosingReturnRenderedType = prevEnclosingRet
         emitter.currentEnclosingReturnSynType = prevEnclosingSynRet

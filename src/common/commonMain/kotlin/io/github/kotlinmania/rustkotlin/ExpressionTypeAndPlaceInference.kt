@@ -762,19 +762,52 @@ private class ExprTypeInferenceEngine(
         return "($paramsPlaceholder) -> $retType"
     }
 
-    private fun inferLoopBreakValueType(block: Block): String? {
+    private fun inferLoopBreakValueType(block: Block, loopLabel: String? = null): String? {
         var foundBreakExpr: Expr? = null
+        var nestedLoopDepth = 0
         val visitor =
             object : ScopedPredicateAstVisitor(skipNestedClosures = true) {
-                override fun visitExprLoop(e: Expr.Loop) {}
+                override fun visitExprLoop(e: Expr.Loop) {
+                    if (loopLabel == null) return
+                    nestedLoopDepth++
+                    try {
+                        super.visitExprLoop(e)
+                    } finally {
+                        nestedLoopDepth--
+                    }
+                }
 
-                override fun visitExprWhile(e: Expr.While) {}
+                override fun visitExprWhile(e: Expr.While) {
+                    if (loopLabel == null) return
+                    nestedLoopDepth++
+                    try {
+                        super.visitExprWhile(e)
+                    } finally {
+                        nestedLoopDepth--
+                    }
+                }
 
-                override fun visitExprForLoop(e: Expr.ForLoop) {}
+                override fun visitExprForLoop(e: Expr.ForLoop) {
+                    if (loopLabel == null) return
+                    nestedLoopDepth++
+                    try {
+                        super.visitExprForLoop(e)
+                    } finally {
+                        nestedLoopDepth--
+                    }
+                }
 
                 override fun visitExprBreak(e: Expr.Break) {
-                    val breakVal = e.expr
-                    if (breakVal != null && foundBreakExpr == null) {
+                    val breakVal = e.expr ?: return
+                    if (foundBreakExpr != null) return
+                    val breakLabel =
+                        e.label
+                            ?.ident
+                            ?.toString()
+                            ?.removePrefix("r#")
+                    if ((nestedLoopDepth == 0 && (breakLabel == null || breakLabel == loopLabel)) ||
+                        (nestedLoopDepth > 0 && loopLabel != null && breakLabel == loopLabel)
+                    ) {
                         foundBreakExpr = breakVal
                         markMatched()
                     }
@@ -1013,7 +1046,15 @@ private class ExprTypeInferenceEngine(
                         }
                     }
             is Expr.Match -> inferMatchResultType(expr)
-            is Expr.Loop -> inferLoopBreakValueType(expr.body)
+            is Expr.Loop ->
+                inferLoopBreakValueType(
+                    expr.body,
+                    expr.label
+                        ?.name
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#"),
+                )
             is Expr.Repeat -> {
                 val elemTy = emitter.inferExplicitArrayElementRenderedType(expr.expr, selfTypeName)
                 emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
@@ -5080,8 +5121,15 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
 /** The function of the crate that [importedPath] brings into this file as [rawName]. */
 internal fun KotlinJ2KEmitter.importedCrateFunction(rawName: String, importedPath: String): Item.Fn? {
     val namespace = currentNamespacePrefix() ?: return null
-    val subpackage = importedPath.substringBeforeLast('.', "").takeIf { it.startsWith("$namespace.") }?.removePrefix("$namespace.") ?: return null
-    return CrateFnAstRegistry.lookupModuleFn(headerContext.crateFnAstRegistryKey, "$subpackage.$rawName")
+    val pkg = importedPath.substringBeforeLast('.', "")
+    val subpackage =
+        when {
+            pkg == namespace -> ""
+            pkg.startsWith("$namespace.") -> pkg.removePrefix("$namespace.")
+            else -> return null
+        }
+    val key = if (subpackage.isEmpty()) rawName else "$subpackage.$rawName"
+    return CrateFnAstRegistry.lookupModuleFn(headerContext.crateFnAstRegistryKey, key)
 }
 
 /**

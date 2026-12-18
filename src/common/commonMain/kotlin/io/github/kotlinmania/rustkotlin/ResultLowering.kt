@@ -120,10 +120,22 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
         if (parsed.headPath == "$coreNs.io.error.Result") {
             return singleOk to "$coreNs.io.error.Error"
         }
-        val aliasTarget = inspector.typeAliasTargets["Result"]?.let { renderType(it, null) }
-        val aliasPair = rustResultTypeArguments(aliasTarget)
+        val alias =
+            sameFileLayoutItems()
+                .filterIsInstance<Item.ItemType>()
+                .firstOrNull { rustTypeIdentToKotlin(it.ident.toString()) == "Result" }
+                ?: run {
+                    val key = headerContext.crateFnAstRegistryKey
+                    (scopedAbiKeysForRenderedType("Result") + "Result")
+                        .distinct()
+                        .firstNotNullOfOrNull { CrateFnAstRegistry.lookupTypeAlias(key, it) }
+                }
+        val aliasTarget = alias?.ty?.let { renderType(it, null) }
+        val substitutedAliasTarget =
+            if (aliasTarget != null) substituteAliasArguments(aliasTarget, alias, parsed.typeArgs) else null
+        val aliasPair = rustResultTypeArguments(substitutedAliasTarget)
         if (aliasPair != null) {
-            return singleOk to aliasPair.second
+            return aliasPair
         }
         val resultUseLeafPrefixes =
             inspector.allUseItems

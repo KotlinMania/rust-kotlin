@@ -1952,7 +1952,8 @@ private class MacroFragmentTokenCursor(
             }
             is MacroPat.Metavar -> {
                 val stopPats = collectLeadingStopPats(pats, patIdx + 1, trailingStopPats)
-                val spanLen = consumeFragmentLength(pat.fragSpec, inIdx, stopPats) ?: return null
+                val stopSeqs = collectLeadingStopSequences(pats, patIdx + 1, trailingStopPats)
+                val spanLen = consumeFragmentLength(pat.fragSpec, inIdx, stopPats, stopSeqs) ?: return null
                 env.singles[pat.name] = trees.subList(inIdx, inIdx + spanLen)
                 if (pat.fragSpec == "expr") env.expressions += pat.name
                 matchSequence(pats, patIdx + 1, inIdx + spanLen, env, trailingStopPats)
@@ -2046,6 +2047,7 @@ private class MacroFragmentTokenCursor(
         fragSpec: String,
         startIdx: Int,
         stopPats: List<MacroPat>,
+        stopSeqs: List<List<MacroPat.LiteralToken>> = emptyList(),
     ): Int? {
         if (fragSpec == "vis") return copyOptionalPubVisibility(startIdx) - startIdx
         if (startIdx >= size) return null
@@ -2063,7 +2065,7 @@ private class MacroFragmentTokenCursor(
             "ty" -> consumeSingleTypeLength(startIdx)
             "path" -> consumeTypePathOrMacro(startIdx, allowMacroBang = false)?.let { it - startIdx }
             "item" -> consumeSingleItemLength(startIdx)
-            else -> consumeDelimitedOrExprFragmentLength(fragSpec, startIdx, stopPats)
+            else -> consumeDelimitedOrExprFragmentLength(fragSpec, startIdx, stopPats, stopSeqs)
         }
     }
 
@@ -2082,6 +2084,7 @@ private class MacroFragmentTokenCursor(
         fragSpec: String,
         startIdx: Int,
         stopPats: List<MacroPat>,
+        stopSeqs: List<List<MacroPat.LiteralToken>> = emptyList(),
     ): Int? {
         val literalOrGroupStops = stopPats.filter { it is MacroPat.LiteralToken || it is MacroPat.GroupPat }
         if (fragSpec == "stmt" && literalOrGroupStops.isEmpty()) {
@@ -2094,7 +2097,14 @@ private class MacroFragmentTokenCursor(
             val tt = trees[idx]
             val ch = punctCharAt(idx)
             if (angleDepth == 0 && !inClosureParams) {
-                if (literalOrGroupStops.any { stop -> tokenMatchesStopPat(tt, stop) }) break
+                val matchesStop =
+                    if (stopSeqs.isNotEmpty()) {
+                        stopSeqs.any { seq -> matchesStopSequenceAt(idx, seq) } ||
+                            literalOrGroupStops.any { stop -> stop is MacroPat.GroupPat && tokenMatchesStopPat(tt, stop) }
+                    } else {
+                        literalOrGroupStops.any { stop -> tokenMatchesStopPat(tt, stop) }
+                    }
+                if (matchesStop) break
                 if (fragSpec == "stmt" && ch == ';') {
                     idx++
                     break
@@ -2128,6 +2138,17 @@ private class MacroFragmentTokenCursor(
             return resolveValidExprFragmentLength(startIdx, idx, allowPrefixShrink = hasNonLiteralStop)
         }
         return idx - startIdx
+    }
+
+    private fun matchesStopSequenceAt(idx: Int, seq: List<MacroPat.LiteralToken>): Boolean {
+        if (seq.isEmpty() || idx + seq.size > size) return false
+        for (k in seq.indices) {
+            if (!MacroPat.tokenMatchesLiteral(trees[idx + k], seq[k])) return false
+            if (seq.size > 1 && k < seq.lastIndex && seq[k].isPunct && seq[k + 1].isPunct) {
+                if (punctSpacingAt(idx + k) != Spacing.Joint) return false
+            }
+        }
+        return true
     }
 
     private fun resolveValidExprFragmentLength(
@@ -2359,6 +2380,55 @@ private class MacroFragmentTokenCursor(
             }
             stops.addAll(trailingStopPats)
             return stops
+        }
+
+        private fun collectLeadingStopSequences(
+            pats: List<MacroPat>,
+            startPatIdx: Int,
+            trailingStopPats: List<MacroPat>,
+        ): List<List<MacroPat.LiteralToken>> {
+            val seqs = mutableListOf<List<MacroPat.LiteralToken>>()
+            var idx = startPatIdx
+            while (idx < pats.size) {
+                when (val p = pats[idx]) {
+                    is MacroPat.LiteralToken -> {
+                        if (p.isPunct) {
+                            val run = mutableListOf(p)
+                            var k = idx + 1
+                            while (k < pats.size) {
+                                val next = pats[k] as? MacroPat.LiteralToken
+                                if (next != null && next.isPunct) {
+                                    run.add(next)
+                                    k++
+                                } else {
+                                    break
+                                }
+                            }
+                            seqs.add(run)
+                        } else {
+                            seqs.add(listOf(p))
+                        }
+                        return seqs
+                    }
+                    is MacroPat.GroupPat -> return seqs
+                    is MacroPat.Repetition -> {
+                        seqs.addAll(collectLeadingStopSequences(p.inner, 0, emptyList()))
+                        if (p.op == '+') return seqs
+                    }
+                    is MacroPat.Metavar -> {
+                        if (p.fragSpec == "vis") {
+                            seqs.add(listOf(MacroPat.LiteralToken("pub", isPunct = false)))
+                        } else {
+                            return seqs
+                        }
+                    }
+                }
+                idx++
+            }
+            for (t in trailingStopPats) {
+                if (t is MacroPat.LiteralToken) seqs.add(listOf(t))
+            }
+            return seqs
         }
 
         private fun tokenMatchesStopPat(tt: TokenTree, stop: MacroPat): Boolean =

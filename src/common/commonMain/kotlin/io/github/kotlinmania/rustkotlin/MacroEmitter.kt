@@ -2973,11 +2973,11 @@ private class ExprPathResolutionEmitter(
             val fnKt = inspector.collidingTopLevelForeignFnRenames[cleanSingle] ?: rustFunctionIdentToKotlin(singleRaw)
             return "::$fnKt"
         }
-        // A function of another module of the crate, passed as a value. With one parameter it becomes a lambda later.
+        // A function of another module of the crate, passed as a value.
         if (singleRaw.first().isLowerCase() && scopeBuilder.resolveLocalKotlinName(cleanSingle) == null && cleanSingle !in emitter.activeGuardBindingSubstitutions) {
             val imported = scopeBuilder.resolveModuleBinding(cleanSingle)?.importedPath
             val function = imported?.let { emitter.importedCrateFunction(cleanSingle, it) }
-            if (function != null && function.sig.inputs.size > 1) return "::${rustFunctionIdentToKotlin(singleRaw)}"
+            if (function != null) return "::${rustFunctionIdentToKotlin(singleRaw)}"
         }
         if (cleanSingle == "drop" &&
             scopeBuilder.resolveLocalKotlinName("drop") == null &&

@@ -4810,9 +4810,24 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     .substringBeforeLast(") ->")
                                     .trim()
                             val singleSrcTy = KotlinTokenWalker.splitTopLevelCommaList(fnParamsStr).singleOrNull()?.trim()
+                            val expandedTarget = expandValueAlias(mappedKt) ?: mappedKt
                             if (singleSrcTy == mappedKt) {
                                 val resName = sourceResultName()
                                 "{ wArg0 -> $resName.Ok<$mappedKt, kotlin.Nothing>(wArg0) }"
+                            } else if (expandedTarget == "UByteArray" && singleSrcTy in setOf("List<UByte>", "MutableList<UByte>")) {
+                                val resName = sourceResultName()
+                                val arraySyn = targetArgSyn?.let(::unwrapSynType)?.takeIf { it is SynType.Array } ?: aliasTarget(mappedKt)?.let(::unwrapSynType)
+                                val lenExpr = (arraySyn as? SynType.Array)?.len
+                                if (lenExpr != null) {
+                                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.Usize")
+                                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.toUsize")
+                                    val errTy = bindOrQualifyResolvedCrossSymbol("$coreNs.array.TryFromSliceError")
+                                    val lenKt = renderTypedNumericInitializer(lenExpr, NumericKind.USIZE, "", selfTypeName)
+                                    "{ wArg0 -> if (wArg0.size.toUsize() == $lenKt) $resName.Ok<$mappedKt, $errTy>(wArg0.toUByteArray()) else $resName.Err<$mappedKt, $errTy>($errTy(Unit)) }"
+                                } else {
+                                    "{ wArg0 -> $resName.Ok<$mappedKt, kotlin.Nothing>(wArg0.toUByteArray()) }"
+                                }
                             } else {
                                 if (resolveNumericKind(mappedKt) != null || mappedKt in KOTLIN_JVM_VALUE_TYPES) {
                                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)

@@ -79,7 +79,16 @@ private val DEREF_FORWARDED_SLICE_METHODS: Set<String> =
     )
 
 internal fun unwrapTrailingIterReceiver(expr: Expr): Expr {
-    val mc = expr as? Expr.MethodCall ?: return expr
+    var cur = expr
+    while (cur is Expr.MethodCall && cur.args.isEmpty() && cur.turbofish == null) {
+        val raw = cur.method.toString().removePrefix("r#")
+        if (raw == "copied" || raw == "cloned") {
+            cur = cur.receiver
+        } else {
+            break
+        }
+    }
+    val mc = cur as? Expr.MethodCall ?: return expr
     val rawName = mc.method.toString().removePrefix("r#")
     return if (mc.args.isEmpty() && mc.turbofish == null && rawName in ITER_RECEIVER_METHODS) mc.receiver else expr
 }
@@ -2455,6 +2464,9 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
         }
         if (ctx.rawMethod in setOf("iter", "iter_mut") && ctx.allMethodArgs.isEmpty() && ctx.expr.turbofish == null) {
             val recvTy = ctx.inferredRecvTy?.removePrefix("kotlin.")?.trim()
+            if (recvTy != null && (recvTy in PRIMITIVE_ARRAY_TYPES || recvTy.endsWith("Array"))) {
+                return "ArrayDeque(($receiver).toList())"
+            }
             if (recvTy != null &&
                 !recvTy.endsWith("Array") &&
                 INTO_ITER_COLLECTION_PREFIXES.none(recvTy::startsWith)

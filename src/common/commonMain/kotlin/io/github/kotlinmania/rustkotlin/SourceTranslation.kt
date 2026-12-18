@@ -357,6 +357,8 @@ internal class KotlinJ2KEmitter(
     internal var currentFunctionParamPointerKinds: Map<String, List<String>> = emptyMap()
     internal var currentClosureLabel: String? = null
     internal var currentLoopBreakLabel: String? = null
+    internal var currentLabeledLoopValueBreakLabels: Map<String, String> = emptyMap()
+    internal var currentLabeledLoopBreakLabels: Map<String, String> = emptyMap()
     internal var currentClosureTupleElemType: String? = null
     internal var currentClosureSingleParamType: String? = null
     internal var closureLabelCounter: Int = 0
