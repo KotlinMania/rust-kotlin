@@ -1966,4 +1966,28 @@ class TranslatorSemanticsFixesTest {
         assertContains(files.writes.keys, swarPath)
         assertFalse(ssePath in files.writes.keys, files.writes.keys.toString())
     }
+
+    @Test
+    fun mutableResultLocalWidensErrOrOkSubtypeToResultSupertype() {
+        val files =
+            translateCrate(
+                "mutable-result-local",
+                "lib.rs" to
+                    """
+                    pub enum Error { TooManyHeaders }
+                    pub enum Status<T> { Complete(T), Partial }
+                    pub type Result<T> = core::result::Result<Status<T>, Error>;
+                    pub fn parse(n: usize) -> Result<usize> {
+                        let mut result = Err(Error::TooManyHeaders);
+                        if n > 0 {
+                            result = Ok(Status::Complete(n));
+                        }
+                        result
+                    }
+                    """.trimIndent(),
+            )
+        val fnsKt = files("common/commonMain:DemoFunctions.kt")
+        assertContains(fnsKt, "var result: RustResult<Status<Usize>, Error> = RustResult.Err<Status<Usize>, Error>(Error.TooManyHeaders)")
+        assertContains(fnsKt, "result = RustResult.Ok<Status<Usize>, Error>(Status.Complete(n))")
+    }
 }

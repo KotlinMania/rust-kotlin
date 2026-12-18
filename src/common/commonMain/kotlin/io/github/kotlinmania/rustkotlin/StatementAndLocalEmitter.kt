@@ -3370,6 +3370,31 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 }
             }
         }
+        if (typeAnnotation == null) {
+            val rhsTrim = rhs.trim()
+            val matchedPrefix =
+                listOf("RustResult.Ok<", "RustResult.Err<", "Result.Ok<", "Result.Err<")
+                    .firstOrNull { rhsTrim.startsWith(it) }
+            if (matchedPrefix != null) {
+                val resOwner = matchedPrefix.substringBefore('.')
+                val argsStart = matchedPrefix.length
+                var depth = 1
+                var pos = argsStart
+                while (pos < rhsTrim.length && depth > 0) {
+                    when (rhsTrim[pos]) {
+                        '<' -> depth++
+                        '>' -> depth--
+                    }
+                    pos++
+                }
+                if (depth == 0) {
+                    val args = KotlinTokenWalker.splitTopLevelCommaList(rhsTrim.substring(argsStart, pos - 1))
+                    if (args.size == 2 && args.all { a -> a.trim().let { it.isNotEmpty() && it != "*" && it != "_" } }) {
+                        typeAnnotation = "$resOwner<${args[0].trim()}, ${args[1].trim()}>"
+                    }
+                }
+            }
+        }
     }
     if (typeAnnotation == "RustAny" && inferExprRenderedType(initExpr, selfTypeName) != "RustAny" && !rhs.startsWith("RustAny.from(")) {
         rhs = "RustAny.from($rhs)"
