@@ -845,7 +845,10 @@ internal open class KotlinTokenWalker(
             val n1 = anyPunctAt(nextIdx) ?: continue
             val n2 = anyPunctAt(nextIdx + 1)
             val isAdjacent = nextIdx + 1 < tokens.size && tokens[nextIdx].end == tokens[nextIdx + 1].start
-            if (n1 == '=' && !(isAdjacent && (n2 == '=' || n2 == '>'))) return true
+            if (n1 == '=' && !(isAdjacent && (n2 == '=' || n2 == '>'))) {
+                val pChar = anyPunctAt(prevIdx)
+                if (pChar != '(' && pChar != ',') return true
+            }
             if (n1 in "+-*/%" && isAdjacent && n2 == '=') return true
             if ((n1 == '+' || n1 == '-') && isAdjacent && n2 == n1) return true
         }

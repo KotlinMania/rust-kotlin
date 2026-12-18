@@ -233,6 +233,8 @@ internal class KotlinJ2KEmitter(
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
     internal val overloadableExtensionImports = linkedSetOf<String>()
+    internal val calledReturnDispatchedReceivers = linkedMapOf<String, MutableSet<String>>()
+    internal var activeIgnoredForLoopDepth: Int = 0
 
     /** The imports of operators, whose names no expression has: `<` is the extension `compareTo`. */
     internal val operatorImports = linkedSetOf<String>()
@@ -1369,9 +1371,12 @@ private class KotlinFileImportSynthesizer(
         val combinedExtraTypeImports = linkedSetOf<String>()
         TranslationSession.partialEmission?.let { combinedExtraTypeImports.addAll(it.imports()) }
         combinedExtraTypeImports.addAll(emitter.extraTypePathImports)
-        for ((method, module) in TranslationSession.returnDispatchedTraits.extensions()) {
-            val name = rustFunctionIdentToKotlin(method)
-            val declaringPackage = (listOfNotNull(headerContext.projectNamespace) + module.map(::rustModuleIdentToKotlin)).joinToString(".")
+        for (ext in TranslationSession.returnDispatchedTraits.extensions()) {
+            val name = rustFunctionIdentToKotlin(ext.method)
+            val observedReceivers = emitter.calledReturnDispatchedReceivers[name] ?: continue
+            val receiverMatches = "*" in observedReceivers || ext.receiverType == null || ext.receiverType in observedReceivers
+            if (!receiverMatches) continue
+            val declaringPackage = (listOfNotNull(headerContext.projectNamespace) + ext.module.map(::rustModuleIdentToKotlin)).joinToString(".")
             if (declaringPackage != headerContext.packageName && bodyTokens.hasMemberCall(name)) {
                 emitter.overloadableExtensionImports += "import $declaringPackage.$name"
                 combinedExtraTypeImports += "import $declaringPackage.$name"
@@ -1753,6 +1758,15 @@ private class KotlinFileImportSynthesizer(
             if (!canSynthesizeSymbolImport(camelFn, symPkg) || !bodyTokens.hasNonThisMemberCall(camelFn)) {
                 continue
             }
+            val memberCount = emitter.memberResolvedCoreExtCounts[camelFn] ?: 0
+            val targetCount = emitter.observedCoreExtCallCounts[camelFn] ?: 0
+            if (camelFn in TRACKED_CORE_EXT_METHODS &&
+                camelFn !in emitter.unclassifiedCoreExtCalls &&
+                symPkg !in emitter.observedCoreExtTargetPkgs[camelFn].orEmpty() &&
+                (memberCount + targetCount) >= bodyTokens.memberCallCount(camelFn)
+            ) {
+                continue
+            }
             val relSub =
                 when {
                     nsPrefixForExt == null -> null
@@ -1854,7 +1868,7 @@ private class KotlinFileImportSynthesizer(
             setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone", "hash")
 
         val TRACKED_CORE_EXT_METHODS =
-            setOf("clone", "len", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
+            setOf("clone", "len", "peekable", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
 
         val KOTLIN_IMPLICIT_OPERATOR_NAMES =
             setOf(

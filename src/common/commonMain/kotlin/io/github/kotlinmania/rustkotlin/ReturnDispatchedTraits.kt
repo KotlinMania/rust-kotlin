@@ -112,6 +112,13 @@ internal class ReturnDispatchedTrait(
     }
 }
 
+/** A generated method from a [ReturnDispatchedTrait] impl, its module path, and its Kotlin receiver simple name. */
+internal data class ReturnDispatchedExtension(
+    val method: String,
+    val module: List<String>,
+    val receiverType: String?,
+)
+
 /** The [ReturnDispatchedTrait]s of the crate that [sources] holds, and what its files are without them. */
 internal class ReturnDispatchedTraits(
     private val crate: ExpandedCrate,
@@ -128,7 +135,10 @@ internal class ReturnDispatchedTraits(
     }
 
     /** The methods that the implementations are written as, each with the modules that declare it. */
-    fun extensions(): Set<Pair<String, List<String>>> = crates[TranslationSession.cfgTargetProfile]?.extensions.orEmpty()
+    fun extensions(): Set<ReturnDispatchedExtension> = crates[TranslationSession.cfgTargetProfile]?.extensions.orEmpty()
+
+    /** Kotlin method names generated for active [ReturnDispatchedTrait] impls. */
+    fun extensionMethodKotlinNames(): Set<String> = crates[TranslationSession.cfgTargetProfile]?.extensionMethodKotlinNames.orEmpty()
 
     private class Crate(
         private val traits: List<ReturnDispatchedTrait>,
@@ -170,17 +180,24 @@ internal class ReturnDispatchedTraits(
             }
         }
 
-        val extensions: Set<Pair<String, List<String>>> by lazy(LazyThreadSafetyMode.NONE) {
+        val extensions: Set<ReturnDispatchedExtension> by lazy(LazyThreadSafetyMode.NONE) {
             files.flatMapTo(linkedSetOf()) { (module, file) ->
                 buildList {
                     file.forEachImpl(module) { _, impl ->
                         val trait = traits.firstOrNull { it.argumentOf(impl) != null } ?: return@forEachImpl
+                        val receiverType = (unwrapSynType(impl.selfType) as? SynType.Path)?.path?.lastIdentText()?.let(::rustTypeIdentToKotlin)
                         for (method in methodsOf(trait, impl)) {
-                            (method.items.filterIsInstance<ImplItem.Fn>()).mapTo(this) { it.sig.cleanFnName() to module }
+                            method.items.filterIsInstance<ImplItem.Fn>().mapTo(this) {
+                                ReturnDispatchedExtension(it.sig.cleanFnName(), module, receiverType)
+                            }
                         }
                     }
                 }
             }
+        }
+
+        val extensionMethodKotlinNames: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+            extensions.mapTo(hashSetOf()) { rustFunctionIdentToKotlin(it.method) }
         }
 
         fun rewrite(file: File): File {

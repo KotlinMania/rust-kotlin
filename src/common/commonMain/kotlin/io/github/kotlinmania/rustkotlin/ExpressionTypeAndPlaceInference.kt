@@ -634,7 +634,15 @@ private class ExprTypeInferenceEngine(
         val scrutineeTy = emitter.inferExprRenderedType(expr.expr, selfTypeName)?.trim()
         for (arm in expr.arms) {
             val unwrappedBody = emitter.unwrapParenOrGroupExpr(arm.body)
-            if (unwrappedBody is Expr.Return || unwrappedBody is Expr.Break || unwrappedBody is Expr.Continue) continue
+            val divergingExpr =
+                (unwrappedBody as? Expr.BlockExpr)
+                    ?.block
+                    ?.stmts
+                    ?.singleOrNull()
+                    ?.let { (it as? Stmt.ExprStmt)?.expr }
+                    ?.let(emitter::unwrapParenOrGroupExpr)
+                    ?: unwrappedBody
+            if (divergingExpr is Expr.Return || divergingExpr is Expr.Break || divergingExpr is Expr.Continue) continue
             val pat = emitter.unwrapTransparentPat(arm.pat)
             val armBindings = linkedMapOf<String, String>()
             if (scrutineeTy != null) {
@@ -642,6 +650,22 @@ private class ExprTypeInferenceEngine(
                     is Pat.Ident -> {
                         val raw = pat.ident.cleanIdent()
                         if (raw != "_") armBindings[rustValueIdentToKotlin(raw)] = scrutineeTy
+                    }
+                    is Pat.Tuple -> {
+                        val elems = pat.elems.toList()
+                        val parsedTuple =
+                            scrutineeTy
+                                .removeSuffix("?")
+                                .trim()
+                                .asKotlinRenderedType()
+                                ?.takeIf { it.simpleName in setOf("Pair", "Triple") && it.typeArgs.size == elems.size }
+                        if (parsedTuple != null) {
+                            for ((idx, elemPat) in elems.withIndex()) {
+                                val identPat = emitter.unwrapTransparentPat(elemPat) as? Pat.Ident ?: continue
+                                val raw = identPat.ident.cleanIdent()
+                                if (raw != "_") armBindings[rustValueIdentToKotlin(raw)] = parsedTuple.typeArgs[idx].trim()
+                            }
+                        }
                     }
                     is Pat.TupleStruct -> {
                         val leaf = pat.path.lastCleanIdent()

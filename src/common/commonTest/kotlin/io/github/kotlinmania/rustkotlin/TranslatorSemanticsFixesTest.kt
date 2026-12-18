@@ -1574,4 +1574,128 @@ class TranslatorSemanticsFixesTest {
         assertFalse("else {" in kt, kt)
         assertContains(kt, "Unit\n    }")
     }
+
+    @Test
+    fun detektCleanupNamedArgValIgnoredForLoopsAndExtensionImportPruning() {
+        val ktNamedAndLoops =
+            renderSingleKotlinFile(
+                source =
+                    """
+                    pub struct BoxedLimbs(pub u32);
+                    impl BoxedLimbs {
+                        pub fn zero() -> Self { Self(0) }
+                        pub fn deref_mut(&mut self) -> &mut u32 { &mut self.0 }
+                    }
+                    pub struct Elem {
+                        pub limbs: BoxedLimbs,
+                    }
+                    pub fn demo_val_and_loops(a: u32, b: u32) -> Elem {
+                        let mut limbs = BoxedLimbs::zero();
+                        *limbs.deref_mut() = 1;
+                        for _ in 0..a {
+                            for _ in 0..b {
+                            }
+                        }
+                        for _ in 0..b {
+                        }
+                        Elem { limbs }
+                    }
+                    """.trimIndent(),
+                headerContext = FileHeaderContext(isBatchCrateOutput = true, portLintSourcePath = "demo.rs"),
+            ).text
+        assertContains(ktNamedAndLoops, "val limbs = BoxedLimbs.zero()")
+        assertContains(ktNamedAndLoops, "for (ignored in 0u until a)")
+        assertContains(ktNamedAndLoops, "for (ignored1 in 0u until b)")
+        assertContains(ktNamedAndLoops, "for (ignored in 0u until b)")
+
+        val files =
+            translateCrate(
+                "detektimports",
+                "lib.rs" to "pub mod cpu;\npub mod iter_wrap;\npub mod bigint;\npub mod caller;",
+                "cpu.rs" to
+                    """
+                    pub(crate) trait GetFeature<T> {
+                        fn get_feature(&self) -> Option<T>;
+                    }
+                    pub struct Features;
+                    pub struct Values;
+                    pub struct Aes;
+                    pub struct Neon;
+                    impl Features {
+                        pub fn values(&self) -> Values { Values }
+                    }
+                    impl GetFeature<Aes> for Features {
+                        fn get_feature(&self) -> Option<Aes> { None }
+                    }
+                    impl GetFeature<Neon> for Values {
+                        fn get_feature(&self) -> Option<Neon> { None }
+                    }
+                    """.trimIndent(),
+                "iter_wrap.rs" to
+                    """
+                    use core::iter::{ExactSizeIterator, Peekable};
+                    pub struct LeadingZerosStripped<I> {
+                        pub inner: Peekable<I>,
+                    }
+                    impl<I: Iterator + Clone> Clone for LeadingZerosStripped<I> {
+                        fn clone(&self) -> Self {
+                            LeadingZerosStripped { inner: self.inner.clone() }
+                        }
+                    }
+                    impl<I: ExactSizeIterator> LeadingZerosStripped<I> {
+                        pub fn new(inner: I) -> Self {
+                            let inner = inner.peekable();
+                            Self { inner }
+                        }
+                    }
+                    """.trimIndent(),
+                "bigint.rs" to
+                    """
+                    use core::ops::Deref;
+                    pub struct Limbs(pub [u64; 2]);
+                    impl Deref for Limbs {
+                        type Target = [u64];
+                        fn deref(&self) -> &[u64] { &self.0 }
+                    }
+                    pub struct Elem {
+                        pub limbs: Limbs,
+                    }
+                    pub struct AsChunks<'a>(&'a [u64]);
+                    impl AsChunks<'_> {
+                        pub fn len(&self) -> usize { self.0.len() }
+                    }
+                    pub fn as_chunks(s: &[u64]) -> (AsChunks<'_>, &[u64]) {
+                        (AsChunks(s), &[])
+                    }
+                    pub fn check_lengths(a: &Elem, slice: &[u64]) -> usize {
+                        let chunked = match as_chunks(slice) {
+                            (m, []) => m,
+                            _ => return 0,
+                        };
+                        a.limbs.len() + chunked.len()
+                    }
+                    """.trimIndent(),
+                "caller.rs" to
+                    """
+                    use crate::cpu::{Features, Neon, Values};
+                    pub fn use_values(cpu: Features) -> Option<Neon> {
+                        let v: Values = cpu.values();
+                        v.get_feature()
+                    }
+                    """.trimIndent(),
+            )
+        val iterWrapKt = files("common/commonMain:iterwrap/IterWrap.kt")
+        assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in iterWrapKt, iterWrapKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.iter.adapters.peekable.peekable" in iterWrapKt, iterWrapKt)
+
+        val bigintKt = files("common/commonMain:bigint/Bigint.kt")
+        assertContains(bigintKt, "return a.limbs.deref().size.toUsize() + chunked.len()")
+        assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in bigintKt, bigintKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in bigintKt, bigintKt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.mutptr.len" in bigintKt, bigintKt)
+
+        val callerKt = files("common/commonMain:caller/Caller.kt")
+        assertContains(callerKt, "v.getFeatureNeon()")
+        assertFalse("getFeatureAes" in callerKt, callerKt)
+    }
 }

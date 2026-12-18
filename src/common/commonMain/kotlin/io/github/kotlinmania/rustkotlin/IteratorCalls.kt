@@ -50,26 +50,7 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
         }
         "flat_map" -> {
             if (argument == null || !expected.startsWith("FlatMap<")) return null
-            val recvType = inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
-            val recvSimple = recvType?.simpleKotlinTypeName()
-            val resolvedRecv = recvSimple?.let(::resolveTypeAliasOwnerName) ?: recvSimple
-            val hasMemberFlatMap =
-                "Iterator" !in inspector.declaredTypeNames &&
-                    (
-                        resolvedRecv in KNOWN_RUST_ITERATOR_TYPES_WITH_FLAT_MAP ||
-                            (
-                                resolvedRecv != null &&
-                                    resolvedRecv in activeTypeParamNames &&
-                                    currentTypeParamBoundTraitPaths[resolvedRecv].orEmpty().any {
-                                        it.lastKotlinTypeName() in KNOWN_RUST_ITERATOR_TRAITS
-                                    }
-                            ) ||
-                            resolvedRecv?.let { owner ->
-                                val traits = headerContext.crateOwnerImplementedTraits[owner].orEmpty() + getMethodLookupIndex().implTraitsByOwner[owner].orEmpty()
-                                traits.any { it in KNOWN_RUST_ITERATOR_TRAITS }
-                            } == true
-                    )
-            if (!hasMemberFlatMap) {
+            if (!hasRustIteratorMemberMethod(expr.receiver, selfTypeName)) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                 CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.adapters.flatten.flatMap")
             }
@@ -78,9 +59,16 @@ internal fun KotlinJ2KEmitter.renderIteratorCall(expr: Expr.MethodCall, indent: 
         "peekable" -> {
             if (argument != null || !expected.startsWith("Peekable<")) return null
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.adapters.peekable.peekable")
             val rawRecv = unwrapTrailingIterReceiver(expr.receiver)
-            if (isArrayOrListType(inferExprRenderedType(rawRecv, selfTypeName))) {
+            val isSliceOrArray = isArrayOrListType(inferExprRenderedType(rawRecv, selfTypeName))
+            val hasMemberPeekable = isSliceOrArray || hasRustIteratorMemberMethod(expr.receiver, selfTypeName)
+            if (hasMemberPeekable) {
+                recordMemberResolvedCoreExt("peekable")
+            } else {
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.adapters.peekable.peekable")
+                recordCoreExtTargetPkg("peekable", "$coreNs.iter.adapters.peekable")
+            }
+            if (isSliceOrArray) {
                 CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.slice.iter")
                 "${atomicRecvExpr(rawRecv, renderUnexpected(rawRecv, indent, selfTypeName))}.iter().peekable()"
             } else {
@@ -204,6 +192,26 @@ internal fun KotlinJ2KEmitter.renderNarrowedRange(source: Expr, method: String, 
     if (method in RANGE_METHODS || unwrapParenOrGroupExpr(source) !is Expr.Range) return null
     val item = narrowedRangeItem(this, source, inferForLoopElementRenderedType(source, selfTypeName)) ?: return null
     return "(${renderExpr(unwrapParenOrGroupExpr(source), indent, selfTypeName)}).map { $item }"
+}
+
+/** Whether [receiverExpr] resolves to an iterator type/bound whose `Iterator` trait already supplies member methods like `flatMap` / `peekable`. */
+private fun KotlinJ2KEmitter.hasRustIteratorMemberMethod(receiverExpr: Expr, selfTypeName: String?): Boolean {
+    if ("Iterator" in inspector.declaredTypeNames) return false
+    val recvType = inferExprRenderedType(receiverExpr, selfTypeName)?.removeSuffix("?")?.trim()
+    val recvSimple = recvType?.simpleKotlinTypeName()
+    val resolvedRecv = recvSimple?.let(::resolveTypeAliasOwnerName) ?: recvSimple
+    return resolvedRecv in KNOWN_RUST_ITERATOR_TYPES_WITH_FLAT_MAP ||
+        (
+            resolvedRecv != null &&
+                resolvedRecv in activeTypeParamNames &&
+                currentTypeParamBoundTraitPaths[resolvedRecv].orEmpty().any {
+                    it.lastKotlinTypeName() in KNOWN_RUST_ITERATOR_TRAITS
+                }
+        ) ||
+        resolvedRecv?.let { owner ->
+            val traits = headerContext.crateOwnerImplementedTraits[owner].orEmpty() + getMethodLookupIndex().implTraitsByOwner[owner].orEmpty()
+            traits.any { it in KNOWN_RUST_ITERATOR_TRAITS }
+        } == true
 }
 
 /** The methods that are written as those of Kotlin's range itself. */

@@ -3355,7 +3355,7 @@ class BTreeBatchTranslationTest {
         val adaptersKt = renderCore(2, "iter.adapters")
         assertContains(adaptersKt, "TryType : Try<TryType, U, R>")
         assertFalse("Try<TryType, O," in adaptersKt, adaptersKt)
-        assertContains(adaptersKt, "var residual: R? = null")
+        assertContains(adaptersKt, "val residual: R? = null")
         assertContains(adaptersKt, "fromOutputTryTypeFn(value)")
         assertContains(adaptersKt, "fromResidualTryTypeFn(r)")
 

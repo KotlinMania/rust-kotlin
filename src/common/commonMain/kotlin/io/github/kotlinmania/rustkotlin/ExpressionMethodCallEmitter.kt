@@ -6344,12 +6344,26 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                         .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
                             "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$effectiveTypeArgs($args)"
                         } else {
-                            if (effectiveTypeArgs.isEmpty() && method in TRACKED_METHOD_CALL_CORE_EXTS) {
-                                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-                                val ownerRaw =
+                            if (method in TranslationSession.returnDispatchedTraits.extensionMethodKotlinNames()) {
+                                val recvOwnerSimple =
                                     (if (recvTrimmed == "this") selfTypeName else recvCleanTy)
                                         ?.removeSuffix("?")
                                         ?.trim()
+                                        ?.simpleKotlinTypeName()
+                                emitter.calledReturnDispatchedReceivers.getOrPut(method) { linkedSetOf() } += (recvOwnerSimple ?: "*")
+                            }
+                            if (effectiveTypeArgs.isEmpty() && method in TRACKED_METHOD_CALL_CORE_EXTS) {
+                                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                                val rawBaseOwner =
+                                    (if (recvTrimmed == "this") selfTypeName else recvCleanTy)
+                                        ?.removeSuffix("?")
+                                        ?.trim()
+                                val ownerRaw =
+                                    if (rawBaseOwner != null && (recvTrimmed.endsWith(".deref()") || recvTrimmed.endsWith(".derefMut()"))) {
+                                        emitter.resolveDirectDerefTarget(rawBaseOwner)?.removeSuffix("?")?.trim() ?: rawBaseOwner
+                                    } else {
+                                        rawBaseOwner
+                                    }
                                 val ownerSimple = ownerRaw?.simpleKotlinTypeName()
                                 val isClassified =
                                     when {
@@ -6402,6 +6416,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                                 val boundSimple = boundPath.lastKotlinTypeName()
                                                 when (method) {
                                                     "len" -> boundSimple in setOf("ExactSizeIterator", "DoubleEndedIterator")
+                                                    "peekable" -> boundSimple in setOf("Iterator", "ExactSizeIterator", "DoubleEndedIterator")
                                                     "clone" -> boundSimple == "Clone"
                                                     "asRef" -> boundSimple == "AsRef"
                                                     else -> false
@@ -7644,7 +7659,7 @@ internal fun isIdentityLambdaText(rendered: String): Boolean {
 }
 
 private val TRACKED_METHOD_CALL_CORE_EXTS =
-    setOf("clone", "len", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
+    setOf("clone", "len", "peekable", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
 
 private val CONST_PTR_EXT_METHODS =
     setOf("len", "asRef", "asPtr")
@@ -7709,7 +7724,8 @@ private val NON_MEMBER_CORE_OR_PRIM_SIMPLE_NAMES =
 private val STDLIB_KNOWN_MEMBER_OWNERS_BY_METHOD =
     mapOf(
         "len" to setOf("Vec", "VecDeque", "BTreeMap", "BTreeSet", "RustAllocString", "SliceRef", "SliceMut", "ExactSizeIterator", "DoubleEndedIterator", "Iter", "IterMut", "Chunks", "ChunksExact", "ChunksMut", "ChunksExactMut", "Windows"),
-        "clone" to setOf("Vec", "VecDeque", "BTreeMap", "BTreeSet", "RustAllocString", "Range", "RangeFrom", "RangeInclusive", "RangeTo", "RangeFull", "NonNull", "SliceRef", "SliceMut", "LocalStorage"),
+        "peekable" to setOf("Iterator", "ExactSizeIterator", "DoubleEndedIterator", "Iter", "IterMut", "Chunks", "ChunksExact", "ChunksMut", "ChunksExactMut", "Windows", "Peekable"),
+        "clone" to setOf("Vec", "VecDeque", "BTreeMap", "BTreeSet", "RustAllocString", "Range", "RangeFrom", "RangeInclusive", "RangeTo", "RangeFull", "NonNull", "SliceRef", "SliceMut", "LocalStorage", "Peekable"),
         "asPtr" to setOf("Vec", "VecDeque", "RustAllocString", "SliceRef", "SliceMut", "MaybeUninit", "NonNull", "LocalStorage", "NativeCell", "NativeSliceAllocation", "NativeAllocation"),
         "asMutPtr" to setOf("Vec", "VecDeque", "RustAllocString", "SliceMut", "MaybeUninit", "NonNull", "LocalStorage", "NativeCell", "NativeSliceAllocation", "NativeAllocation", "AddressableLocal"),
         "asRef" to setOf("Vec", "RustAllocString", "SliceRef", "SliceMut", "NonNull", "Option"),

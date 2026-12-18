@@ -3088,11 +3088,22 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
         }
         val loopHeader =
             when {
-                bindings.isEmpty() -> scopeBuilder.bindLocal("_ignored", "ignored", expr.pat.span()).kotlinName
+                bindings.isEmpty() ->
+                    if (activeIgnoredForLoopDepth == 0) "ignored" else "ignored$activeIgnoredForLoopDepth"
                 bindings.size == 1 -> bindings[0]
                 else -> "(${bindings.joinToString(", ")})"
             }
-        val bodyText = renderBlock(expr.body, indent, selfTypeName)
+        val bodyText =
+            if (bindings.isEmpty()) {
+                activeIgnoredForLoopDepth += 1
+                try {
+                    renderBlock(expr.body, indent, selfTypeName)
+                } finally {
+                    activeIgnoredForLoopDepth -= 1
+                }
+            } else {
+                renderBlock(expr.body, indent, selfTypeName)
+            }
         val effectiveLoopHeader =
             if (bindings.size > 1) {
                 val bodyWalker = KotlinTokenWalker(bodyText)
