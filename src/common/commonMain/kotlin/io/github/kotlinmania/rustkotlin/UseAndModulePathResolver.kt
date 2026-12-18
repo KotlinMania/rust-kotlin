@@ -290,6 +290,20 @@ internal fun KotlinJ2KEmitter.resolveGlobImportedSubpackage(rawName: String, ktN
     val current = currentSubpackageString().split('.').filter(String::isNotEmpty)
     val leaves = mutableListOf<UseLeaf>()
     inspector.allUseItems.forEach { collectUseLeaves(it.tree, emptyList(), leaves) }
+    val currentModule = expressionTypes?.module
+    if (currentModule != null) {
+        val index = TranslationSession.crateInference.index
+        val rawClean = rawName.removePrefix("r#")
+        for (leaf in leaves) {
+            if (leaf.segments.size <= 1 || leaf.segments.last() != "*") continue
+            val query = leaf.segments.dropLast(1).map { it.removePrefix("r#") } + rawClean
+            val found = index.resolve(query, currentModule) ?: continue
+            if (found.path.firstOrNull()?.startsWith(DEPENDENCY) == true) continue
+            if (rustTypeIdentToKotlin(found.path.last()) != ktName) continue
+            val subpkg = TranslationSession.crateInference.packageOf(found.module)
+            if (subpkg in declaring) return subpkg
+        }
+    }
 
     fun toModSubpkg(prefixSegs: List<String>): String? {
         if (prefixSegs.isEmpty()) return null

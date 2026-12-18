@@ -1368,8 +1368,17 @@ class TranslatorSemanticsFixesTest {
             edition = "2021"
             """.trimIndent() + "\n",
         )
-        writeFile(KmPath(repo, "tmp/demo/src/lib.rs"), "pub mod ops;\npub mod array_map;\npub mod const_cfg;\n")
+        writeFile(KmPath(repo, "tmp/demo/src/lib.rs"), "pub mod ops;\npub mod array_map;\npub mod const_cfg;\npub mod montgomery;\npub mod suite_ops;\n")
         writeFile(KmPath(repo, "tmp/demo/src/ops.rs"), "pub struct T;\n")
+        writeFile(KmPath(repo, "tmp/demo/src/montgomery.rs"), "pub enum R {}\n")
+        writeFile(
+            KmPath(repo, "tmp/demo/src/suite_ops.rs"),
+            "use crate::montgomery::*;\npub mod p256;\npub struct Elem<E>(pub E);\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/src/suite_ops/p256.rs"),
+            "use super::*;\npub fn id(x: Elem<R>) -> Elem<R> { x }\n",
+        )
         writeFile(
             KmPath(repo, "tmp/demo/src/array_map.rs"),
             """
@@ -1428,6 +1437,8 @@ class TranslatorSemanticsFixesTest {
         assertFalse("import io.github.kotlinmania.demo.ops.T" in tTests, tTests)
         val arrayMap = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/arraymap/ArrayMap.kt"))
         assertContains(arrayMap, "sizeOf<Usize>(typeLayoutT = PrimitiveLayouts.USIZE)")
+        val p256 = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/suiteops/p256/P256.kt"))
+        assertContains(p256, "import io.github.kotlinmania.demo.montgomery.R")
         val constCfg = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/constcfg/ConstCfg.kt"))
         assertContains(constCfg, "public val B: UInt =\n    if (true) {")
         assertContains(constCfg, "if (Usize.BITS == 64u) {\n        check(x == 6u)\n    }")
