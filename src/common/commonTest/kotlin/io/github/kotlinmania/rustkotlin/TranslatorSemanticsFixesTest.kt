@@ -1990,4 +1990,47 @@ class TranslatorSemanticsFixesTest {
         assertContains(fnsKt, "var result: RustResult<Status<Usize>, Error> = RustResult.Err<Status<Usize>, Error>(Error.TooManyHeaders)")
         assertContains(fnsKt, "result = RustResult.Ok<Status<Usize>, Error>(Status.Complete(n))")
     }
+
+    @Test
+    fun arrayConstPatternEqualityUsesContentEquals() {
+        val rust =
+            """
+            pub fn is_get(buf: Option<[u8; 4]>) -> bool {
+                const GET: [u8; 4] = *b"GET ";
+                match buf {
+                    Some(GET) => true,
+                    _ => false,
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, ".contentEquals(GET)")
+        assertFalse("== GET" in kt, kt)
+    }
+
+    @Test
+    fun discardedMatchStatementEmitsEmptyBracesForPureArms() {
+        val rust =
+            """
+            pub enum Status<T> { Complete(T), Partial }
+            pub fn step(opt: Option<u8>, st: Status<()>) -> Option<u8> {
+                ({
+                    match opt {
+                        Some(b) => b,
+                        None => return None,
+                    }
+                });
+                match st {
+                    Status::Complete(v) => v,
+                    Status::Partial => return None,
+                };
+                Some(1)
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "else -> {}")
+        assertContains(kt, "is Status.Complete -> {}")
+        assertFalse("val b = matchVal" in kt, kt)
+        assertFalse("val (v) = matchVal" in kt, kt)
+    }
 }

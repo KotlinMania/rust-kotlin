@@ -374,7 +374,33 @@ internal abstract class MatchPatternTraversal(
             asCallee &&
                 !(segs.size >= 2 && emitter.isScreamingSnakeIdent(segs.last().cleanIdent()))
         val exprText = emitter.renderPathAsExpression(path, selfTypeName, asCallee = effectiveAsCallee)
-        return if (includeSubjectReceiver) "$subjectText == $exprText" else exprText
+        return if (includeSubjectReceiver) {
+            renderPatternEqualityCondition(subjectText, exprText, segs.lastOrNull()?.cleanIdent())
+        } else {
+            exprText
+        }
+    }
+
+    protected fun isArrayKotlinTypeName(ty: String?): Boolean {
+        val clean = ty?.removeSuffix("?")?.trim() ?: return false
+        return clean in PRIMITIVE_ARRAY_TYPES || clean.endsWith("Array") || clean.startsWith("Array<")
+    }
+
+    protected fun renderPatternEqualityCondition(
+        subjectExpr: String,
+        rhsExpr: String,
+        rawConstName: String? = null,
+    ): String {
+        val subjectTy = emitter.currentTypedLocals[subjectExpr]
+        val rhsTy =
+            emitter.currentTypedLocals[rhsExpr]
+                ?: rawConstName?.let { emitter.inspector.declaredConstTypes[it] }?.let { emitter.renderType(it, selfTypeName) }
+                ?: emitter.inspector.declaredConstTypes[rhsExpr]?.let { emitter.renderType(it, selfTypeName) }
+        return if (isArrayKotlinTypeName(subjectTy) || isArrayKotlinTypeName(rhsTy)) {
+            "$subjectExpr.contentEquals($rhsExpr)"
+        } else {
+            "$subjectExpr == $rhsExpr"
+        }
     }
 
     internal fun renderGuardWithPatternAccess(
@@ -555,7 +581,16 @@ internal class PatternPredicateInspector(
         when (val u = unwrapTransparent(pat)) {
             is Pat.Wild, is Pat.Rest, is Pat.Lit, is Pat.Path -> false
             is Pat.Range -> u.start == null || u.end == null
-            is Pat.Ident -> u.subpat?.let(::requiresBooleanCondition) ?: false
+            is Pat.Ident -> {
+                val raw = u.ident.toString().removePrefix("r#")
+                val isArrayConst =
+                    !isBindingPatIdent(u) &&
+                        isArrayKotlinTypeName(
+                            emitter.currentTypedLocals[rustConstIdentToKotlin(raw)]
+                                ?: emitter.inspector.declaredConstTypes[emitter.inspector.declaredConstNames[raw] ?: raw]?.let { emitter.renderType(it, selfTypeName) },
+                        )
+                isArrayConst || (u.subpat?.let(::requiresBooleanCondition) ?: false)
+            }
             is Pat.Or -> u.cases.toList().any(::requiresBooleanCondition)
             is Pat.Tuple -> u.elems.toList().any(::isDiscriminatingSubpattern)
             is Pat.Slice ->
@@ -944,8 +979,10 @@ internal class PatternBooleanConditionEmitter(
                     } else {
                         "$subjectExpr == null"
                     }
-                raw in emitter.inspector.declaredConstNames -> "$subjectExpr == ${emitter.inspector.declaredConstNames.getValue(raw)}"
-                emitter.isScreamingSnakeIdent(raw) && !emitter.isKnownScreamingSnakeEnumVariant(raw) -> "$subjectExpr == ${rustConstIdentToKotlin(raw)}"
+                raw in emitter.inspector.declaredConstNames ->
+                    renderPatternEqualityCondition(subjectExpr, emitter.inspector.declaredConstNames.getValue(raw), raw)
+                emitter.isScreamingSnakeIdent(raw) && !emitter.isKnownScreamingSnakeEnumVariant(raw) ->
+                    renderPatternEqualityCondition(subjectExpr, rustConstIdentToKotlin(raw), raw)
                 raw.first().isUpperCase() && pat.subpat == null -> {
                     val ktType = emitter.qualifyShadowedPatternVariantType(rustTypeIdentToKotlin(raw), subjectExpr, selfTypeName)
                     when {
@@ -3311,6 +3348,7 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
         return renderBooleanExprMatch(expr, subject, isSimpleSubject, indent, selfTypeName, forceTaggedOptionScrutinee = isTaggedScrutinee)
     }
 
+    val isDiscardedMatchStmt = currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr
     val effectiveArms = expandOrArmsWithBindings(reorderedOptionArms)
     val unwrappedSubjExpr = unwrapParenOrGroupExpr(expr.expr)
     val mutRefWritebackTarget =
@@ -3363,6 +3401,7 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
                         selfTypeName = selfTypeName,
                         wrapBodyBeforeInArm = nextStartsWithIn,
                         mutRefWritebackTarget = mutRefWritebackTarget,
+                        discardPureArmBody = isDiscardedMatchStmt,
                     )
                 }
             } finally {
@@ -3942,6 +3981,7 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
     selfTypeName: String?,
     forceTaggedOptionScrutinee: Boolean = false,
 ): String {
+    val isDiscardedMatchStmt = currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr
     val arms = expandOrArmsWithBindings(deduplicateComplementaryCfgArms(expr.arms))
     val wrapInRun = !isSimpleSubject
     return withMatchScrutineeScope(expr.expr, subject, bindFreshSubject = wrapInRun, selfTypeName = selfTypeName) { subjectVar ->
@@ -3976,6 +4016,7 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
                     scrutineeNumericKind = scrutineeNumericKind,
                     seenCatchAllNotNull = seenCatchAllNotNull,
                     seenNull = seenNull,
+                    discardPureArmBody = isDiscardedMatchStmt,
                 )
             seenNull = seenNull || armResult.isNull
             if (armResult.isElse) {
@@ -4167,6 +4208,16 @@ private fun KotlinJ2KEmitter.preservesConcreteTypeArgsOnSmartCast(
     return '<' !in castType || "<*" in castType
 }
 
+internal fun isPureDiscardedMatchArmBody(body: Expr): Boolean {
+    var cur = body
+    while (cur is Expr.Paren || cur is Expr.Group) {
+        cur = if (cur is Expr.Paren) cur.expr else (cur as Expr.Group).expr
+    }
+    return (cur is Expr.Path && cur.qself == null) ||
+        cur is Expr.Lit ||
+        (cur is Expr.Tuple && cur.elems.isEmpty())
+}
+
 internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
     arm: Arm,
     patCond: String,
@@ -4175,8 +4226,12 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
     selfTypeName: String?,
     wrapBodyBeforeInArm: Boolean,
     mutRefWritebackTarget: String? = null,
+    discardPureArmBody: Boolean = false,
 ): String {
     val triviaPrefix = renderLeadingTriviaForSpan(arm.span(), indent)
+    if (discardPureArmBody && isPureDiscardedMatchArmBody(arm.body)) {
+        return "$triviaPrefix$indent$patCond -> {}"
+    }
     val checkType = patCond.removePrefix("is ").trim()
     val isSingleSmartCast =
         patCond.startsWith("is ") &&
@@ -4234,6 +4289,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
     scrutineeNumericKind: NumericKind? = null,
     seenCatchAllNotNull: Boolean = false,
     seenNull: Boolean = false,
+    discardPureArmBody: Boolean = false,
 ): RenderedBooleanMatchArm {
     val triviaPrefix = renderLeadingTriviaForSpan(arm.span(), indent)
     val basePat = armPattern(arm)
@@ -4293,14 +4349,18 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 finallyWritebackLinesOut = finallyWritebackLines,
             )
         val renderedBody =
-            renderMatchArmBody(
-                arm.body,
-                bindings,
-                indent,
-                selfTypeName,
-                wrapBodyBeforeInArm = false,
-                finallyWritebackLines = finallyWritebackLines,
-            )
+            if (discardPureArmBody && isPureDiscardedMatchArmBody(arm.body)) {
+                "{}"
+            } else {
+                renderMatchArmBody(
+                    arm.body,
+                    bindings,
+                    indent,
+                    selfTypeName,
+                    wrapBodyBeforeInArm = false,
+                    finallyWritebackLines = finallyWritebackLines,
+                )
+            }
 
         val fullCond =
             when {

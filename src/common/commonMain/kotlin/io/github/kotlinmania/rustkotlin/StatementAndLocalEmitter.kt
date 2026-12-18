@@ -1476,6 +1476,22 @@ internal fun KotlinJ2KEmitter.isStdlibResultArmPat(pat: Pat, variant: String): B
     return elems.size == 1 && !isDiscriminatingSubpattern(elems[0])
 }
 
+private fun unwrapDiscardedStmtTarget(expr: Expr): Expr {
+    var cur = expr
+    while (true) {
+        cur =
+            when (cur) {
+                is Expr.Paren -> cur.expr
+                is Expr.Group -> cur.expr
+                is Expr.BlockExpr -> {
+                    val onlyStmt = cur.block.stmts.singleOrNull()
+                    if (onlyStmt is Stmt.ExprStmt && onlyStmt.semiToken == null) onlyStmt.expr else return cur
+                }
+                else -> return cur
+            }
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderStmt(
     stmt: Stmt,
     indent: String,
@@ -1519,7 +1535,12 @@ internal fun KotlinJ2KEmitter.renderStmt(
                         currentExpectedParseTargetType = "Unit"
                     }
                     val prevDirectStmtExpr = currentDirectStmtExpr
-                    currentDirectStmtExpr = if (hasSemi || !isLastExecutableStmt || currentEnclosingReturnRenderedType == "Unit") expr else null
+                    currentDirectStmtExpr =
+                        if (hasSemi || !isLastExecutableStmt || currentEnclosingReturnRenderedType == "Unit") {
+                            unwrapDiscardedStmtTarget(expr)
+                        } else {
+                            null
+                        }
                     val rawRendered =
                         try {
                             renderExpr(expr, stmtIndent, selfTypeName)
