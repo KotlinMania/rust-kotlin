@@ -5617,11 +5617,25 @@ private object MemTakeCallRule : CalleeDispatchRule() {
         if (isSimpleAssignablePlace) {
             val renderedPlace = emitter.renderExpr(mutRefTarget, ctx.indent, ctx.selfTypeName)
             val resetValue = witnessDefaultFn?.let { "$it()" } ?: directDefaultExpr
+            val placeTy = emitter.inferExprRenderedType(mutRefTarget, ctx.selfTypeName)
+            if (resetValue != null && mutableReferencePointeeType(placeTy) != null) {
+                return "($renderedPlace.read()).also { $renderedPlace.write($resetValue) }"
+            }
             if (resetValue != null && !renderedPlace.startsWith("MutRef(") && !renderedPlace.startsWith("RustMutableReference(")) {
                 return "($renderedPlace).also { $renderedPlace = $resetValue }"
             }
         }
-        return "${ctx.callee}(${ctx.renderArg(0)}, $defaultArg)"
+        val renderedArg0 = ctx.renderArg(0)
+        val resetValue = witnessDefaultFn?.let { "$it()" } ?: directDefaultExpr
+        if (resetValue != null && mutableReferencePointeeType(emitter.inferExprRenderedType(rawArg0, ctx.selfTypeName)) != null) {
+            return if (emitter.isSideEffectFreeExpr(rawArg0)) {
+                "(($renderedArg0).read()).also { ($renderedArg0).write($resetValue) }"
+            } else {
+                val refTmp = "takeRef${emitter.closureLabelCounter++}"
+                "run { val $refTmp = $renderedArg0; ($refTmp.read()).also { $refTmp.write($resetValue) } }"
+            }
+        }
+        return "${ctx.callee}($renderedArg0, $defaultArg)"
     }
 }
 

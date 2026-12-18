@@ -317,6 +317,11 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val prevWitnesses = emitter.currentTypeParamWitnessCalls
     private val prevSharedBorrowRecv = emitter.currentReceiverIsSharedBorrow
     private val prevMutBorrowRecv = emitter.currentReceiverIsMutBorrow
+    private val prevAddressableLocals = emitter.currentAddressableLocals
+    private val prevStackMutRefLocals = emitter.currentStackMutRefLocals
+    private val prevSlicePointerAliases = emitter.currentSlicePointerAliases
+    private val prevMutListIterLocals = emitter.currentMutListIterLocals
+    private val prevMutIterElemToIter = emitter.currentMutIterElemToIter
 
     private fun activate(
         sig: Signature,
@@ -447,6 +452,11 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentTypeParamWitnessCalls = prevWitnesses
         emitter.currentReceiverIsSharedBorrow = prevSharedBorrowRecv
         emitter.currentReceiverIsMutBorrow = prevMutBorrowRecv
+        emitter.currentAddressableLocals = prevAddressableLocals
+        emitter.currentStackMutRefLocals = prevStackMutRefLocals
+        emitter.currentSlicePointerAliases = prevSlicePointerAliases
+        emitter.currentMutListIterLocals = prevMutListIterLocals
+        emitter.currentMutIterElemToIter = prevMutIterElemToIter
     }
 
     companion object {

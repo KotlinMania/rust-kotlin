@@ -7367,7 +7367,28 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
         if (arg is FnArg.Typed) {
             val rawParam = extractRawParamIdent(arg.patType.pat)
             if (rawParam != null && rawParam != "_") {
-                if (blockReassignsIdent(block, rawParam)) {
+                val mutRefParamPromoted =
+                    if (!headerContext.rawAbiMode &&
+                        shouldUseAddressBackedMutableReference(arg.patType.ty, selfTypeName) &&
+                        AddressableLocalUsageScanner(this, rawParam, selfTypeName).also { it.scan(block.stmts) }.mutRefTaken
+                    ) {
+                        val ktName = scopeBuilder.resolveLocalKotlinName(rawParam) ?: rustValueIdentToKotlin(rawParam)
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
+                        val paramTy = renderType(arg.patType.ty, selfTypeName)
+                        val layoutExpr = resolveRenderedTypeLayoutExpr(paramTy)
+                        val storage = "${ktName}Storage"
+                        currentAddressableLocals = currentAddressableLocals + (ktName to storage)
+                        currentStackMutRefLocals = currentStackMutRefLocals + (ktName to storage)
+                        shadows += "${innerIndent}val $storage = MutRef(allocateNativeCell($ktName, $layoutExpr).rawAddress, $layoutExpr)"
+                        true
+                    } else {
+                        false
+                    }
+                if (mutRefParamPromoted) {
+                    // Promoted to an address-backed MutRef cell above.
+                } else if (blockReassignsIdent(block, rawParam)) {
                     val ktName = scopeBuilder.resolveLocalKotlinName(rawParam) ?: rustValueIdentToKotlin(rawParam)
                     val shadowKt =
                         if (headerContext.isBatchCrateOutput) {

@@ -99,8 +99,8 @@ class TranslatorSemanticsFixesTest {
         assertContains(swapper, "public fun swapWords(a: MutRef<Word>, b: MutRef<Word>)")
         assertContains(swapper, "a.read()")
         assertContains(swapper, "a.write(b.read())")
-        assertContains(swapper, "var a1 = a")
-        assertContains(swapper, "a1 = b1")
+        assertContains(swapper, "aStorage.read()")
+        assertContains(swapper, "aStorage.write(bStorage.read())")
     }
 
     @Test
@@ -2135,5 +2135,118 @@ class TranslatorSemanticsFixesTest {
             """.trimIndent()
         val kt = renderSingleKotlinFile(rust).text
         assertContains(kt, "for (at in 0u until 32u)")
+    }
+
+    @Test
+    fun structReturningRawPointerFieldsSkipsStackFrameAllocation() {
+        val rust =
+            """
+            pub struct Bytes<'a> {
+                start: *const u8,
+                end: *const u8,
+                cursor: *const u8,
+                _p: core::marker::PhantomData<&'a ()>,
+            }
+            impl<'a> Bytes<'a> {
+                pub fn new(slice: &'a [u8]) -> Self {
+                    let start = slice.as_ptr();
+                    let end = unsafe { start.add(slice.len()) };
+                    Self { start, end, cursor: start, _p: core::marker::PhantomData }
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("withStackFrame" in kt, kt)
+        assertContains(kt, "val start = slice.asPtr()")
+    }
+
+    @Test
+    fun valueBreakingLoopWithoutBareBreakAndFalseCfgGuardOmitDeadCode() {
+        val rust =
+            """
+            pub fn scan(x: u64, flag: bool) -> u64 {
+                let v = 'outer: loop {
+                    if flag {
+                        break 'outer x;
+                    }
+                };
+                if cfg!(debug_assertions) && v > 10 {
+                    return 0;
+                }
+                v
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("error(\"unreachable\")" in kt, kt)
+        assertFalse("if (false &&" in kt, kt)
+        assertContains(kt, "return v")
+    }
+
+    @Test
+    fun sliceMaybeUninitPointerAliasLowersWithoutNonNullFrom() {
+        val rust =
+            """
+            use core::mem::MaybeUninit;
+            pub struct Header { pub code: u8 }
+            pub unsafe fn deinit_slice_mut<'a, 'b, T>(s: &'a mut &'b mut [T]) -> &'a mut &'b mut [MaybeUninit<T>] {
+                let s: *mut &mut [T] = s;
+                let s = s as *mut &mut [MaybeUninit<T>];
+                &mut *s
+            }
+            pub unsafe fn assume_init_slice<T>(s: &mut [MaybeUninit<T>]) -> &mut [T] {
+                let s: *mut [MaybeUninit<T>] = s;
+                let s = s as *mut [T];
+                &mut *s
+            }
+            pub fn cast_and_call(headers: &mut [Header]) -> usize {
+                unsafe {
+                    let p: *mut [Header] = headers;
+                    let p = p as *mut [MaybeUninit<Header>];
+                    (&mut *p).len()
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("NonNull.from(" in kt, kt)
+        assertContains(kt, "sliceAsMaybeUninitMut(")
+        assertContains(kt, ".assumeInit()")
+    }
+
+    @Test
+    fun mutRefSliceMemTakeDropGuardAndMutIterSetLowerFaithfully() {
+        val rust =
+            """
+            use core::mem;
+            use core::mem::MaybeUninit;
+            pub struct Header { pub code: u8 }
+            pub fn parse_headers(headers: &mut &mut [MaybeUninit<Header>], n: u8) -> usize {
+                struct Guard<'r1, 'r2> {
+                    headers: &'r1 mut &'r2 mut [MaybeUninit<Header>],
+                    count: usize,
+                }
+                impl Drop for Guard<'_, '_> {
+                    fn drop(&mut self) {
+                        let hs = mem::take(self.headers);
+                        *self.headers = &mut hs[..self.count];
+                    }
+                }
+                let mut guard = Guard { headers, count: 0 };
+                let mut iter = guard.headers.iter_mut();
+                let slot = match iter.next() {
+                    Some(h) => h,
+                    None => return 0,
+                };
+                *slot = MaybeUninit::new(Header { code: n });
+                guard.count += 1;
+                guard.count
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "MutRef<MutableList<MaybeUninit<Header>>>")
+        assertContains(kt, "try {")
+        assertContains(kt, "finally {")
+        assertContains(kt, "guard.drop()")
+        assertContains(kt, ".listIterator()")
+        assertContains(kt, "iter.set(")
     }
 }

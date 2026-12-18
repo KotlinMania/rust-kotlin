@@ -1,6 +1,9 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.Fields
+import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.SynType
 
@@ -336,10 +339,63 @@ private fun <T> MutableList<T>.readBack(pointer: MutPtr) {
 
 private val RAW_POINTER_RETURN_REGEX: Regex = Regex("\\b(ConstPtr|MutPtr|NonNull|SliceRef|SliceMut)\\b")
 
-internal fun KotlinJ2KEmitter.enclosingFunctionReturnsRawPointer(): Boolean {
+internal fun KotlinJ2KEmitter.enclosingFunctionReturnsRawPointer(selfTypeName: String? = null): Boolean {
     val ret = currentEnclosingReturnRenderedType?.trim()?.removeSuffix("?")?.trim() ?: return false
-    return RAW_POINTER_RETURN_REGEX.containsMatchIn(ret)
+    if (RAW_POINTER_RETURN_REGEX.containsMatchIn(ret)) return true
+    val rawOwner = ret.headKotlinTypePath().simpleKotlinTypeName()
+    val retOwner = if (rawOwner == "Self") selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName() else rawOwner
+    if (retOwner.isNullOrEmpty()) return false
+    return structContainsRawPointerField(retOwner)
 }
+
+private fun KotlinJ2KEmitter.structContainsRawPointerField(ownerSimple: String): Boolean {
+    val fieldSyns =
+        inspector.structFieldSynTypesByType[ownerSimple]?.values?.toList()
+            ?: (
+                file.findStructByKotlinName(ownerSimple)
+                    ?: (scopedAbiKeysForRenderedType(ownerSimple) + ownerSimple)
+                        .distinct()
+                        .firstNotNullOfOrNull { CrateFnAstRegistry.lookupStruct(headerContext.crateFnAstRegistryKey, it) }
+            )?.fields
+                ?.let { fields ->
+                    when (fields) {
+                        is Fields.Named ->
+                            fields.fields.named
+                                .toList()
+                                .map { it.ty }
+                        is Fields.Unnamed ->
+                            fields.fields.unnamed
+                                .toList()
+                                .map { it.ty }
+                        is Fields.Unit -> emptyList()
+                    }
+                }.orEmpty()
+    return fieldSyns.any { synTypeContainsRawPointer(it) }
+}
+
+private fun KotlinJ2KEmitter.synTypeContainsRawPointer(ty: SynType): Boolean =
+    when (val u = unwrapSynType(ty)) {
+        is SynType.Ptr -> true
+        is SynType.Reference -> synTypeContainsRawPointer(u.elem)
+        is SynType.Array -> synTypeContainsRawPointer(u.elem)
+        is SynType.Slice -> synTypeContainsRawPointer(u.elem)
+        is SynType.Tuple -> u.elems.toList().any { synTypeContainsRawPointer(it) }
+        is SynType.Path -> {
+            val head = u.path.lastIdentText()
+            if (head in setOf("ConstPtr", "MutPtr", "NonNull", "SliceRef", "SliceMut")) {
+                true
+            } else {
+                u.path.segments.toList().any { seg ->
+                    (seg.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        ?.any { synTypeContainsRawPointer(it.type) } == true
+                }
+            }
+        }
+        else -> false
+    }
 
 internal fun KotlinJ2KEmitter.wrapCallWithSubsliceStmts(
     callExpr: String,

@@ -857,7 +857,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Ver(major = min.first.toUShort(), minor = min.second.toUByte())")
         assertContains(kt, "version == 0u")
         assertContains(kt, "flag != 0u.toUByte()")
-        assertContains(kt, "error(\"unreachable\")")
+        assertContains(kt, "run loopBlock0@{")
+        assertTrue("error(\"unreachable\")" !in kt, kt)
 
         val splitSources =
             mapOf(
@@ -2891,7 +2892,7 @@ class Round2AndWitnessLoweringTest {
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                 ),
             )
-        assertContains(memTakeKt, "take(bufs, { mutableListOf() })")
+        assertContains(memTakeKt, "return ((bufs).read()).also { (bufs).write(mutableListOf()) }")
         assertContains(memTakeKt, "take(x, defaultTFn)")
     }
 

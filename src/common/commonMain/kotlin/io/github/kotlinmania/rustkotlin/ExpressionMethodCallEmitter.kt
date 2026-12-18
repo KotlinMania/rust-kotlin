@@ -2416,7 +2416,8 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
                         it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
                     }
             if ((recvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator") && !isRustCoreIteratorTrait) ||
-                isKotlinIteratorTypeParam
+                isKotlinIteratorTypeParam ||
+                ctx.receiver in emitter.currentMutListIterLocals
             ) {
                 val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
                 val recvAtom = ctx.recvAtom

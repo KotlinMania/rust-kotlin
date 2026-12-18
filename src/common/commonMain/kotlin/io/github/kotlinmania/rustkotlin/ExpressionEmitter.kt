@@ -984,7 +984,11 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         currentLabeledLoopBreakLabels = prevLabeledBreakLabels
                     }
                 val whileHeader = if (ktWhileLabel != null) "$ktWhileLabel@ while (true)" else "while (true)"
-                "run $loopLabel@{\n$indent    $whileHeader $body\n$indent    error(\"unreachable\")\n$indent}"
+                if (loopHasBareBreak(expr.body, rustLabel)) {
+                    "run $loopLabel@{\n$indent    $whileHeader $body\n$indent    error(\"unreachable\")\n$indent}"
+                } else {
+                    "run $loopLabel@{\n$indent    $whileHeader $body\n$indent}"
+                }
             } else if (rustLabel != null) {
                 val ktWhileLabel = "${rustValueIdentToKotlin(rustLabel)}Loop${closureLabelCounter++}"
                 val prevLabeledBreakLabels = currentLabeledLoopBreakLabels
@@ -2342,6 +2346,58 @@ internal fun loopHasValueBreak(block: Block, loopLabel: String? = null): Boolean
 
             override fun visitExprBreak(e: Expr.Break) {
                 if (e.expr == null) return
+                val breakLabel =
+                    e.label
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#")
+                if ((nestedLoopDepth == 0 && (breakLabel == null || breakLabel == loopLabel)) ||
+                    (nestedLoopDepth > 0 && loopLabel != null && breakLabel == loopLabel)
+                ) {
+                    markMatched()
+                }
+            }
+        }
+    visitor.visitBlock(block)
+    return visitor.matched
+}
+
+internal fun loopHasBareBreak(block: Block, loopLabel: String? = null): Boolean {
+    var nestedLoopDepth = 0
+    val visitor =
+        object : ScopedPredicateAstVisitor(skipNestedClosures = true) {
+            override fun visitExprLoop(e: Expr.Loop) {
+                if (loopLabel == null) return
+                nestedLoopDepth++
+                try {
+                    super.visitExprLoop(e)
+                } finally {
+                    nestedLoopDepth--
+                }
+            }
+
+            override fun visitExprWhile(e: Expr.While) {
+                if (loopLabel == null) return
+                nestedLoopDepth++
+                try {
+                    super.visitExprWhile(e)
+                } finally {
+                    nestedLoopDepth--
+                }
+            }
+
+            override fun visitExprForLoop(e: Expr.ForLoop) {
+                if (loopLabel == null) return
+                nestedLoopDepth++
+                try {
+                    super.visitExprForLoop(e)
+                } finally {
+                    nestedLoopDepth--
+                }
+            }
+
+            override fun visitExprBreak(e: Expr.Break) {
+                if (e.expr != null) return
                 val breakLabel =
                     e.label
                         ?.ident

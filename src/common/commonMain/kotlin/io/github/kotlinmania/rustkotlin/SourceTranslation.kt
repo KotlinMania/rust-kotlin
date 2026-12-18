@@ -310,6 +310,9 @@ internal class KotlinJ2KEmitter(
     internal var readsBackByValue: Boolean = false
     internal var currentCopiedRead: CopiedRead? = null
     internal var currentStackMutRefLocals: Map<String, String> = emptyMap()
+    internal var currentSlicePointerAliases: Map<String, SlicePointerAlias> = emptyMap()
+    internal var currentMutListIterLocals: Set<String> = emptySet()
+    internal var currentMutIterElemToIter: Map<String, String> = emptyMap()
     internal var currentBlockUsesStackFrame: Boolean = false
     internal var currentBlockStackFrameVar: String = "stackFrame"
     internal var activeBlockStackFrameVars: Set<String> = emptySet()

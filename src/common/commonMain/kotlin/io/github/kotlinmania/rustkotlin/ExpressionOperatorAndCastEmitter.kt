@@ -1388,6 +1388,7 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
         }
         val deref = place as? Expr.Unary
         if (deref?.op is UnOp.Deref) {
+            resolveSlicePointerAliasDeref(deref.expr, coreNs)?.let { return it }
             val outerCast = unwrapParenOrGroupExpr(deref.expr) as? Expr.Cast
             val castPtrElem =
                 outerCast?.let { (unwrapSynType(it.ty) as? SynType.Ptr)?.elem?.let(::unwrapSynType) as? SynType.Slice }
@@ -1724,6 +1725,20 @@ private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String,
         return "($rhs).let { __rustFieldValue -> $update }"
     }
     if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
+        val iterElemLocal = extractSingleSegmentLocalKotlinName(leftExpr.expr)
+        val iterName = iterElemLocal?.let { currentMutIterElemToIter[it] }
+        if (iterElemLocal != null && iterName != null) {
+            val elemTy = currentTypedLocals[iterElemLocal]
+            val prevTarget = currentExpectedParseTargetType
+            currentExpectedParseTargetType = elemTy
+            val renderedRhs =
+                try {
+                    renderExpr(expr.right, indent, selfTypeName)
+                } finally {
+                    currentExpectedParseTargetType = prevTarget
+                }
+            return "$iterElemLocal = $renderedRhs; $iterName.set($iterElemLocal)"
+        }
         val derefTarget = unwrapParenOrGroupExpr(leftExpr.expr)
         if (derefTarget is Expr.Path && derefTarget.qself == null && derefTarget.path.isIdent("self") && selfTypeName != null) {
             val copyFields = resolveMutSelfCopyableFields(selfTypeName)
@@ -1977,4 +1992,54 @@ private fun KotlinJ2KEmitter.resolveSelfCompoundAssignMethodName(
         }
     if (currentEnclosingFunctionName == assignMethod) return null
     return assignMethod.takeIf { it in inspector.instanceMethodsByType[ownerBase].orEmpty() }
+}
+
+private fun KotlinJ2KEmitter.resolveSlicePointerAliasDeref(
+    derefExpr: Expr,
+    coreNs: String,
+): String? {
+    val unwrapped = unwrapParenOrGroupExpr(derefExpr)
+    val (aliasExpr, inlineCastTarget) =
+        when (unwrapped) {
+            is Expr.Cast -> unwrapParenOrGroupExpr(unwrapped.expr) to unwrapped.ty
+            else -> unwrapped to null
+        }
+    val aliasKt = extractSingleSegmentLocalKotlinName(aliasExpr) ?: return null
+    val alias = currentSlicePointerAliases[aliasKt] ?: return null
+    val wantMaybeUninit =
+        if (inlineCastTarget != null) {
+            val spec = parseSlicePtrCastTarget(inlineCastTarget) ?: return null
+            spec.isMaybeUninit
+        } else {
+            alias.currentIsMaybeUninit
+        }
+    if (alias.sourceIsMaybeUninit == wantMaybeUninit) {
+        return alias.sourceExpr
+    }
+    if (!alias.isMutRefToSlice) {
+        return if (wantMaybeUninit) {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.maybeuninit.sliceAsMaybeUninitMut")
+            "sliceAsMaybeUninitMut(${alias.sourceExpr})"
+        } else {
+            "MutableList(${alias.sourceExpr}.size) { ${alias.sourceExpr}[it].assumeInit() }"
+        }
+    }
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.TypeLayout")
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.maybeuninit.MaybeUninit")
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.maybeuninit.sliceAsMaybeUninitMut")
+    val elemTy = alias.elemRenderedType
+    return if (wantMaybeUninit) {
+        "MutRef(${alias.sourceExpr}.rawAddress, object : TypeLayout<MutableList<MaybeUninit<$elemTy>>> { " +
+            "override val sizeBytes: Long get() = ${alias.sourceExpr}.layout.sizeBytes; " +
+            "override val alignBytes: Long get() = ${alias.sourceExpr}.layout.alignBytes; " +
+            "override fun readNative(addr: Long): MutableList<MaybeUninit<$elemTy>> = sliceAsMaybeUninitMut(${alias.sourceExpr}.layout.readNative(addr)); " +
+            "override fun writeNative(addr: Long, value: MutableList<MaybeUninit<$elemTy>>) = ${alias.sourceExpr}.layout.writeNative(addr, MutableList(value.size) { value[it].assumeInit() }) })"
+    } else {
+        "MutRef(${alias.sourceExpr}.rawAddress, object : TypeLayout<MutableList<$elemTy>> { " +
+            "override val sizeBytes: Long get() = ${alias.sourceExpr}.layout.sizeBytes; " +
+            "override val alignBytes: Long get() = ${alias.sourceExpr}.layout.alignBytes; " +
+            "override fun readNative(addr: Long): MutableList<$elemTy> = MutableList(${alias.sourceExpr}.layout.readNative(addr).size) { ${alias.sourceExpr}.layout.readNative(addr)[it].assumeInit() }; " +
+            "override fun writeNative(addr: Long, value: MutableList<$elemTy>) = ${alias.sourceExpr}.layout.writeNative(addr, sliceAsMaybeUninitMut(value)) })"
+    }
 }
