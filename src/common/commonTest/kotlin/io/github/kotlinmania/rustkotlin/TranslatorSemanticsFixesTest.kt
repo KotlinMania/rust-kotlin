@@ -1313,4 +1313,124 @@ class TranslatorSemanticsFixesTest {
         assertContains(wrap, "val tupleStructVal = compute(")
         assertContains(wrap, "val out = tupleStructVal.value")
     }
+
+    @Test
+    fun eliminatesExternalFromImportAndGlobTypeParamShadowAndRuntimePointerWidthCfg() {
+        val renderedDer =
+            renderSingleKotlinFile(
+                source =
+                    """
+                    pub enum Tag { BitString = 3 }
+                    impl Tag {
+                        pub const fn into(self) -> u8 { self as u8 }
+                    }
+                    impl From<Tag> for usize {
+                        fn from(tag: Tag) -> Self { Self::from(Tag::into(tag)) }
+                    }
+                    pub fn check_tag(tag: Tag) -> usize {
+                        usize::from(tag)
+                    }
+                    """.trimIndent(),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.demo.der",
+                        projectNamespace = "io.github.kotlinmania.demo",
+                        portLintSourcePath = "der.rs",
+                        isBatchCrateOutput = true,
+                        externalCompanionExtensionPackages =
+                            mapOf(
+                                "Usize.from" to listOf("io.github.kotlinmania.rustlang.core.convert.num"),
+                            ),
+                    ),
+            ).text
+        assertFalse("import io.github.kotlinmania.rustlang.core.convert.num.from" in renderedDer, renderedDer)
+
+        val repo = KmPath(root, "wasm-wasi-and-ops-t/demo-kotlin")
+        writeFile(
+            KmPath(repo, "gradle.properties"),
+            "project.group=io.github.kotlinmania\nproject.name=demo-kotlin\nproject.namespace=io.github.kotlinmania.demo\nproject.features=\n",
+        )
+        writeFile(
+            KmPath(repo, "Cargo.toml"),
+            """
+            [package]
+            name = "demo"
+            version = "0.1.0"
+            edition = "2021"
+            """.trimIndent() + "\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/Cargo.toml"),
+            """
+            [package]
+            name = "demo"
+            version = "0.1.0"
+            edition = "2021"
+            """.trimIndent() + "\n",
+        )
+        writeFile(KmPath(repo, "tmp/demo/src/lib.rs"), "pub mod ops;\npub mod array_map;\npub mod const_cfg;\n")
+        writeFile(KmPath(repo, "tmp/demo/src/ops.rs"), "pub struct T;\n")
+        writeFile(
+            KmPath(repo, "tmp/demo/src/array_map.rs"),
+            """
+            pub struct ArrayFlatMap<I>(pub I);
+            impl<I> ArrayFlatMap<I> {
+                pub fn new<B, F: FnMut(usize) -> [u8; N], const N: usize>(_inner: I, _f: F) -> usize {
+                    N
+                }
+            }
+            pub fn test_map() -> usize {
+                ArrayFlatMap::new((), usize::to_be_bytes)
+            }
+            """.trimIndent() + "\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/src/const_cfg.rs"),
+            """
+            pub const B: u32 = if cfg!(target_pointer_width = "64") { 6 } else { 5 };
+            pub fn check_width(x: u32) -> bool {
+                #[cfg(target_pointer_width = "64")]
+                assert!(x == 6);
+                #[cfg(target_pointer_width = "32")]
+                let _ = x;
+                if cfg!(target_pointer_width = "64") { x == 6 } else { x == 5 }
+            }
+            """.trimIndent() + "\n",
+        )
+        writeFile(
+            KmPath(repo, "tmp/demo/tests/t_tests.rs"),
+            """
+            mod inner {
+                mod nested {
+                    use super::super::*;
+                    fn helper<T>() {}
+                    #[test]
+                    fn calls_helper() {
+                        helper::<u8>();
+                    }
+                }
+            }
+            """.trimIndent() + "\n",
+        )
+        runSingleFileCommand(
+            args =
+                arrayOf(
+                    "-r",
+                    "--force",
+                    "-o",
+                    repo.toString(),
+                    KmPath(repo, "tmp/demo/src").toString(),
+                    KmPath(repo, "tmp/demo/tests").toString(),
+                ),
+            report = {},
+        )
+        val tTests = readKmFileText(KmPath(repo, "src/common/commonTest/kotlin/io/github/kotlinmania/demo/tests/ttests/TTestsTests.kt"))
+        assertFalse("import io.github.kotlinmania.demo.ops.T" in tTests, tTests)
+        val arrayMap = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/arraymap/ArrayMap.kt"))
+        assertContains(arrayMap, "sizeOf<Usize>(typeLayoutT = PrimitiveLayouts.USIZE)")
+        val constCfg = readKmFileText(KmPath(repo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/constcfg/ConstCfg.kt"))
+        assertContains(constCfg, "public val B: UInt =\n    if (true) {")
+        assertContains(constCfg, "if (Usize.BITS == 64u) {\n        check(x == 6u)\n    }")
+        assertContains(constCfg, "return if (Usize.BITS == 64u) {")
+    }
 }

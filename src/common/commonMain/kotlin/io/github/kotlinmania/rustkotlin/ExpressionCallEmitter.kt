@@ -4548,6 +4548,13 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(
             externalPkgs.singleOrNull()
         } ?: return false
     if (targetExtPkg == headerContext.packageName) return true
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    if (targetExtPkg == "$coreNs.convert.num" &&
+        methodPart in setOf("from", "tryFrom") &&
+        (ownerSimple in COMPANION_CONVERT_PRIMITIVES || aliasedPrimitiveKind(ownerSimple)?.isIntegerNumericKind() == true)
+    ) {
+        return false
+    }
     val fqExt = "$targetExtPkg.$methodPart"
     CoreIntrinsicLowering.registerCoreImport(this, fqExt)
     if (overloadable) {

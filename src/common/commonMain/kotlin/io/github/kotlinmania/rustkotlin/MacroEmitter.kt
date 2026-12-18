@@ -613,10 +613,96 @@ private object EqualityAssertMacroRule : BuiltinMacroCallRule("assert_eq", "debu
     }
 }
 
+internal fun renderRuntimePointerWidthCfgExpr(
+    emitter: KotlinJ2KEmitter,
+    tokens: List<TokenTree>,
+    registerImport: Boolean = true,
+    forRuntimeCfgMacro: Boolean = true,
+): String? {
+    fun evalClause(clauseTokens: List<TokenTree>): String? {
+        val cursor = RustTokenCursor(clauseTokens)
+        if (cursor.size == 2) {
+            val fnIdent = cursor.cleanIdentAt(0)
+            val grp = cursor.groupAt(1, Delimiter.Parenthesis)
+            if (fnIdent != null && grp != null) {
+                val clauses = RustTokenCursor(grp.stream().clone().toList()).splitByTopLevelPunct(',')
+                when (fnIdent) {
+                    "not" -> {
+                        if (clauses.size != 1) return null
+                        return when (val inner = evalClause(clauses[0]) ?: return null) {
+                            "true" -> "false"
+                            "false" -> "true"
+                            else -> if (inner.startsWith("(") && inner.endsWith(")")) "!$inner" else "!($inner)"
+                        }
+                    }
+                    "all" -> {
+                        val parts = mutableListOf<String>()
+                        for (clause in clauses) {
+                            when (val sub = evalClause(clause) ?: return null) {
+                                "false" -> return "false"
+                                "true" -> {}
+                                else -> parts += sub
+                            }
+                        }
+                        return when (parts.size) {
+                            0 -> "true"
+                            1 -> parts[0]
+                            else -> parts.joinToString(" && ") { if (" || " in it) "($it)" else it }
+                        }
+                    }
+                    "any" -> {
+                        val parts = mutableListOf<String>()
+                        for (clause in clauses) {
+                            when (val sub = evalClause(clause) ?: return null) {
+                                "true" -> return "true"
+                                "false" -> {}
+                                else -> parts += sub
+                            }
+                        }
+                        return when (parts.size) {
+                            0 -> "false"
+                            1 -> parts[0]
+                            else -> parts.joinToString(" || ")
+                        }
+                    }
+                }
+            }
+        }
+        if (cursor.size == 3 &&
+            cursor.cleanIdentAt(0) == "target_pointer_width" &&
+            cursor.punctCharAt(1) == '='
+        ) {
+            val litText = (cursor.trees[2] as? TokenTree.Literal)?.let(::unquoteCfgStringLiteral)
+            if (litText in setOf("16", "32", "64")) {
+                return "Usize.BITS == ${litText}u"
+            }
+        }
+        return if (forRuntimeCfgMacro) {
+            evalCfgExpressionTokens(clauseTokens).toString()
+        } else {
+            evalCfgTriState(clauseTokens, forRuntimeCfgMacro = false)?.toString()
+        }
+    }
+
+    val evaluated = evalClause(tokens) ?: return null
+    if (evaluated == "true" || evaluated == "false") return null
+    if (registerImport) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.Usize")
+    }
+    return evaluated
+}
+
 private object CompileTimeTextMacroRule : BuiltinMacroCallRule("cfg", "stringify", "concat", "module_path") {
     override fun render(ctx: MacroInvocationContext): String =
         when (ctx.macroName) {
-            "cfg" -> evalCfgExpressionTokens(ctx.tokens.clone().toList()).toString()
+            "cfg" -> {
+                val rawTokens = ctx.tokens.clone().toList()
+                if (ctx.emitter.isRuntimePointerWidthCfgAllowed()) {
+                    renderRuntimePointerWidthCfgExpr(ctx.emitter, rawTokens)?.let { return it }
+                }
+                evalCfgExpressionTokens(rawTokens).toString()
+            }
             "stringify" -> renderKotlinDoubleQuotedString(CompileTimeMacroStringEvaluator.stringifyStream(ctx.tokens))
             "module_path" ->
                 renderKotlinDoubleQuotedString(

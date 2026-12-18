@@ -253,6 +253,45 @@ private fun extractLeadingCfgSignature(stmt: Stmt): Pair<Boolean, String>? {
     return found
 }
 
+internal fun KotlinJ2KEmitter.isGuardableRuntimeCfgStmt(stmt: Stmt): Boolean =
+    stmt is Stmt.ExprStmt || stmt is Stmt.MacroStmt || (stmt is Stmt.Local && stmt.pat is Pat.Wild)
+
+internal fun KotlinJ2KEmitter.extractRuntimePointerWidthCfgGuard(
+    stmt: Stmt,
+    registerImport: Boolean = false,
+): String? {
+    if (!isRuntimePointerWidthCfgAllowed() || !isGuardableRuntimeCfgStmt(stmt)) return null
+    val runtimeGuards = mutableListOf<String>()
+    for (attr in stmt.leadingOuterAttributes()) {
+        val meta = attr.meta
+        if (meta is Meta.List && meta.path.isIdent("cfg")) {
+            val tokens = meta.tokens.clone().toList()
+            val runtimeExpr =
+                renderRuntimePointerWidthCfgExpr(
+                    emitter = this,
+                    tokens = tokens,
+                    registerImport = false,
+                    forRuntimeCfgMacro = false,
+                )
+            if (runtimeExpr != null) {
+                runtimeGuards += runtimeExpr
+            } else if (isDocOnlyCfgPredicateTokens(tokens)) {
+                return null
+            }
+        }
+    }
+    if (runtimeGuards.isEmpty()) return null
+    if (registerImport) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.Usize")
+    }
+    return if (runtimeGuards.size == 1) {
+        runtimeGuards[0]
+    } else {
+        runtimeGuards.joinToString(" && ") { if (" || " in it) "($it)" else it }
+    }
+}
+
 internal fun KotlinJ2KEmitter.deduplicateComplementaryCfgStmts(rawStmts: List<Stmt>): List<Stmt> {
     fun localIdentText(s: Stmt): String? {
         val pat = (s as? Stmt.Local)?.pat as? Pat.Ident ?: return null
@@ -264,7 +303,10 @@ internal fun KotlinJ2KEmitter.deduplicateComplementaryCfgStmts(rawStmts: List<St
         return fnItem.sig.ident.toString()
     }
 
-    val surviving = rawStmts.filterNot(::isLeadingCfgStmtDisabled)
+    val surviving =
+        rawStmts.filterNot { stmt ->
+            isLeadingCfgStmtDisabled(stmt) && extractRuntimePointerWidthCfgGuard(stmt, registerImport = false) == null
+        }
     if (surviving.size < 2) return surviving
     val lastRawExecIdx = surviving.indexOfLast { it !is Stmt.ItemStmt }
     val filtered = ArrayList<Stmt>(surviving.size)
@@ -273,7 +315,10 @@ internal fun KotlinJ2KEmitter.deduplicateComplementaryCfgStmts(rawStmts: List<St
         val cur = surviving[i]
         if (i + 1 < surviving.size) {
             val next = surviving[i + 1]
-            val sig1 = extractLeadingCfgSignature(cur)
+            val hasRuntimeGuard =
+                extractRuntimePointerWidthCfgGuard(cur, registerImport = false) != null ||
+                    extractRuntimePointerWidthCfgGuard(next, registerImport = false) != null
+            val sig1 = if (hasRuntimeGuard) null else extractLeadingCfgSignature(cur)
             val sig2 = if (sig1 != null) extractLeadingCfgSignature(next) else null
             if (sig1 != null && sig2 != null && sig1.second == sig2.second && sig1.first != sig2.first) {
                 val curIdent = localIdentText(cur)
@@ -1442,13 +1487,15 @@ internal fun KotlinJ2KEmitter.renderStmt(
     remainingStmts: List<Stmt> = emptyList(),
 ): String {
     val triviaPrefix = renderLeadingTriviaForSpan(stmt.nonDrainingSpan(), indent)
+    val runtimeCfgGuard = if (!isTailReturn) extractRuntimePointerWidthCfgGuard(stmt, registerImport = false) else null
+    val stmtIndent = if (runtimeCfgGuard != null) "$indent    " else indent
     val body =
         when (stmt) {
-            is Stmt.Local -> renderStmtLocal(stmt, indent, selfTypeName, remainingStmts)
+            is Stmt.Local -> renderStmtLocal(stmt, stmtIndent, selfTypeName, remainingStmts)
             is Stmt.ItemStmt ->
                 renderItem(
                     item = stmt.item,
-                    indent = indent,
+                    indent = stmtIndent,
                     localTypeImpls = localTypeImpls,
                     isLocalItem = true,
                     scopeSignatures = localSignatures,
@@ -1457,7 +1504,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                 val expr = stmt.expr
                 val hasSemi = stmt.semiToken != null
                 if (isTailReturn && !hasSemi && !isExplicitControlFlowJump(expr)) {
-                    renderTailReturnExpr(expr, indent, selfTypeName)
+                    renderTailReturnExpr(expr, stmtIndent, selfTypeName)
                 } else {
                     val savedExpectedTarget = currentExpectedParseTargetType
                     val externMac =
@@ -1475,20 +1522,20 @@ internal fun KotlinJ2KEmitter.renderStmt(
                     currentDirectStmtExpr = if (hasSemi || !isLastExecutableStmt || currentEnclosingReturnRenderedType == "Unit") expr else null
                     val rawRendered =
                         try {
-                            renderExpr(expr, indent, selfTypeName)
+                            renderExpr(expr, stmtIndent, selfTypeName)
                         } finally {
                             currentDirectStmtExpr = prevDirectStmtExpr
                             currentExpectedParseTargetType = savedExpectedTarget
                         }
                     val rendered =
                         if (currentTailExpectsUnitResultOk && !hasSemi && isLastExecutableStmt) {
-                            coerceTailFmtUnitToResultOk(expr, rawRendered, selfTypeName, indent)
+                            coerceTailFmtUnitToResultOk(expr, rawRendered, selfTypeName, stmtIndent)
                         } else {
                             rawRendered
                         }
                     when {
                         rendered.isBlank() || rendered.trim() == "Unit" || rendered.trim() == "this" -> ""
-                        else -> "$indent$rendered"
+                        else -> "$stmtIndent$rendered"
                     }
                 }
             }
@@ -1508,7 +1555,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                 }
                 val rawRendered =
                     try {
-                        renderMacroInvocationAsStmtOrExpr(stmt.mac, indent, selfTypeName)
+                        renderMacroInvocationAsStmtOrExpr(stmt.mac, stmtIndent, selfTypeName)
                     } finally {
                         currentExpectedParseTargetType = savedMacTarget
                     }
@@ -1527,12 +1574,18 @@ internal fun KotlinJ2KEmitter.renderStmt(
                 when {
                     rendered.isBlank() -> ""
                     stmt.semiToken == null && !headerContext.isBatchCrateOutput && isTailReturn ->
-                        "${indent}return $rendered"
-                    stmt.semiToken == null && isTailReturn && !rendered.startsWith("error(") -> "${indent}return $rendered"
-                    else -> "$indent$rendered"
+                        "${stmtIndent}return $rendered"
+                    stmt.semiToken == null && isTailReturn && !rendered.startsWith("error(") -> "${stmtIndent}return $rendered"
+                    else -> "$stmtIndent$rendered"
                 }
             }
         }
+    if (runtimeCfgGuard != null) {
+        if (body.isBlank()) return ""
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.Usize")
+        return "${triviaPrefix}${indent}if ($runtimeCfgGuard) {\n$body\n$indent}"
+    }
     return if (triviaPrefix.isEmpty()) body else "$triviaPrefix$body"
 }
 

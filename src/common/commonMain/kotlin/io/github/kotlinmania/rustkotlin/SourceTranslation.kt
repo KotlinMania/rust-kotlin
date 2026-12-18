@@ -399,6 +399,7 @@ internal class KotlinJ2KEmitter(
     internal var suppressTraitAssocPlaceholders: Boolean = false
     internal var allowStarSelfProjection: Boolean = true
     internal var inSignatureInspectionDefScope: Boolean = false
+    internal var inConstItemInit: Boolean = false
     internal var activeConstParamNames: Set<String> = emptySet()
 
     /** The array type each `try_into()` of a slice makes, where that has been found. */
@@ -430,6 +431,13 @@ internal class KotlinJ2KEmitter(
     internal val verifiedCrateSubmoduleSymbolCache: MutableMap<Pair<String, String>, Boolean> = hashMapOf()
     internal val activeCfgProfile: CfgTargetProfile
         get() = headerContext.cfgTargetProfile ?: TranslationSession.cfgTargetProfile
+
+    internal fun isRuntimePointerWidthCfgAllowed(): Boolean =
+        !headerContext.rawAbiMode &&
+            !inConstItemInit &&
+            activeCfgProfile.targetArch == null &&
+            activeCfgProfile.targetOs == null &&
+            activeCfgProfile.pointerWidth == 64
 
     internal fun emitCompanionFiles(): List<CompanionInteropFile> = ffiCollector.emitCompanionFiles()
 

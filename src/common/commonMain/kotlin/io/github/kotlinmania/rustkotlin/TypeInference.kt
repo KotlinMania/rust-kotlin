@@ -1316,8 +1316,13 @@ internal class TypeInference(
             }
         }
         if (name == "try_from" && (type.name in RustType.INTEGERS || rustIntegerOfC(type.name) != null)) return named(RustType.FN, unknown(), named("Result", type, unknown()))
-        val bytes = INTEGER_BYTES[rustIntegerOfC(type.name) ?: type.name] ?: return null
-        val array = named(RustType.ARRAY, named("u8"), RustType.Constant(integer(bytes), null))
+        val canonical = rustIntegerOfC(type.name) ?: type.name
+        val lengthExpr =
+            when (canonical) {
+                "usize", "isize" -> parseRustExpr("core::mem::size_of::<$canonical>()")
+                else -> integer(INTEGER_BYTES[canonical] ?: return null)
+            }
+        val array = named(RustType.ARRAY, named("u8"), RustType.Constant(lengthExpr, null))
         return when (name) {
             "to_be_bytes", "to_le_bytes", "to_ne_bytes" -> named(RustType.FN, type, array)
             "from_be_bytes", "from_le_bytes", "from_ne_bytes" -> named(RustType.FN, array, type)

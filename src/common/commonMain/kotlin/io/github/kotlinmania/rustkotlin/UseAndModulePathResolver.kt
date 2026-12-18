@@ -287,16 +287,82 @@ internal fun KotlinJ2KEmitter.resolveGlobImportedSubpackage(rawName: String, ktN
     val declaring = headerContext.crateSymbolSubpackages[ktName].orEmpty()
     if (declaring.isEmpty()) return null
     val nsPrefix = currentNamespacePrefix() ?: return null
+    val current = currentSubpackageString().split('.').filter(String::isNotEmpty)
     val leaves = mutableListOf<UseLeaf>()
     inspector.allUseItems.forEach { collectUseLeaves(it.tree, emptyList(), leaves) }
+
+    fun toModSubpkg(prefixSegs: List<String>): String? {
+        if (prefixSegs.isEmpty()) return null
+        val first = prefixSegs[0].removePrefix("r#")
+        val modSegs =
+            when {
+                first == "crate" || first in headerContext.selfCrateAliases ->
+                    prefixSegs.drop(1).map { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                first == "super" -> {
+                    val supers = prefixSegs.takeWhile { it.removePrefix("r#") == "super" }.size
+                    if (supers > current.size) return null
+                    current.dropLast(supers) +
+                        prefixSegs.drop(supers).map { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                }
+                first == "self" ->
+                    current + prefixSegs.drop(1).map { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                else -> {
+                    val importedPath =
+                        scopeBuilder
+                            .resolveModuleBinding(first)
+                            ?.takeIf { it.isModuleImport }
+                            ?.importedPath
+                    val base =
+                        when {
+                            importedPath == nsPrefix -> emptyList()
+                            importedPath != null && importedPath.startsWith("$nsPrefix.") ->
+                                importedPath.removePrefix("$nsPrefix.").split('.').filter(String::isNotEmpty)
+                            importedPath == null -> current + rustModuleIdentToKotlin(first.replace('-', '_'))
+                            else -> return null
+                        }
+                    base + prefixSegs.drop(1).map { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                }
+            }
+        return modSegs.joinToString(".")
+    }
+
+    fun findDeclaredOrReexportedSubpkg(startSubpkg: String): String? {
+        val visited = hashSetOf(startSubpkg)
+        val queue = ArrayDeque<String>()
+        queue += startSubpkg
+        while (queue.isNotEmpty()) {
+            val node = queue.removeFirst()
+            if (node in declaring) return node
+            val reexportKey = if (node.isEmpty()) rawName else "$node.$rawName"
+            val direct = headerContext.cratePubUseReexports[reexportKey]
+            if (direct != null && direct.size >= 2 && direct[0].removePrefix("r#") == "crate") {
+                val targetSub =
+                    direct
+                        .drop(1)
+                        .dropLast(1)
+                        .joinToString(".") { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                if (targetSub in declaring) return targetSub
+            }
+            for (nested in headerContext.cratePubUseGlobs[node].orEmpty()) {
+                if (nested.firstOrNull()?.removePrefix("r#") != "crate") continue
+                val nextSub =
+                    nested
+                        .drop(1)
+                        .joinToString(".") { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                if (visited.add(nextSub)) {
+                    queue += nextSub
+                }
+            }
+        }
+        return null
+    }
+
     return leaves
         .asSequence()
         .filter { it.segments.size > 1 && it.segments.last() == "*" }
-        .mapNotNull { resolveKotlinImportPath(it.segments.dropLast(1) + rawName, null, false) }
-        .filter { it.substringAfterLast('.') == ktName }
-        .map { it.substringBeforeLast('.', missingDelimiterValue = "") }
-        .mapNotNull { pkg -> if (pkg == nsPrefix) "" else pkg.removePrefix("$nsPrefix.").takeIf { it != pkg } }
-        .firstOrNull { it in declaring }
+        .mapNotNull { toModSubpkg(it.segments.dropLast(1)) }
+        .mapNotNull(::findDeclaredOrReexportedSubpkg)
+        .firstOrNull()
 }
 
 /**

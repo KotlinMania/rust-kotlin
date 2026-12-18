@@ -528,13 +528,16 @@ private fun KotlinJ2KEmitter.renderConstOrStaticItem(
     val renderedTy = renderType(ty, selfTypeName = null)
     val numKind = resolveNumericKind(renderedTy)
     val prevParseTarget = currentExpectedParseTargetType
+    val prevInConstItemInit = inConstItemInit
     currentExpectedParseTargetType = renderedTy
+    if (isConstItem) inConstItemInit = true
     scopeBuilder.enterDef()
     val initExpr =
         try {
             renderTypedNumericInitializer(expr, numKind, indent, selfTypeName = null)
         } finally {
             scopeBuilder.exitDef()
+            inConstItemInit = prevInConstItemInit
             currentExpectedParseTargetType = prevParseTarget
         }
     val name =
@@ -611,13 +614,16 @@ internal fun KotlinJ2KEmitter.renderItemConst(
         }
         val numKind = resolveNumericKind(renderedTy)
         val prevParseTarget = currentExpectedParseTargetType
+        val prevInConstItemInit = inConstItemInit
         currentExpectedParseTargetType = renderedTy
+        inConstItemInit = true
         scopeBuilder.enterDef()
         val renderedExpr =
             try {
                 renderTypedNumericInitializer(expr, numKind, indent, selfTypeName = null).trim()
             } finally {
                 scopeBuilder.exitDef()
+                inConstItemInit = prevInConstItemInit
                 currentExpectedParseTargetType = prevParseTarget
             }
         if (renderedExpr.isBlank() || renderedExpr == "Unit") return ""
