@@ -5808,6 +5808,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     false
                 }
             var derefMatchedTargetSimple: String? = null
+            var derefMatchedTargetRaw: String? = null
             val derefHopAccessors = mutableListOf<String>()
             val derefConcreteHops: Int =
                 if (!derefTraitHasMethod && derefTarget != null && derefTp == null) {
@@ -5934,6 +5935,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         if (hasDirectTargetMethod || hasTraitMethod) {
                             matchedHops = hop
                             derefMatchedTargetSimple = targetSimple
+                            derefMatchedTargetRaw = hopTy
                             break
                         }
                         prevOwnerSimple = targetSimple
@@ -6071,9 +6073,16 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 derefSliceOrStringProp != null -> derefSliceOrStringProp
                 derefMutableListMethod != null -> derefMutableListMethod
                 derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> {
+                    val postDerefOwnerRaw = (derefMatchedTargetRaw ?: derefTarget)?.removeSuffix("?")?.trim()
                     val postDerefTarget = derefMatchedTargetSimple ?: derefTarget?.headKotlinTypePath()?.simpleKotlinTypeName()
                     if (!postDerefTarget.isNullOrEmpty() && postDerefTarget != inferredRecvOwnerSimple) {
                         emitter.registerCompanionExtensionImportIfNeeded("$postDerefTarget.$method", overloadable = true)
+                    }
+                    if (method in TranslationSession.returnDispatchedTraits.extensionMethodKotlinNames()) {
+                        emitter.calledReturnDispatchedReceivers.getOrPut(method) { linkedSetOf() } += (postDerefTarget ?: "*")
+                    }
+                    if (effectiveTypeArgs.isEmpty() && method in TRACKED_METHOD_CALL_CORE_EXTS) {
+                        recordTrackedCoreExtMethodCall(emitter, method, args, postDerefOwnerRaw)
                     }
                     "$receiver$derefSuffix.$method$effectiveTypeArgs($args)"
                 }
@@ -6353,7 +6362,6 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 emitter.calledReturnDispatchedReceivers.getOrPut(method) { linkedSetOf() } += (recvOwnerSimple ?: "*")
                             }
                             if (effectiveTypeArgs.isEmpty() && method in TRACKED_METHOD_CALL_CORE_EXTS) {
-                                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                                 val rawBaseOwner =
                                     (if (recvTrimmed == "this") selfTypeName else recvCleanTy)
                                         ?.removeSuffix("?")
@@ -6364,142 +6372,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                     } else {
                                         rawBaseOwner
                                     }
-                                val ownerSimple = ownerRaw?.simpleKotlinTypeName()
-                                val isClassified =
-                                    when {
-                                        ownerSimple == "ConstPtr" && method in CONST_PTR_EXT_METHODS -> {
-                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.ptr.constptr")
-                                            true
-                                        }
-                                        ownerSimple == "MutPtr" && method in MUT_PTR_EXT_METHODS -> {
-                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.ptr.mutptr")
-                                            true
-                                        }
-                                        ownerSimple == "String" && method in STR_EXT_METHODS -> {
-                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.str")
-                                            true
-                                        }
-                                        ownerSimple in SLICE_OR_ARRAY_EXT_RECEIVER_NAMES && method in SLICE_EXT_METHODS -> {
-                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.slice")
-                                            true
-                                        }
-                                        ownerSimple in SLICE_OR_ARRAY_EXT_RECEIVER_NAMES && method == "clone" -> {
-                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.clone")
-                                            true
-                                        }
-                                        ownerSimple == "String" && method == "clone" -> {
-                                            emitter.recordCoreExtTargetPkg(method, "$coreNs.clone")
-                                            true
-                                        }
-                                        else -> false
-                                    }
-                                if (!isClassified) {
-                                    val cloneTraitRequested = method == "clone"
-                                    val resolvedOwner = ownerSimple?.let(emitter::resolveTypeAliasOwnerName)
-                                    val ownerAliases = listOfNotNull(ownerSimple, resolvedOwner).distinct()
-                                    val ownerScopedKeys =
-                                        (
-                                            ownerRaw?.let(emitter::scopedAbiKeysForRenderedType).orEmpty() +
-                                                ownerAliases.flatMap { alias ->
-                                                    emitter.scopedAbiKeysForRenderedType(alias) +
-                                                        listOfNotNull(
-                                                            emitter.resolveBestSubpackageForSymbol(alias)?.let { sub ->
-                                                                if (sub.isEmpty()) alias else "$sub.$alias"
-                                                            },
-                                                        )
-                                                }
-                                        ).distinct()
-                                    val hasTypeParamMemberBound =
-                                        ownerSimple != null &&
-                                            ownerSimple in emitter.activeTypeParamNames &&
-                                            emitter.currentTypeParamBoundTraitPaths[ownerSimple].orEmpty().any { boundPath ->
-                                                val boundSimple = boundPath.lastKotlinTypeName()
-                                                when (method) {
-                                                    "len" -> boundSimple in setOf("ExactSizeIterator", "DoubleEndedIterator")
-                                                    "peekable" -> boundSimple in setOf("Iterator", "ExactSizeIterator", "DoubleEndedIterator")
-                                                    "clone" -> boundSimple == "Clone"
-                                                    "asRef" -> boundSimple == "AsRef"
-                                                    else -> false
-                                                }
-                                            }
-                                    val ownerImplementedTraits =
-                                        ownerAliases.flatMapTo(linkedSetOf()) { alias ->
-                                            emitter.headerContext.crateOwnerImplementedTraits[alias].orEmpty() +
-                                                emitter.getMethodLookupIndex().implTraitsByOwner[alias].orEmpty()
-                                        } +
-                                            ownerScopedKeys.flatMap { key ->
-                                                emitter.headerContext.crateOwnerImplementedTraits[key].orEmpty()
-                                            }
-                                    val hasKnownExternalMember =
-                                        ownerRaw != null &&
-                                            ownerSimple != null &&
-                                            ownerAliases.any { it !in NON_MEMBER_CORE_OR_PRIM_SIMPLE_NAMES } &&
-                                            (
-                                                ownerAliases.any { "$it.$method" in emitter.headerContext.externalCrateFnReturnTypes } ||
-                                                    ownerScopedKeys.any { "$it.$method" in emitter.headerContext.externalCrateFnReturnTypes } ||
-                                                    ownerAliases.any { it in STDLIB_KNOWN_MEMBER_OWNERS_BY_METHOD[method].orEmpty() } ||
-                                                    (method == "len" && ownerImplementedTraits.any { it in setOf("ExactSizeIterator", "DoubleEndedIterator") })
-                                            )
-                                    val isDeclaredOwner =
-                                        ownerRaw != null &&
-                                            ownerSimple != null &&
-                                            (
-                                                ownerAliases.any { it in emitter.inspector.declaredTypeNames } ||
-                                                    ownerAliases.any { alias ->
-                                                        emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$alias.$method") } ||
-                                                            "$alias.$method" in emitter.headerContext.crateInstanceMethodKeys
-                                                    } ||
-                                                    ownerScopedKeys.any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
-                                                    (
-                                                        cloneTraitRequested &&
-                                                            (
-                                                                "Clone" in ownerImplementedTraits ||
-                                                                    ownerAliases.any { it in emitter.inspector.declaredTypeNames && hasDeriveCloneOnType(emitter, it) }
-                                                            )
-                                                    )
-                                            )
-                                    val hasDeclaredMember =
-                                        ownerRaw != null &&
-                                            ownerSimple != null &&
-                                            isDeclaredOwner &&
-                                            (
-                                                ownerAliases.any { method in emitter.inspector.instanceMethodsByType[it].orEmpty() } ||
-                                                    ownerAliases.any { alias ->
-                                                        "$alias.$method" in emitter.headerContext.crateInstanceMethodKeys ||
-                                                            emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$alias.$method") }
-                                                    } ||
-                                                    ownerScopedKeys.any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
-                                                    (method == "len" && ownerImplementedTraits.any { it in setOf("ExactSizeIterator", "DoubleEndedIterator") }) ||
-                                                    (
-                                                        cloneTraitRequested &&
-                                                            (
-                                                                "Clone" in ownerImplementedTraits ||
-                                                                    ownerAliases.any { hasDeriveCloneOnType(emitter, it) }
-                                                            )
-                                                    )
-                                            )
-                                    if (hasDeclaredMember || hasKnownExternalMember || hasTypeParamMemberBound) {
-                                        emitter.recordMemberResolvedCoreExt(method)
-                                        if (args.isEmpty()) {
-                                            if (cloneTraitRequested) {
-                                                emitter.memberResolvedCloneCallCount++
-                                            } else if (method == "len") {
-                                                emitter.memberResolvedLenCallCount++
-                                            }
-                                        }
-                                    } else if (cloneTraitRequested &&
-                                        ownerSimple != null &&
-                                        (
-                                            emitter.aliasedPrimitiveKind(ownerSimple) != null ||
-                                                emitter.resolveNumericKind(ownerSimple) != null ||
-                                                ownerSimple in PRIMITIVE_CLONE_SIMPLE_NAMES
-                                        )
-                                    ) {
-                                        emitter.recordCoreExtTargetPkg("clone", "$coreNs.clone")
-                                    } else {
-                                        emitter.recordUnclassifiedCoreExt(method)
-                                    }
-                                }
+                                recordTrackedCoreExtMethodCall(emitter, method, args, ownerRaw)
                             }
                             if (emitter.inWrappingMethodChain && '\n' !in args) {
                                 formatWrappingChainedCall(receiver, indent, "$method$effectiveTypeArgs($args)")
@@ -7736,3 +7609,149 @@ private fun hasDeriveCloneOnType(emitter: KotlinJ2KEmitter, ownerSimple: String)
         (item is Item.Struct && rustTypeIdentToKotlin(item.ident.cleanIdent()) == ownerSimple && hasDeriveTrait(item.attrs, "Clone")) ||
             (item is Item.Enum && rustTypeIdentToKotlin(item.ident.cleanIdent()) == ownerSimple && hasDeriveTrait(item.attrs, "Clone"))
     }
+
+/** Classifies a core-extension method call by receiver type so only needed extension imports are emitted. */
+private fun recordTrackedCoreExtMethodCall(
+    emitter: KotlinJ2KEmitter,
+    method: String,
+    args: String,
+    ownerRaw: String?,
+) {
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+    val ownerSimple = ownerRaw?.simpleKotlinTypeName()
+    val isClassified =
+        when {
+            ownerSimple == "ConstPtr" && method in CONST_PTR_EXT_METHODS -> {
+                emitter.recordCoreExtTargetPkg(method, "$coreNs.ptr.constptr")
+                true
+            }
+            ownerSimple == "MutPtr" && method in MUT_PTR_EXT_METHODS -> {
+                emitter.recordCoreExtTargetPkg(method, "$coreNs.ptr.mutptr")
+                true
+            }
+            ownerSimple == "String" && method in STR_EXT_METHODS -> {
+                emitter.recordCoreExtTargetPkg(method, "$coreNs.str")
+                true
+            }
+            ownerSimple in SLICE_OR_ARRAY_EXT_RECEIVER_NAMES && method in SLICE_EXT_METHODS -> {
+                emitter.recordCoreExtTargetPkg(method, "$coreNs.slice")
+                true
+            }
+            ownerSimple in SLICE_OR_ARRAY_EXT_RECEIVER_NAMES && method == "clone" -> {
+                emitter.recordCoreExtTargetPkg(method, "$coreNs.clone")
+                true
+            }
+            ownerSimple == "String" && method == "clone" -> {
+                emitter.recordCoreExtTargetPkg(method, "$coreNs.clone")
+                true
+            }
+            else -> false
+        }
+    if (isClassified) return
+
+    val cloneTraitRequested = method == "clone"
+    val resolvedOwner = ownerSimple?.let(emitter::resolveTypeAliasOwnerName)
+    val ownerAliases = listOfNotNull(ownerSimple, resolvedOwner).distinct()
+    val ownerScopedKeys =
+        (
+            ownerRaw?.let(emitter::scopedAbiKeysForRenderedType).orEmpty() +
+                ownerAliases.flatMap { alias ->
+                    emitter.scopedAbiKeysForRenderedType(alias) +
+                        listOfNotNull(
+                            emitter.resolveBestSubpackageForSymbol(alias)?.let { sub ->
+                                if (sub.isEmpty()) alias else "$sub.$alias"
+                            },
+                        )
+                }
+        ).distinct()
+    val hasTypeParamMemberBound =
+        ownerSimple != null &&
+            ownerSimple in emitter.activeTypeParamNames &&
+            emitter.currentTypeParamBoundTraitPaths[ownerSimple].orEmpty().any { boundPath ->
+                val boundSimple = boundPath.lastKotlinTypeName()
+                when (method) {
+                    "len" -> boundSimple in setOf("ExactSizeIterator", "DoubleEndedIterator")
+                    "peekable" -> boundSimple in setOf("Iterator", "ExactSizeIterator", "DoubleEndedIterator")
+                    "clone" -> boundSimple == "Clone"
+                    "asRef" -> boundSimple == "AsRef"
+                    else -> false
+                }
+            }
+    val ownerImplementedTraits =
+        ownerAliases.flatMapTo(linkedSetOf()) { alias ->
+            emitter.headerContext.crateOwnerImplementedTraits[alias].orEmpty() +
+                emitter.getMethodLookupIndex().implTraitsByOwner[alias].orEmpty()
+        } +
+            ownerScopedKeys.flatMap { key ->
+                emitter.headerContext.crateOwnerImplementedTraits[key].orEmpty()
+            }
+    val hasKnownExternalMember =
+        ownerRaw != null &&
+            ownerSimple != null &&
+            ownerAliases.any { it !in NON_MEMBER_CORE_OR_PRIM_SIMPLE_NAMES } &&
+            (
+                ownerAliases.any { "$it.$method" in emitter.headerContext.externalCrateFnReturnTypes } ||
+                    ownerScopedKeys.any { "$it.$method" in emitter.headerContext.externalCrateFnReturnTypes } ||
+                    ownerAliases.any { it in STDLIB_KNOWN_MEMBER_OWNERS_BY_METHOD[method].orEmpty() } ||
+                    (method == "len" && ownerImplementedTraits.any { it in setOf("ExactSizeIterator", "DoubleEndedIterator") })
+            )
+    val isDeclaredOwner =
+        ownerRaw != null &&
+            ownerSimple != null &&
+            (
+                ownerAliases.any { it in emitter.inspector.declaredTypeNames } ||
+                    ownerAliases.any { alias ->
+                        emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$alias.$method") } ||
+                            "$alias.$method" in emitter.headerContext.crateInstanceMethodKeys
+                    } ||
+                    ownerScopedKeys.any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
+                    (
+                        cloneTraitRequested &&
+                            (
+                                "Clone" in ownerImplementedTraits ||
+                                    ownerAliases.any { it in emitter.inspector.declaredTypeNames && hasDeriveCloneOnType(emitter, it) }
+                            )
+                    )
+            )
+    val hasDeclaredMember =
+        ownerRaw != null &&
+            ownerSimple != null &&
+            isDeclaredOwner &&
+            (
+                ownerAliases.any { method in emitter.inspector.instanceMethodsByType[it].orEmpty() } ||
+                    ownerAliases.any { alias ->
+                        "$alias.$method" in emitter.headerContext.crateInstanceMethodKeys ||
+                            emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$alias.$method") }
+                    } ||
+                    ownerScopedKeys.any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
+                    (method == "len" && ownerImplementedTraits.any { it in setOf("ExactSizeIterator", "DoubleEndedIterator") }) ||
+                    (
+                        cloneTraitRequested &&
+                            (
+                                "Clone" in ownerImplementedTraits ||
+                                    ownerAliases.any { hasDeriveCloneOnType(emitter, it) }
+                            )
+                    )
+            )
+    if (hasDeclaredMember || hasKnownExternalMember || hasTypeParamMemberBound) {
+        emitter.recordMemberResolvedCoreExt(method)
+        if (args.isEmpty()) {
+            if (cloneTraitRequested) {
+                emitter.memberResolvedCloneCallCount++
+            } else if (method == "len") {
+                emitter.memberResolvedLenCallCount++
+            }
+        }
+    } else if (cloneTraitRequested &&
+        ownerSimple != null &&
+        (
+            emitter.aliasedPrimitiveKind(ownerSimple) != null ||
+                emitter.resolveNumericKind(ownerSimple) != null ||
+                ownerSimple in PRIMITIVE_CLONE_SIMPLE_NAMES
+        )
+    ) {
+        emitter.recordCoreExtTargetPkg("clone", "$coreNs.clone")
+    } else {
+        emitter.recordUnclassifiedCoreExt(method)
+    }
+}

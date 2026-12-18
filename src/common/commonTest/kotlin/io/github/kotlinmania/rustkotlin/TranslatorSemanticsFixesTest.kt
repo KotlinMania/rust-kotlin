@@ -1698,4 +1698,46 @@ class TranslatorSemanticsFixesTest {
         assertContains(callerKt, "v.getFeatureNeon()")
         assertFalse("getFeatureAes" in callerKt, callerKt)
     }
+
+    @Test
+    fun autoDerefSliceLenWithExternalListLenClassifiesCoreSliceAndDropsUnusedLenImports() {
+        val kt =
+            renderSingleKotlinFile(
+                source =
+                    """
+                    use core::marker::PhantomData;
+                    pub struct Elem<M> {
+                        pub limbs: BoxedLimbs<M>,
+                        pub _m: PhantomData<M>,
+                    }
+                    pub fn check_elem<M>(a: &Elem<M>, _name: &str, _p: *const u8) -> usize {
+                        a.limbs.len()
+                    }
+                    """.trimIndent(),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.demo.bigint",
+                        projectNamespace = "io.github.kotlinmania.demo",
+                        isBatchCrateOutput = true,
+                        portLintSourcePath = "bigint.rs",
+                        crateSymbolSubpackages =
+                            mapOf(
+                                "BoxedLimbs" to listOf("boxedlimbs"),
+                            ),
+                        crateDerefTargetSpecs =
+                            mapOf(
+                                "BoxedLimbs" to CrateDerefTargetSpec(ownerTypeParams = listOf("M"), targetRenderedType = "List<ULong>"),
+                            ),
+                        externalCrateFnReturnTypes =
+                            mapOf(
+                                "List.len" to "Usize",
+                            ),
+                    ),
+            ).text
+        assertContains(kt, "= a.limbs.deref().len()")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.len")
+        assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in kt, kt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in kt, kt)
+        assertFalse("import io.github.kotlinmania.rustlang.core.ptr.mutptr.len" in kt, kt)
+    }
 }

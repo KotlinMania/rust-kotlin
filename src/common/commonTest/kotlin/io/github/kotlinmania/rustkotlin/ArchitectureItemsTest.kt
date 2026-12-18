@@ -266,6 +266,40 @@ class ArchitectureItemsTest {
         assertContains(file("targets/aarch64/aarch64Main:mont/MontAarch64.kt"), "internal expect fun mulExternMulMont(a1: UInt): UInt")
     }
 
+    /** Parent `expect` declarations retain type imports used in their signatures without pulling child body function imports matching the declared name. */
+    @Test
+    fun expectDeclarationNamesDoNotPullBodyOnlyImportsFromChildParts() {
+        val file =
+            translate(
+                "expect-imports",
+                "lib.rs" to "pub mod cpu;\npub mod caller;",
+                "cpu.rs" to
+                    CPU.replace(
+                        "self.values().get_feature()",
+                        """
+                        #[cfg(target_os = "windows")]
+                        { let _os = 1u32; return self.values().get_feature(); }
+                        #[cfg(not(target_os = "windows"))]
+                        { let _os = 2u32; return self.values().get_feature(); }
+                        """.trimIndent(),
+                    ),
+                "cpu/arm.rs" to ARM,
+                "cpu/intel.rs" to INTEL,
+                "caller.rs" to
+                    """
+                    use crate::cpu::{self, GetFeature as _};
+                    #[cfg(target_arch = "x86_64")]
+                    pub fn has_avx(cpu: cpu::Features) -> Option<cpu::intel::Avx> {
+                        cpu.get_feature()
+                    }
+                    """.trimIndent(),
+            )
+        val cpuX8664 = file("targets/x86_64/x86_64Main:cpu/CpuX8664.kt")
+        assertContains(cpuX8664, "public expect fun Features.getFeatureAvx(): Avx?")
+        assertContains(cpuX8664, "import io.github.kotlinmania.demo.cpu.intel.Avx")
+        assertFalse("import io.github.kotlinmania.demo.cpu.intel.getFeatureAvx" in cpuX8664, cpuX8664)
+    }
+
     private companion object {
         val EXPORTED =
             """

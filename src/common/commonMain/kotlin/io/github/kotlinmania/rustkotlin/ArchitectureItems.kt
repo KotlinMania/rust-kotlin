@@ -117,7 +117,27 @@ internal class PartialEmission(
     /** The imports this rendering needs that nothing it translates asks for. */
     fun imports(): List<String> {
         if (partImports.isEmpty()) return emptyList()
-        val names = expected.values.flatten().flatMapTo(hashSetOf()) { text -> NAME.findAll(text).map { it.value } }
+        val names = hashSetOf<String>()
+
+        fun collectSignatureNames(decl: KotlinDeclaration) {
+            fun addNames(text: String?) {
+                if (text.isNullOrEmpty()) return
+                NAME.findAll(text).forEach { names += it.value }
+            }
+            addNames(decl.typeParameters)
+            addNames(decl.receiver)
+            addNames(decl.type)
+            addNames(decl.constraints)
+            decl.superTypes.forEach(::addNames)
+            for (param in decl.parameters.orEmpty()) {
+                addNames(param.type)
+                addNames(param.default)
+            }
+            decl.members.forEach(::collectSignatureNames)
+        }
+        for (text in expected.values.flatten()) {
+            KotlinDeclarationReader(text).declarations().forEach(::collectSignatureNames)
+        }
         return partImports.reduce(Set<String>::intersect).filter { it.substringAfterLast(' ').substringAfterLast('.') in names }
     }
 
