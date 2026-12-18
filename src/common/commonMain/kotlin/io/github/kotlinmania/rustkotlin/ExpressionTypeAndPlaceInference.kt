@@ -1062,7 +1062,7 @@ private class ExprTypeInferenceEngine(
             is Expr.Lit ->
                 when (expr.lit) {
                     is Lit.Str -> "String"
-                    is Lit.ByteStr -> "ByteArray"
+                    is Lit.ByteStr -> "UByteArray"
                     is Lit.Bool -> "Boolean"
                     else -> null
                 }
@@ -2422,6 +2422,13 @@ private class ExprTypeInferenceEngine(
                 }
             }
             return lookupCrateStaticFnReturnType() ?: run {
+                if (methodKt == "default" && callArgs.isEmpty()) {
+                    val exp = emitter.currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+                    if (exp != null && exp.asKotlinRenderedType()?.simpleName in setOf(ownerKt, canonicalOwner)) {
+                        return@run exp
+                    }
+                    return@run fallbackOwnerWithPenult
+                }
                 if (methodKt in setOf("from", "tryFrom", "fromStr", "default")) {
                     val standaloneCand = "$methodKt${canonicalOwner}T"
                     if (standaloneCand in headerContext.crateSymbolSubpackages ||
@@ -3373,7 +3380,12 @@ private class ExprTypeInferenceEngine(
                         ?: nonNullFieldPointee
                         ?: parsedRecv?.singleArgOf("ArrayDeque")?.let { "List<$it>" }
                         ?: nominalAsRefReturn
-                        ?: lazyRecvType?.trim()?.takeIf { it.endsWith("?") }
+                        ?: lazyRecvType?.trim()?.takeIf {
+                            it.endsWith("?") ||
+                                it in PRIMITIVE_ARRAY_TYPES ||
+                                it.startsWith("List<") ||
+                                it.startsWith("MutableList<")
+                        }
                 }
             }
             !emitter.hasCrateDeclaredTrait("Iterator") &&

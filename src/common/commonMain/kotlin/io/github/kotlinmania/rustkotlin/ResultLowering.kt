@@ -743,6 +743,8 @@ internal fun KotlinJ2KEmitter.renderSequenceEquality(
 /** The Kotlin type of [expr], which is written as [rendered]: what makes an array or a `Vec` of it tells one that is not known otherwise. */
 internal fun KotlinJ2KEmitter.comparedType(expr: Expr, rendered: String, selfTypeName: String?): String? {
     madeArrayType(rendered)?.let { return it }
+    if (rendered.endsWith(".encodeToByteArray().map { it.toUByte() }")) return "List<UByte>"
+    if (rendered.endsWith(".encodeToByteArray().toUByteArray()")) return "UByteArray"
     // The library's `asRef()` of a `Vec` is that `Vec`, where Rust has a slice.
     val borrowed = (unwrapTransparentCastExpr(unwrapParenOrGroupExpr(expr)) as? Expr.MethodCall)?.takeIf { it.method.cleanIdent() == "as_ref" && rendered.endsWith(".asRef()") }?.receiver
     borrowed?.let { comparedType(it, "", selfTypeName) }?.takeIf { it.asKotlinRenderedType()?.simpleName == "Vec" }?.let { return it }
@@ -923,6 +925,7 @@ private inline fun KotlinJ2KEmitter.withExpectedTargetIfUnconstrained(
         }
     if (core !is Expr.Array &&
         core !is Expr.Repeat &&
+        (core as? Expr.Lit)?.lit !is Lit.ByteStr &&
         !(core is Expr.MethodCall && core.method.cleanIdent() == "parse" && core.args.isEmpty()) &&
         !isSourceResultConstructor(core) &&
         unwrapUnqualifiedOptionSomeArg(core) == null &&

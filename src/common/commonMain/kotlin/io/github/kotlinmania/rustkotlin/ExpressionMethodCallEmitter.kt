@@ -617,6 +617,11 @@ private fun KotlinJ2KEmitter.computeReceiverExpectedParseTarget(
         }
         "map_err", "or_else", "or", "assume_init", "assume_init_read" ->
             methodEntryParseTarget ?: currentEnclosingReturnRenderedType
+        "as_ref" ->
+            methodEntryParseTarget?.takeIf {
+                it.removeSuffix("?").trim() in setOf("List<UByte>", "MutableList<UByte>", "UByteArray")
+            }
+        "as_ascii" -> "List<UByte>"
         else -> null
     }
 
@@ -4196,6 +4201,36 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         }
         if (noTypeArgs && rawMethod == "as_ref" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("AsRef")) {
             if (ctx.inferredRecvTy?.trim() in PRIMITIVE_ARRAY_TYPES) return ctx.receiver
+        }
+        if (noTypeArgs && rawMethod == "to_vec" && args.isEmpty() && "Vec" !in emitter.inspector.declaredTypeNames) {
+            val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+            val unwrappedRecvExpr = emitter.unwrapTransparentCastExpr(ctx.expr.receiver)
+            val isRangeSliceExpr = unwrappedRecvExpr is Expr.Index && unwrappedRecvExpr.index is Expr.Range
+            val isListLike =
+                cleanRecv?.startsWith("List<") == true ||
+                    cleanRecv?.startsWith("MutableList<") == true ||
+                    cleanRecv?.startsWith("ArrayList<") == true ||
+                    isRangeSliceExpr ||
+                    ctx.receiver.endsWith(".toBytes()") ||
+                    ctx.receiver.endsWith(".asBytes()") ||
+                    ctx.receiver.endsWith(".asSlice()")
+            val elemTy =
+                cleanRecv
+                    ?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !emitter.hasOutOfScopeTypeNames(it) }
+            if (cleanRecv in PRIMITIVE_ARRAY_TYPES) {
+                val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                val layoutSuffix = elemTy?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }.orEmpty()
+                return "Vec.from(${ctx.recvAtom}.toList()$layoutSuffix)"
+            }
+            if (isListLike && elemTy != null) {
+                val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                val layoutSuffix = ", ${emitter.resolveRenderedTypeLayoutExpr(elemTy)}"
+                return "Vec.from(${ctx.recvAtom}$layoutSuffix)"
+            }
         }
         if (noTypeArgs && rawMethod == "extend" && args.size == 1 && ctx.inferredRecvTy in emitter.activeTypeParamNames) {
             val elements = ctx.allMethodArgs.single()

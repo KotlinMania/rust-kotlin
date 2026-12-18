@@ -879,13 +879,26 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         null
                     }
                 fun widenSubwordEndpoint(e: Expr, rawKind: NumericKind?, targetWiden: NumericKind): String {
-                    val unwrappedE = unwrapParenOrGroupExpr(e)
-                    if (rawKind == null || unwrappedE is Expr.Lit) {
+                    if (rawKind == null) {
                         return renderTypedNumericInitializer(e, targetWiden, indent, selfTypeName)
                     }
                     val rendered = renderExpr(e, indent, selfTypeName)
-                    val suffix = if (targetWiden == NumericKind.U32) "toUInt()" else "toInt()"
-                    return if (rendered.endsWith(".$suffix")) rendered else "${atomicRecvExpr(e, rendered)}.$suffix"
+                    if (rawKind == targetWiden) return rendered
+                    return if (targetWiden == NumericKind.U32) {
+                        when {
+                            rendered.endsWith(".toUByte()") || rendered.endsWith(".toUShort()") ->
+                                rendered.removeSuffix(".toUByte()").removeSuffix(".toUShort()")
+                            rendered.endsWith(".toUInt()") -> rendered
+                            else -> "${atomicRecvExpr(e, rendered)}.toUInt()"
+                        }
+                    } else {
+                        when {
+                            rendered.endsWith(".toByte()") || rendered.endsWith(".toShort()") ->
+                                rendered.removeSuffix(".toByte()").removeSuffix(".toShort()")
+                            rendered.endsWith(".toInt()") -> rendered
+                            else -> "${atomicRecvExpr(e, rendered)}.toInt()"
+                        }
+                    }
                 }
                 val start =
                     exprStart?.let {

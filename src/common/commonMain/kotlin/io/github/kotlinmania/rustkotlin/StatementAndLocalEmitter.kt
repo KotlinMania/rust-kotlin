@@ -2063,7 +2063,10 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
         val writtenAs =
             when {
                 rhs.endsWith(".encodeToByteArray().map { it.toUByte() }") -> "List<UByte>"
+                rhs.endsWith(".asList()") -> "List<UByte>"
+                rhs.endsWith(".toMutableList()") -> "MutableList<UByte>"
                 rhs.endsWith(".encodeToByteArray().toUByteArray()") -> "UByteArray"
+                rhs.startsWith("ubyteArrayOf(") -> "UByteArray"
                 else -> null
             }
         if (writtenAs != null) {

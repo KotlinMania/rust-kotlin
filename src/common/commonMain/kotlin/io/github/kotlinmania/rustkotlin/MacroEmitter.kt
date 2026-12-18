@@ -1692,19 +1692,23 @@ internal open class RustLiteralKotlinEmitter(
 
     open fun emitByteStrLiteral(lit: Lit.ByteStr): String {
         val bytes = lit.value.value()
-        val encoded =
-            if (bytes.any { it > Byte.MAX_VALUE.toUByte() }) {
-                "byteArrayOf(${bytes.joinToString(", ") { it.toByte().toString() }})"
-            } else {
-                "${renderKotlinDoubleQuotedString(bytes.joinToString("") { it.toInt().toChar().toString() })}.encodeToByteArray()"
-            }
         val expectedTarget =
             emitter.currentExpectedParseTargetType
                 ?: if (emitter.callArgumentNestingDepth == 0) emitter.currentEnclosingReturnRenderedType else null
-        return when (expectedTarget?.removeSuffix("?")?.trim()) {
-            "List<UByte>", "MutableList<UByte>" -> "$encoded.map { it.toUByte() }"
-            "UByteArray" -> "$encoded.toUByteArray()"
-            else -> encoded
+        val cleanTarget = expectedTarget?.removeSuffix("?")?.trim()
+        return if (bytes.any { it > Byte.MAX_VALUE.toUByte() }) {
+            val ubyteArrayExpr = "ubyteArrayOf(${bytes.joinToString(", ") { "${it}u.toUByte()" }})"
+            when (cleanTarget) {
+                "List<UByte>" -> "$ubyteArrayExpr.asList()"
+                "MutableList<UByte>" -> "$ubyteArrayExpr.toMutableList()"
+                else -> ubyteArrayExpr
+            }
+        } else {
+            val asciiEncoded = "${renderKotlinDoubleQuotedString(bytes.joinToString("") { it.toInt().toChar().toString() })}.encodeToByteArray()"
+            when (cleanTarget) {
+                "List<UByte>", "MutableList<UByte>" -> "$asciiEncoded.map { it.toUByte() }"
+                else -> "$asciiEncoded.toUByteArray()"
+            }
         }
     }
 

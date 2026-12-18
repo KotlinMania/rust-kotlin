@@ -2066,4 +2066,74 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "10u.toUByte() -> {}")
         assertFalse("val (v) = matchVal" in kt, kt)
     }
+
+    @Test
+    fun byteStringLiteralsUseUnsignedTypesForDefaultAsRefToVecAndEquality() {
+        val rust =
+            """
+            pub fn take_slice(bytes: &[u8]) -> usize { bytes.len() }
+            pub fn check_bytes(value: &[u8]) {
+                let raw = b"foo.com\n";
+                let _ = raw;
+                let _ = take_slice(b"GET /".as_ref());
+                let v = b"GET /".to_vec();
+                let _ = v;
+                let utf8 = b"\xe3\x81\xb2";
+                let _ = utf8;
+                assert_eq!(value, b"baguette");
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "@file:OptIn(ExperimentalUnsignedTypes::class)")
+        assertContains(kt, "val raw = \"foo.com\\n\".encodeToByteArray().map { it.toUByte() }")
+        assertContains(kt, "takeSlice(\"GET /\".encodeToByteArray().map { it.toUByte() })")
+        assertContains(kt, "Vec.from((\"GET /\".encodeToByteArray().toUByteArray()).toList(), PrimitiveLayouts.U8)")
+        assertContains(kt, "val utf8 = ubyteArrayOf(227u.toUByte(), 129u.toUByte(), 178u.toUByte()).asList()")
+        assertContains(kt, "value == \"baguette\".encodeToByteArray().map { it.toUByte() }")
+    }
+
+    @Test
+    fun deriveDefaultChainPropagatesResultAndGenericEnumVariantPayloadType() {
+        val rust =
+            """
+            #[derive(Debug, PartialEq)]
+            pub enum Error { Bad }
+            #[derive(Debug, PartialEq)]
+            pub enum Status<T> { Complete(T), Partial }
+            #[derive(Default)]
+            pub struct Cfg { flag: bool }
+            impl Cfg {
+                pub fn set_flag(&mut self, v: bool) -> &mut Self {
+                    self.flag = v;
+                    self
+                }
+                pub fn parse(&self, buf: &[u8]) -> Result<Status<usize>, Error> {
+                    Ok(Status::Complete(buf.len()))
+                }
+            }
+            #[test]
+            fn parses() {
+                let res = Cfg::default().set_flag(true).parse(b"hi");
+                assert_eq!(res, Ok(Status::Complete(2)));
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "Result.Ok<Status<Usize>, Error>(Status.Complete(2u.toUsize()))")
+    }
+
+    @Test
+    fun subwordHalfOpenRangeWidensBothEndpointsToMatchingUnsignedType() {
+        val rust =
+            """
+            pub fn scan() -> usize {
+                let mut total = 0;
+                for b in 0..32_u8 {
+                    total += b as usize;
+                }
+                total
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "for (at in 0u until 32u)")
+    }
 }
