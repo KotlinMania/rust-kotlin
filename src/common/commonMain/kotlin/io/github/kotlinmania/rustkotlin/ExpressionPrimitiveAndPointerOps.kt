@@ -944,6 +944,10 @@ private fun KotlinJ2KEmitter.renderFloatFromBitsArg(
     val bitsExpr =
         if (inferExprNumericKind(argExpr, selfTypeName) == castKind) {
             argRendered
+        } else if (renderExpectKind == NumericKind.U32 && castKind == NumericKind.I32) {
+            if (argRendered.endsWith(".toInt()")) argRendered else "${atomicRecvExpr(argExpr, argRendered)}.toInt()"
+        } else if (renderExpectKind == NumericKind.U64 && castKind == NumericKind.I64) {
+            if (argRendered.endsWith(".toLong()")) argRendered else "${atomicRecvExpr(argExpr, argRendered)}.toLong()"
         } else {
             coerceRenderedNumericExpr(argExpr, argRendered, castKind)
         }

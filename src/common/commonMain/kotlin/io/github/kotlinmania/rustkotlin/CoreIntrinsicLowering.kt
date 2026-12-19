@@ -840,14 +840,57 @@ public object CoreIntrinsicLowering {
         explicitTypes: List<SynType>,
         callArgsList: List<Expr>,
         emitter: KotlinJ2KEmitter,
+        selfTypeName: String? = null,
     ): SynType? =
         explicitTypes.nonInferAt(0)
-            ?: callArgsList.firstOrNull()?.let { firstArg ->
-                when (val argTy = emitter.sourceInitializerType(firstArg)) {
+            ?: callArgsList.take(2).firstNotNullOfOrNull { arg ->
+                when (val argTy = emitter.sourceInitializerType(arg)) {
                     is SynType.Ptr -> argTy.elem
                     is SynType.Reference -> argTy.elem
                     else -> argTy
-                }
+                } ?: emitter.expressionTypes?.pointeeOf(arg)?.element
+                    ?: (emitter.unwrapParenOrGroupExpr(arg) as? Expr.MethodCall)
+                        ?.takeIf { mc -> mc.args.isEmpty() && mc.method.cleanIdent() in setOf("as_mut_ptr", "as_ptr") }
+                        ?.let { mc ->
+                            val rawRecvTy = emitter.inferExprRenderedType(mc.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+                            val unwrappedRecvTy = rawRecvTy?.let { emitter.rustManuallyDropPayload(it) ?: it }?.removeSuffix("?")?.trim()
+                            val recvParsed = unwrappedRecvTy?.asKotlinRenderedType()
+                            val vecOrSliceElem = recvParsed?.singleArgOf("Vec", "List", "MutableList")?.trim()
+                            if (!vecOrSliceElem.isNullOrEmpty() && vecOrSliceElem != "*") {
+                                val rustPrim =
+                                    when (vecOrSliceElem) {
+                                        "UByte" -> "u8"
+                                        "Byte" -> "i8"
+                                        "UShort" -> "u16"
+                                        "Short" -> "i16"
+                                        "UInt" -> "u32"
+                                        "Int" -> "i32"
+                                        "ULong" -> "u64"
+                                        "Long" -> "i64"
+                                        "Usize" -> "usize"
+                                        "Isize" -> "isize"
+                                        else -> return@let null
+                                    }
+                                val elemSyn =
+                                    parse2(
+                                        SynType.Companion::parse,
+                                        TokenStream.fromTokenTrees(listOf(RustTokenCursor.identTree(rustPrim))),
+                                    ).getOrNull()
+                                if (elemSyn != null) return@let elemSyn
+                            }
+                            val recvOwner =
+                                unwrappedRecvTy
+                                    ?.simpleKotlinTypeName()
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?: return@let null
+                            val methodRaw = mc.method.cleanIdent()
+                            val methodSig =
+                                CrateFnAstRegistry
+                                    .lookupMethod(emitter.headerContext.crateFnAstRegistryKey, recvOwner, methodRaw)
+                                    ?.first
+                                    ?: return@let null
+                            (extractReturnSynType(methodSig.output)?.let(::unwrapSynType) as? SynType.Ptr)?.elem
+                        }
             }
 
     internal fun coreIntrinsicSignatureParameters(
@@ -934,7 +977,7 @@ public object CoreIntrinsicLowering {
             ) {
                 registerCoreImport(emitter, "${resolveCoreNamespace(emitter.headerContext)}.mem.${rustFunctionIdentToKotlin(rawName)}")
             }
-            val targetSynType = unwrapTargetOrPointeeType(explicitTypes, callArgsList, emitter)
+            val targetSynType = unwrapTargetOrPointeeType(explicitTypes, callArgsList, emitter, selfTypeName)
             if (targetSynType != null) {
                 return listOf("typeLayoutT = ${resolveTypeLayoutExpression(targetSynType, selfTypeName, emitter)}")
             }
@@ -951,7 +994,7 @@ public object CoreIntrinsicLowering {
                 }
             val indices = layoutConsumingTypeArgIndices(rawName, minTypeArgs)
             if (indices.isNotEmpty()) {
-                val argSynType = unwrapTargetOrPointeeType(emptyList(), callArgsList, emitter)
+                val argSynType = unwrapTargetOrPointeeType(emptyList(), callArgsList, emitter, selfTypeName)
                 return indices.mapNotNull { idx ->
                     val synTy = explicitTypes.nonInferAt(idx) ?: (if (idx == 0) argSynType else null) ?: return@mapNotNull null
                     val layoutExpr = resolveTypeLayoutExpression(synTy, selfTypeName, emitter)
@@ -1311,7 +1354,20 @@ public object CoreIntrinsicLowering {
         val coreNs = resolveCoreNamespace(emitter.headerContext)
         val memPkg = "$coreNs.mem"
         if (srcRendered != null && dstRendered != null) {
-            if (srcRendered == dstRendered && srcRendered != "Unit") return renderedArg
+            if (srcRendered == dstRendered && srcRendered != "Unit") {
+                val argInferred = emitter.inferExprRenderedType(argExpr, selfTypeName)?.removeSuffix("?")?.trim()
+                val argDerefTarget = argInferred?.let { emitter.resolveDirectDerefTarget(it) }?.removeSuffix("?")?.trim()
+                val dstHead = dstRendered.headKotlinTypePath().simpleKotlinTypeName()
+                if (argDerefTarget != null &&
+                    dstHead in setOf("List", "MutableList") &&
+                    argDerefTarget.headKotlinTypePath().simpleKotlinTypeName() in setOf("List", "MutableList") &&
+                    !renderedArg.trim().endsWith(".deref()")
+                ) {
+                    val atom = if (emitter.isAtomicPostfixReceiver(argExpr, renderedArg)) renderedArg else "($renderedArg)"
+                    return "$atom.deref()"
+                }
+                return renderedArg
+            }
             if (srcSyn != null && dstSyn != null) {
                 renderFastScalarTransmute(srcSyn, dstSyn, renderedArg, "$coreNs.ptr", emitter)?.let { return it }
             }

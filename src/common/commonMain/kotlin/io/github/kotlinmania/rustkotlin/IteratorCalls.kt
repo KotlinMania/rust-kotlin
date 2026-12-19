@@ -137,8 +137,26 @@ private val KOTLIN_ITERATED = setOf("List", "MutableList", "ArrayList", "ArrayDe
 
 private val ADAPTERS = setOf("iter", "iter_mut", "into_iter", "copied", "cloned", "filter", "map", "filter_map", "flat_map", "zip", "take_while", "skip_while", "chars", "bytes")
 
+/** Whether [expr] is a crate `chain` method (such as `Buf::chain`) rather than `Iterator::chain`. */
+private fun KotlinJ2KEmitter.isCrateChainCall(expr: Expr.MethodCall, selfTypeName: String?): Boolean {
+    val recvTy = inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+    if (resolveBorrowedSliceMethod("chain", recvTy) != null) return true
+    if (recvTy != null) {
+        val simple = recvTy.headKotlinTypePath().simpleKotlinTypeName()
+        if (simple !in KOTLIN_ITERATED && simple !in PRIMITIVE_ARRAY_TYPES) {
+            if (resolveMethodSignatureForOwner(simple, "chain") != null ||
+                "$simple.chain" in headerContext.crateInstanceMethodKeys
+            ) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 /** The elements of one iterator and then those of another, of which Kotlin makes one list. */
 private fun KotlinJ2KEmitter.renderChain(expr: Expr.MethodCall, next: Expr, indent: String, selfTypeName: String?): String? {
+    if (isCrateChainCall(expr, selfTypeName)) return null
     if (expressionTypes?.itemOfIterator(expr) == null) return null
     val first = receiverText(expr, indent, selfTypeName)
     if (first.startsWith("ArrayDeque(") || first.endsWith(".iterator()")) return null
@@ -170,7 +188,10 @@ private fun KotlinJ2KEmitter.renderUnexpected(expr: Expr, indent: String, selfTy
 internal fun KotlinJ2KEmitter.iteratorCallType(expr: Expr.MethodCall, selfTypeName: String?): String? {
     mappedArrayType(expr)?.let { return it }
     val isRepeated = expr.method.cleanIdent() == "chain" && expr.args.first()?.let(::unwrapRepeatSourceArg) != null
-    if (expr.method.cleanIdent() == "chain" && !isRepeated) return expressionTypes?.itemOfIterator(expr)?.let { "List<${renderType(it, selfTypeName)}>" }
+    if (expr.method.cleanIdent() == "chain" && !isRepeated) {
+        if (isCrateChainCall(expr, selfTypeName)) return null
+        return expressionTypes?.itemOfIterator(expr)?.let { "List<${renderType(it, selfTypeName)}>" }
+    }
     if ((!isRepeated && expr.method.cleanIdent() != "rchunks") || hasCrateDeclaredTrait("Iterator")) return null
     val receiver = inferExprRenderedType(expr.receiver, selfTypeName)?.takeIf { isRepeated || isArrayOrListType(it) }
     val element = receiver?.let { extractIndexedElementRenderedType(it, selfTypeName) }

@@ -35,7 +35,7 @@ private val COMPANION_CONVERT_PRIMITIVES: Set<String>
 private val KNOWN_STD_UFCS_RECEIVER_METHODS: Set<String>
     get() = activeRules().words("knownStdUfcsReceiverMethods")
 
-private val PRIMITIVE_BINARY_OP_ARG_METHODS: Set<String> =
+internal val PRIMITIVE_BINARY_OP_ARG_METHODS: Set<String> =
     setOf(
         "checked_add",
         "checked_sub",
@@ -588,32 +588,82 @@ internal class CallLoweringContext(
                         ?.path
                         ?.cleanIdentStrings()
                         ?.takeLast(2) == listOf("Box", "new")
-            val arg0Ty = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+            val innerArgForType =
+                if (arg0IsUnboxedBoxNew && arg0Unwrapped.args.size == 1) {
+                    arg0Unwrapped.args[0]
+                } else {
+                    nonUnitArgs[0]
+                }
+            val arg0Ty = emitter.inferExprRenderedType(innerArgForType, selfTypeName)?.removeSuffix("?")?.trim()
             val arg0IsBox = !arg0IsUnboxedBoxNew && arg0Ty?.asKotlinRenderedType()?.simpleName == "Box"
             if (!arg0IsBox) {
                 val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.Box")
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.new")
-                val boxNewArg = "Box.new(${renderedArgList[0]})"
+                val arg0Layout =
+                    arg0Ty
+                        ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") }
+                        ?.let { emitter.resolveRenderedTypeLayoutExpr(it) }
+                val boxNewArg = if (arg0Layout != null) "Box.new(${renderedArgList[0]}, $arg0Layout)" else "Box.new(${renderedArgList[0]})"
                 return "$plainCalleeBase$turbofishSuffix($boxNewArg)"
             }
         }
         if ((plainCalleeBase == "Box.fromRaw" || plainCalleeBase.endsWith(".Box.fromRaw")) &&
             nonUnitArgs.size == 1 &&
             renderedArgList.size == 1 &&
-            turbofishSuffix.isEmpty() &&
             "Box" !in emitter.inspector.declaredTypeNames
         ) {
             val expectedTarget =
                 (savedParseTarget ?: emitter.currentEnclosingReturnRenderedType.takeIf { !emitter.inLocalInitializerPosition && emitter.callArgumentNestingDepth == 0 })
                     ?.removeSuffix("?")
                     ?.trim()
+            val ownerTypeArgs =
+                (
+                    plainFuncPath
+                        ?.path
+                        ?.segments
+                        ?.toList()
+                        ?.dropLast(1)
+                        ?.lastOrNull()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    .orEmpty()
+            val explicitBoxTy =
+                explicitGenericArgs
+                    .ifEmpty { ownerTypeArgs }
+                    .filterIsInstance<GenericArgument.TypeArg>()
+                    .firstOrNull()
+                    ?.type
+                    ?.takeUnless { it is SynType.Infer }
+                    ?.let { emitter.renderType(it, selfTypeName).removeSuffix("?").trim() }
+                    ?.takeIf { it.isNotEmpty() && it != "*" }
+            val inferredPointeeTy =
+                emitter.expressionTypes
+                    ?.pointeeOf(nonUnitArgs[0])
+                    ?.element
+                    ?.let { emitter.renderType(it, selfTypeName).removeSuffix("?").trim() }
+                    ?: (emitter.sourceInitializerType(nonUnitArgs[0]) as? SynType.Ptr)
+                        ?.elem
+                        ?.let { emitter.renderType(it, selfTypeName).removeSuffix("?").trim() }
+            val pointeeTy =
+                (explicitBoxTy ?: inferredPointeeTy ?: expectedTarget)
+                    ?.takeIf {
+                        it.isNotEmpty() &&
+                            it !in setOf("Unit", "Any", "Any?", "*", "Nothing") &&
+                            it.asKotlinRenderedType()?.simpleName !in setOf("Box", "Result", "RustResult", "Option")
+                    }
             val targetIsNonBox =
-                !expectedTarget.isNullOrEmpty() &&
+                turbofishSuffix.isEmpty() &&
+                    !expectedTarget.isNullOrEmpty() &&
+                    pointeeTy != null &&
+                    expectedTarget.simpleKotlinTypeName() == pointeeTy.simpleKotlinTypeName() &&
                     expectedTarget !in setOf("Unit", "Any", "Any?", "*", "Nothing") &&
                     expectedTarget.asKotlinRenderedType()?.simpleName !in setOf("Box", "Result", "RustResult", "Option")
-            if (targetIsNonBox) {
-                return "$plainCalleeBase<$expectedTarget>($fullArgs).deref()"
+            if (pointeeTy != null) {
+                val layoutArg = emitter.resolveRenderedTypeLayoutExpr(pointeeTy)
+                val suffix = if (targetIsNonBox) ".deref()" else ""
+                return "$plainCalleeBase<$pointeeTy>($fullArgs, $layoutArg)$suffix"
             }
         }
         if ((plainCalleeBase == "Vec.fromIter" || plainCalleeBase.endsWith(".Vec.fromIter")) &&
@@ -644,7 +694,45 @@ internal class CallLoweringContext(
                                 )
                         )
                 val adaptedArg0 = if (arg0IsKotlinIter) "Iterable { ${renderedArgList[0]} }" else renderedArgList[0]
-                val layout = emitter.inferredVecElement(expr, selfTypeName)?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }.orEmpty()
+                val inferredElem =
+                    emitter.inferredVecElement(expr, selfTypeName)
+                        ?: arg0Ty?.let { ty ->
+                            val parsed = ty.asKotlinRenderedType()
+                            if (parsed?.simpleName in setOf("Iterable", "Iterator")) {
+                                parsed?.typeArgs?.singleOrNull()?.trim()
+                            } else {
+                                null
+                            }
+                        }
+                        ?: arg0Head?.takeIf { it in emitter.activeTypeParamNames }?.let { tp ->
+                            emitter.currentTypeParamTraitBounds[tp].orEmpty().firstNotNullOfOrNull { bound ->
+                                bound
+                                    .asKotlinRenderedType()
+                                    ?.takeIf { it.simpleName in setOf("Iterable", "Iterator") }
+                                    ?.typeArgs
+                                    ?.singleOrNull()
+                                    ?.trim()
+                            }
+                                ?: emitter.currentTypeParamBoundTraitPaths[tp].orEmpty().firstNotNullOfOrNull { bp ->
+                                    (
+                                        bp.segments
+                                            .toList()
+                                            .lastOrNull()
+                                            ?.arguments as? PathArguments.AngleBracketed
+                                    )?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                                        ?.firstOrNull { it.assoc.ident.cleanIdent() == "Item" }
+                                        ?.assoc
+                                        ?.ty
+                                        ?.let { emitter.renderType(it, selfTypeName).trim() }
+                                }
+                        }
+                val layout =
+                    inferredElem
+                        ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !emitter.hasOutOfScopeTypeNames(it) }
+                        ?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }
+                        .orEmpty()
                 return "$fnRef($adaptedArg0$layout)"
             }
         }
@@ -1320,6 +1408,11 @@ internal class CallLoweringContext(
     }
 
     private fun resolveCalleeParamNumericKinds(plainCalleeBase: String): List<NumericKind?>? {
+        val cbParts = plainCalleeBase.split('.')
+        if (cbParts.size == 2 && cbParts[1] == "tryFrom" && cbParts[0] in COMPANION_CONVERT_PRIMITIVES) {
+            // `tryFrom` is overloaded across every numeric width; a single-key map lookup picks an arbitrary overload (e.g. Byte).
+            return null
+        }
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
         if (!isExternalCalleePkg) {
             calleeLookupKeys
@@ -1709,7 +1802,36 @@ internal class CallLoweringContext(
 
     fun resolveStandaloneStaticTraitCall(): ResolvedStaticTraitCall? =
         declaredStandaloneStaticTraitCall()
-            ?: emitter.implementedFunction(emitter.unwrapParenOrGroupExpr(expr.func))?.let { ResolvedStaticTraitCall(it, nominalReturnType = null) }
+            ?: emitter.implementedFunction(emitter.unwrapParenOrGroupExpr(expr.func))?.let { fnFq ->
+                val rawPath = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path
+                val isFromSingleArg = rawPath?.path?.lastCleanIdent() == "from" && rawArgs.size == 1
+                if (isFromSingleArg) {
+                    val fnSimple = fnFq.substringAfterLast('.')
+                    val arg0Ty = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                    val arg0Head = arg0Ty?.headKotlinTypePath()?.simpleKotlinTypeName()
+                    val candSpec = CrateFnAstRegistry.lookupStandaloneTraitFn(emitter.headerContext.crateFnAstRegistryKey, fnSimple)
+                    val candParamHead =
+                        candSpec
+                            ?.sig
+                            ?.typedParamSynTypeAt(0)
+                            ?.let {
+                                emitter
+                                    .renderType(it, selfTypeName = null)
+                                    .removeSuffix("?")
+                                    .trim()
+                                    .headKotlinTypePath()
+                                    .simpleKotlinTypeName()
+                            }
+                    if (!arg0Head.isNullOrEmpty() &&
+                        !candParamHead.isNullOrEmpty() &&
+                        arg0Head != candParamHead &&
+                        candParamHead !in setOf("Any", "T", "U")
+                    ) {
+                        return@let null
+                    }
+                }
+                ResolvedStaticTraitCall(fnFq, nominalReturnType = null)
+            }
 
     private fun declaredStandaloneStaticTraitCall(): ResolvedStaticTraitCall? {
         val path = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path ?: return null
@@ -1785,6 +1907,30 @@ internal class CallLoweringContext(
                 .lookupStandaloneStaticTraitMethods(registry, candidateRelativeOwner, method)
                 .filter { candidate ->
                     if (candidate.arity != rawArgs.size) return@filter false
+                    if (method == "from" && rawArgs.size == 1) {
+                        val arg0Ty = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                        val arg0Head = arg0Ty?.headKotlinTypePath()?.simpleKotlinTypeName()
+                        val candSpec = CrateFnAstRegistry.lookupStandaloneTraitFn(registry, candidate.kotlinName)
+                        val candParamHead =
+                            candSpec
+                                ?.sig
+                                ?.typedParamSynTypeAt(0)
+                                ?.let {
+                                    emitter
+                                        .renderType(it, selfTypeName = null)
+                                        .removeSuffix("?")
+                                        .trim()
+                                        .headKotlinTypePath()
+                                        .simpleKotlinTypeName()
+                                }
+                        if (!arg0Head.isNullOrEmpty() &&
+                            !candParamHead.isNullOrEmpty() &&
+                            arg0Head != candParamHead &&
+                            candParamHead !in setOf("Any", "T", "U")
+                        ) {
+                            return@filter false
+                        }
+                    }
                     val trait = "$namespace.${candidate.trait}"
                     if (candidateExplicitTrait != null) return@filter candidateExplicitTrait == trait
                     val locallyDeclared =
@@ -2707,6 +2853,25 @@ internal class CallLoweringContext(
                 coerced
             }
         val argInferredTy = emitter.inferExprRenderedType(argExpr, selfTypeName)?.trim()
+        val derefTargetSimple =
+            derefTargetTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.asKotlinRenderedType()
+                ?.simpleName
+        val argInferredSimple =
+            argInferredTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.asKotlinRenderedType()
+                ?.simpleName
+        if (derefTargetSimple == "MutRef" &&
+            (argInferredSimple == "RustMutableReference" || finalCoerced.trimEnd().endsWith(".getMut()"))
+        ) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.MutRef")
+            return "($finalCoerced).let { ref -> MutRef(ref.pointer.rawAddress, ref.layout) }"
+        }
         if (emitter.isRenderedStdOsType(derefTargetTy, "OsStr") || stdEnvExpectsOsStr(rawCallSegs, argIdx)) {
             emitter.renderStringAsOsStr(argExpr, finalCoerced, argInferredTy)?.let { return it }
         }
@@ -5023,6 +5188,22 @@ private object DefaultHasherAndCatchUnwindPreCallRule : PreCalleeCallRule() {
                     "} }"
             }
         }
+        val isProcessAbort =
+            ctx.nonUnitArgs.isEmpty() &&
+                !emitter.headerContext.rawAbiMode &&
+                (
+                    segs.takeLast(2) == listOf("process", "abort") ||
+                        (
+                            segs == listOf("abort") &&
+                                emitter.importedSimpleNameToPkg["abort"]?.endsWith(".process") == true &&
+                                "abort" !in emitter.inspector.declaredTopLevelFnRawNames
+                        )
+                ) &&
+                emitter.headerContext.externalCrateSymbolPackages.values
+                    .none { "abort" in it }
+        if (isProcessAbort) {
+            return "error(\"process aborted\")"
+        }
         val isCatchUnwind =
             (segs == listOf("catch_unwind") || segs.takeLast(2) == listOf("panic", "catch_unwind")) &&
                 "catch_unwind" !in emitter.inspector.declaredTopLevelFnRawNames &&
@@ -5390,7 +5571,16 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
         val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
         CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.Vec")
         CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.new")
-        return "Vec.new()"
+        val elemTy =
+            parsedTarget.typeArgs
+                .firstOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !hasOutOfScopeTypeNames(it) }
+        return if (elemTy != null) {
+            "Vec.new<$elemTy>(${resolveRenderedTypeLayoutExpr(elemTy)})"
+        } else {
+            "Vec.new()"
+        }
     }
     if (targetBase in DEFAULT_TFN_WRAPPER_TYPES && targetBase !in inspector.declaredTypeNames) {
         val innerTy = parsedTarget?.singleArgOf(targetBase)
@@ -5788,7 +5978,7 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
         val owner = base.substringBefore('.')
         val method = base.substringAfter('.', "")
         if (owner !in setOf("Vec", "RawVec", "VecDeque") || owner in emitter.inspector.declaredTypeNames) return null
-        if (method !in setOf("new", "withCapacity", "tryWithCapacity", "from", "default")) return null
+        if (method !in setOf("new", "withCapacity", "tryWithCapacity", "from", "default", "fromRawParts")) return null
         val customYamlOverride =
             activeRules().calleeRules.any { rule ->
                 if (base !in rule.exactCallees) return@any false
@@ -5850,6 +6040,7 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
                 val expectedBaseArity =
                     when (method) {
                         "new", "default" -> 0
+                        "fromRawParts" -> 3
                         else -> 1
                     }
                 val matchingKey =
@@ -5880,7 +6071,23 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
             }
             owner == "Vec" && method == "from" && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
-                "Vec.from(${ctx.renderArg(0)}$optTrailingLayout)"
+                val rawArg = ctx.renderArg(0)
+                val argTy = emitter.comparedType(ctx.nonUnitArgs[0], rawArg, ctx.selfTypeName)
+                val coercedArg =
+                    if (argTy != null && argTy in PRIMITIVE_ARRAY_TYPES && !rawArg.endsWith(".asList()")) {
+                        "${emitter.atomicRecvExpr(ctx.nonUnitArgs[0], rawArg)}.asList()"
+                    } else {
+                        rawArg
+                    }
+                "Vec.from($coercedArg$optTrailingLayout)"
+            }
+            owner == "Vec" && method == "fromRawParts" && ctx.nonUnitArgs.size == 3 -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.fromRawParts")
+                val ptrArg = ctx.renderArg(0)
+                val lenArg = emitter.renderUsizeArgument(ctx.nonUnitArgs[1], ctx.renderArg(1), "Usize", ctx.indent, ctx.selfTypeName)
+                val capArg = emitter.renderUsizeArgument(ctx.nonUnitArgs[2], ctx.renderArg(2), "Usize", ctx.indent, ctx.selfTypeName)
+                "Vec.fromRawParts<$elemTy>($ptrArg, $lenArg, $capArg$optTrailingLayout)"
             }
             owner == "RawVec" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.rawvec.RawVec")
@@ -6039,13 +6246,22 @@ private fun tryRenderDeclarativeCalleeRules(
                                 ?.trim()
                                 ?.asKotlinRenderedType()
                         val expectedSliceElem = expectedContainer?.singleArgOf("List", "MutableList")?.trim()
-                        if (expectedSliceElem != null &&
-                            rawPointeeLayout == "PrimitiveLayouts.C_UCHAR" &&
-                            expectedSliceElem == "UByte"
-                        ) {
-                            "PrimitiveLayouts.U8"
-                        } else {
-                            rawPointeeLayout
+                        val unwrappedArg0 = emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0])
+                        val isUntypedCastCall =
+                            unwrappedArg0 is Expr.MethodCall &&
+                                unwrappedArg0.method.cleanIdent() == "cast" &&
+                                unwrappedArg0.args.isEmpty() &&
+                                unwrappedArg0.turbofish == null
+                        when {
+                            isUntypedCastCall &&
+                                !expectedSliceElem.isNullOrEmpty() &&
+                                expectedSliceElem !in setOf("Any", "Any?", "*", "Nothing") ->
+                                emitter.resolveRenderedTypeLayoutExpr(expectedSliceElem)
+                            expectedSliceElem != null &&
+                                rawPointeeLayout == "PrimitiveLayouts.C_UCHAR" &&
+                                expectedSliceElem == "UByte" ->
+                                "PrimitiveLayouts.U8"
+                            else -> rawPointeeLayout
                         }
                     }
                     "maybeUninitCallLayout" ->
@@ -6495,7 +6711,7 @@ private object PhantomPointerDanglingCallRule : CalleeDispatchRule() {
         val emitter = ctx.emitter
         if (emitter.headerContext.rawAbiMode || ctx.rawArgs.isNotEmpty()) return null
         val base = ctx.calleeBase
-        if (base !in setOf("NonNull.dangling", "Unique.dangling")) return null
+        if (base != "Unique.dangling") return null
         if ('<' in ctx.callee) return null
         val inferredT =
             emitter.currentExpectedParseTargetType

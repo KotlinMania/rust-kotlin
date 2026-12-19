@@ -40,7 +40,7 @@ stdlibExplicitSupertraitsExtra: "Error Borrow"
 # Stdlib symbols (in addition to `rustStdImplicitSupertraits`) omitted from Kotlin `import` statements.
 stdlibErasedOrBuiltinImportsExtra:
   - "Hasher Formatter DebugStruct DebugTuple DebugList DebugSet DebugMap"
-  - "Cow Rc Arc VecDeque None Some"
+  - "Cow Rc Arc None Some"
 
 knownSelfParameterizedTraits: "Parse ParseQuote Read BufRead Write Try TrivialClone AllocatorClone"
 kotlinCollectionInterfaces: "List MutableList Map MutableMap Set MutableSet ArrayDeque"

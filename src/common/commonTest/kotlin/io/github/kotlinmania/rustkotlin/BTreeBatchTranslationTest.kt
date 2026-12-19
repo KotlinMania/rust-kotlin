@@ -8447,7 +8447,7 @@ class BTreeBatchTranslationTest {
         assertContains(waveKt, "Pair(Usize.ZERO, null)")
         assertContains(waveKt, "I : TrustedLen, I : Iterator<T>")
         assertFalse("TrustedLen<T>" in waveKt, waveKt)
-        assertContains(waveKt, "fromFakeDequeTA(fromIteratorFromIterVecT(Iterable { iterator }))")
+        assertContains(waveKt, "fromFakeDequeTA(fromIteratorFromIterVecT(Iterable { iterator }, NativeHandleTypeLayout<T>()))")
         assertContains(waveKt, "checkedAdd(")
     }
 
@@ -8631,7 +8631,7 @@ class BTreeBatchTranslationTest {
         assertContains(waveKt, "tupleVal[3] as A")
         assertContains(waveKt, "List(n) { value.clone() }")
         assertContains(waveKt, "List(n.toIndex()) { gen() }")
-        assertContains(waveKt, "copyNonoverlapping(src, dst, count)")
+        assertContains(waveKt, "copyNonoverlapping(src, dst, count, typeLayoutT = NativeHandleTypeLayout<T>())")
         assertContains(waveKt, "): Iterator<T>")
     }
 
@@ -9158,12 +9158,12 @@ class BTreeBatchTranslationTest {
 
         val errorKt = renderSingleKotlinFile(errorSrc, mkCtx("io.error")).text
         assertContains(errorKt, "custom.deref().intoRaw().asPtr()")
-        assertContains(errorKt, "Box.fromRaw<io.github.kotlinmania.rustlang.core.error.Error>(ptr1).deref()")
+        assertContains(errorKt, "Box.fromRaw<io.github.kotlinmania.rustlang.core.error.Error>(ptr1, NativeHandleTypeLayout<io.github.kotlinmania.rustlang.core.error.Error>()).deref()")
         assertContains(errorKt, "public inline fun <reified E> Error.downcast()")
         assertContains(errorKt, "(e is E)")
         assertContains(errorKt, "if (downcastVal")
-        assertContains(errorKt, "Box.intoNonNull(Box.new(error))")
-        assertContains(errorKt, "Box.intoNonNull(Box.new(custom))")
+        assertContains(errorKt, "Box.intoNonNull(Box.new(error, NativeHandleTypeLayout<io.github.kotlinmania.rustlang.core.error.Error>()))")
+        assertContains(errorKt, "Box.intoNonNull(Box.new(custom, NativeHandleTypeLayout<Custom>()))")
     }
 
     @Test
@@ -9235,7 +9235,7 @@ class BTreeBatchTranslationTest {
 
         val errorCtx = spliceCtx.copy(packageName = "$allocNs.io.error")
         val errorKt = renderSingleKotlinFile(errorSrc, errorCtx).text
-        assertContains(errorKt, "Box.intoNonNull(Box.new(custom))")
+        assertContains(errorKt, "Box.intoNonNull(Box.new(custom, Custom.TYPE_LAYOUT))")
 
         // 2. unicode-ident: Align8<UByteArray>, TRIE_START.value, LEAF.value[offset], CHUNK not PascalCased, wrappingShr import
         val tablesSrc =

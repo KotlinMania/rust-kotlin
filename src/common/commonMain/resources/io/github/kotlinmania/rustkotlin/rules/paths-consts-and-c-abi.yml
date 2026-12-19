@@ -261,7 +261,7 @@ coreExtensionImportRoutes:
   - { condition: always, subpkg: "", symbols: "toUsize toIsize" }
   - { condition: always, subpkg: "ffi.primitives", symbols: "toCChar toCSchar toCUchar toCShort toCUshort toCInt toCUint toCLong toCUlong toCLonglong toCUlonglong toCFloat toCDouble" }
   - { condition: always, subpkg: "clone", symbols: "clone cloneToUninit" }
-  - { condition: always, subpkg: "cmp", symbols: "cmp" }
+  - { condition: always, subpkg: "cmp", symbols: "cmp partialCmp" }
   - { condition: asciiCharIdent, subpkg: "ascii.asciichar", symbols: "asStr" }
   - condition: always
     subpkg: "slice"

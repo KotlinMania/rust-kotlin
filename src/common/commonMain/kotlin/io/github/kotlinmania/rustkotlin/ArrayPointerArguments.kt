@@ -254,6 +254,15 @@ internal fun KotlinJ2KEmitter.arrayBehindPointer(expr: Expr, indent: String, sel
     if (recvLocal != null && (recvLocal in currentAddressableLocals || recvLocal in currentAddressableArrayElementTypes)) {
         return null
     }
+    if ("Vec" !in inspector.declaredTypeNames &&
+        inferExprRenderedType(pointer.receiver, selfTypeName)
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.asKotlinRenderedType()
+            ?.simpleName == "Vec"
+    ) {
+        return null
+    }
     val rendered = renderExpr(pointer, indent, selfTypeName)
     if (!rendered.endsWith(ARRAY_POINTER_CALL)) return null
     expressionTypes?.pointeeOf(pointer.receiver)?.let { pointee ->

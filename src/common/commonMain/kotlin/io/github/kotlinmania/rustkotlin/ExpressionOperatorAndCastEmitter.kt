@@ -3,8 +3,10 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Member
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
@@ -331,6 +333,42 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             val opStr = if (expr.op is BinOp.Eq) "==" else "!="
             return "$lhs $opStr $rhs"
         }
+        val leftSimple = leftTy?.headKotlinTypePath()?.simpleKotlinTypeName()
+        val rightSimple = rightTy?.headKotlinTypePath()?.simpleKotlinTypeName()
+        if (!leftSimple.isNullOrEmpty() &&
+            !rightSimple.isNullOrEmpty() &&
+            leftSimple != rightSimple &&
+            leftSimple !in setOf("Any", "Unit", "Nothing", "List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "Set", "MutableSet") &&
+            rightSimple !in setOf("Any", "Unit", "Nothing", "List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "Set", "MutableSet") &&
+            resolveNumericKind(leftTy) == null &&
+            resolveNumericKind(rightTy) == null &&
+            !leftOwnedStr &&
+            !rightOwnedStr &&
+            file.items.filterIsInstance<Item.Impl>().any { impl ->
+                !itemHasDocOnlyCfg(impl) &&
+                    impl.traitPath?.path?.lastIdentText() == "PartialEq" &&
+                    extractDirectOwnerTypeName(impl.selfType, impl.generics) == leftSimple &&
+                    (
+                        (
+                            impl.traitPath
+                                ?.path
+                                ?.segments
+                                ?.toList()
+                                ?.lastOrNull()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        )?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.singleOrNull()
+                            ?.let { renderType(it.type, selfTypeName).headKotlinTypePath().simpleKotlinTypeName() == rightSimple } == true
+                    )
+            }
+        ) {
+            val lRendered = renderExpr(expr.left, indent, selfTypeName)
+            val rRendered = renderExpr(expr.right, indent, selfTypeName)
+            val lAtom = atomicRecvExpr(expr.left, lRendered)
+            return if (expr.op is BinOp.Eq) "$lAtom.eq($rRendered)" else "!$lAtom.eq($rRendered)"
+        }
     }
     if (expr.op is BinOp.Sub) {
         tryRenderManagedSlicePointerDistance(expr.left, expr.right, "sub", indent, selfTypeName)?.let { return it }
@@ -374,6 +412,34 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             else -> null
         }
     if (pointerComparison != null && (leftPointer != null || rightPointer != null)) {
+        val eqOrNe = pointerComparison == "==" || pointerComparison == "!="
+        val unwrappedL = unwrapParenOrGroupExpr(expr.left)
+        val unwrappedR = unwrapParenOrGroupExpr(expr.right)
+        val leftCastSrc = (unwrappedL as? Expr.Cast)?.takeIf { unwrapSynType(it.ty) is SynType.Ptr }?.expr
+        val rightCastSrc = (unwrappedR as? Expr.Cast)?.takeIf { unwrapSynType(it.ty) is SynType.Ptr }?.expr
+        val leftRefTarget = (unwrappedL as? Expr.Reference)?.expr
+        val rightRefTarget = (unwrappedR as? Expr.Reference)?.expr
+        val objL = leftCastSrc ?: leftRefTarget
+        val objR = rightCastSrc ?: rightRefTarget
+        if (eqOrNe && objL != null && objR != null) {
+            val tyL = inferExprRenderedType(objL, selfTypeName)?.removeSuffix("?")?.trim()
+            val tyR = inferExprRenderedType(objR, selfTypeName)?.removeSuffix("?")?.trim()
+            val headL = tyL?.headKotlinTypePath()?.simpleKotlinTypeName()
+            val headR = tyR?.headKotlinTypePath()?.simpleKotlinTypeName()
+            val isNonPtrRefClass =
+                !headL.isNullOrEmpty() &&
+                    headL == headR &&
+                    rawPointerPointeeType(tyL) == null &&
+                    headL !in setOf("NonNull", "Ref", "MutRef", "AddressableLocal") &&
+                    headL !in KOTLIN_JVM_VALUE_TYPES &&
+                    headL !in setOf("Unit", "Usize", "Isize")
+            if (isNonPtrRefClass) {
+                val renderedL = renderExpr(objL, indent, selfTypeName)
+                val renderedR = renderExpr(objR, indent, selfTypeName)
+                val idOp = if (pointerComparison == "==") "===" else "!=="
+                return "($renderedL $idOp $renderedR)"
+            }
+        }
         val left = renderExpr(expr.left, indent, selfTypeName)
         val right = renderExpr(expr.right, indent, selfTypeName)
         val leftAddr = if (leftInferred?.trim()?.endsWith("?") == true) "(($left)?.rawAddress ?: 0L)" else "($left).rawAddress"

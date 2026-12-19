@@ -3308,12 +3308,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             rhs = "BTreeMap.new<${parsedAnn.typeArgs[0].trim()}, ${parsedAnn.typeArgs[1].trim()}>()"
         }
     }
+    val isManuallyDropWrappedVec =
+        (rhs.startsWith("ManuallyDrop.new(Vec.withCapacity(") && rhs.endsWith("))")) ||
+            rhs == "ManuallyDrop.new(Vec.new())"
     if ((
             rhs == "Vec.new()" ||
                 rhs.startsWith("Vec.withCapacity(") ||
                 rhs.contains("Vec.tryWithCapacity(") ||
                 rhs == "mutableListOf()" ||
-                rhs.startsWith("ArrayList(")
+                rhs.startsWith("ArrayList(") ||
+                isManuallyDropWrappedVec
         ) &&
         typeAnnotation == null
     ) {
@@ -3325,6 +3329,11 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             val elemLayout = resolveRenderedTypeLayoutExpr(resolvedElem)
             rhs =
                 when {
+                    rhs == "ManuallyDrop.new(Vec.new())" -> "ManuallyDrop.new(Vec.new<$resolvedElem>($elemLayout))"
+                    rhs.startsWith("ManuallyDrop.new(Vec.withCapacity(") && rhs.endsWith("))") -> {
+                        val capArg = rhs.removePrefix("ManuallyDrop.new(Vec.withCapacity(").dropLast(2)
+                        "ManuallyDrop.new(Vec.withCapacity<$resolvedElem>($capArg, $elemLayout))"
+                    }
                     rhs == "Vec.new()" -> "Vec.new<$resolvedElem>($elemLayout)"
                     rhs.startsWith("Vec.withCapacity(") && rhs.endsWith(")") -> {
                         val capArg = rhs.removePrefix("Vec.withCapacity(").dropLast(1)
@@ -3997,14 +4006,20 @@ private class EmptyListLocalElemTypeInferrer(
 
     override fun visitExprMethodCall(e: Expr.MethodCall) {
         if (inferred == null &&
-            e.method.toString().removePrefix("r#") == "push" &&
             e.args.size == 1 &&
             emitter.singlePlainPathCleanIdent(e.receiver) == rawLocalName
         ) {
-            val arg = e.args[0]
-            val argIdent = emitter.singlePlainPathCleanIdent(arg)
-            val candidate = argIdent?.let { ifLetBoundTypes[it] } ?: emitter.inferExprRenderedType(arg, selfTypeName)
-            if (isConcreteElemType(candidate)) inferred = candidate
+            val mRaw = e.method.toString().removePrefix("r#")
+            if (mRaw == "push") {
+                val arg = e.args[0]
+                val argIdent = emitter.singlePlainPathCleanIdent(arg)
+                val candidate = argIdent?.let { ifLetBoundTypes[it] } ?: emitter.inferExprRenderedType(arg, selfTypeName)
+                if (isConcreteElemType(candidate)) inferred = candidate
+            } else if (mRaw == "extend_from_slice") {
+                val argTy = emitter.inferExprRenderedType(e.args[0], selfTypeName)?.removeSuffix("?")?.trim()
+                val elem = argTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                if (isConcreteElemType(elem)) inferred = elem
+            }
         }
         super.visitExprMethodCall(e)
     }

@@ -752,15 +752,41 @@ private class ImplBlockMemberEmitter(
                             attachedTraitBase != null &&
                             attachedTraitBase in emitter.currentAttachedStructSuperTraitBaseNames &&
                             constKtName in emitter.currentStructAbstractConstSpecs
+                    val implGenericTypeParams =
+                        if (routeStaticsAndConstsToCompanion && !asTopLevelExtension) {
+                            implGenerics.params
+                                .toList()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                        } else {
+                            emptyList()
+                        }
+                    val referencesImplTypeParam =
+                        implGenericTypeParams.any { tp ->
+                            synNodeMentionsRawIdent(tp.ident.cleanIdent()) { v ->
+                                v.visitType(implItem.ty)
+                                v.visitExpr(implItem.expr)
+                            }
+                        }
                     val renderedConst =
-                        emitter.renderImplItemConst(
-                            item = implItem,
-                            indent = companionIndent,
-                            selfTypeName = selfTypeName,
-                            scopeSignatures = targetSigs,
-                            isLocalItem = isLocalItem,
-                            isOverride = isDirectInstanceOverride,
-                        )
+                        if (referencesImplTypeParam) {
+                            emitter.renderGenericCompanionConstAsFn(
+                                item = implItem,
+                                implGenerics = implGenerics,
+                                indent = companionIndent,
+                                selfTypeName = selfTypeName,
+                                scopeSignatures = targetSigs,
+                                isLocalItem = isLocalItem,
+                            )
+                        } else {
+                            emitter.renderImplItemConst(
+                                item = implItem,
+                                indent = companionIndent,
+                                selfTypeName = selfTypeName,
+                                scopeSignatures = targetSigs,
+                                isLocalItem = isLocalItem,
+                                isOverride = isDirectInstanceOverride,
+                            )
+                        }
                     targetList += renderedConst
                     if (routeStaticsAndConstsToCompanion &&
                         !asTopLevelExtension &&
@@ -2811,8 +2837,25 @@ private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
             .filterIsInstance<TraitItem.Fn>()
             .mapNotNull { it.default }
     if (defaultBlocks.isEmpty()) return Triple(emptyList(), emptySet(), false)
+    val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
+    val selfWrappingAdapterMethods =
+        item.items
+            .filterIsInstance<TraitItem.Fn>()
+            .filter { !traitItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() }
+            .mapNotNull { tItem ->
+                val retSyn = (tItem.sig.output as? ReturnType.TypeReturn)?.ty ?: return@mapNotNull null
+                if (!synTypeHasSelfInsideInvariantTypeArg(retSyn)) return@mapNotNull null
+                val wrapperSimple = unwrapSynType(retSyn).unqualifiedPath()?.lastKotlinTypeName() ?: return@mapNotNull null
+                val hasAdapter =
+                    "$wrapperSimple.as$traitName" in headerContext.crateCompanionExtensionSubpackages ||
+                        scopeItems.filterIsInstance<Item.Impl>().any { impl ->
+                            isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (wrapperSimple to traitName)
+                        }
+                if (hasAdapter) tItem.sig.cleanFnName() else null
+            }.toSet()
     val calledFns = linkedSetOf<String>()
     var callsTraitMethodOnNonSelf = false
+    var callsSelfWrappingAdapter = false
     var hasAnyMethodCall = false
     val visitor =
         object : ScopedBlockAstVisitor() {
@@ -2828,15 +2871,18 @@ private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
                 if (!isSelfReceiver && rawMethod in traitInstanceMethodRawNames) {
                     callsTraitMethodOnNonSelf = true
                 }
+                if (isSelfReceiver && rawMethod in selfWrappingAdapterMethods) {
+                    callsSelfWrappingAdapter = true
+                }
                 super.visitExprMethodCall(e)
             }
         }
     for (blk in defaultBlocks) visitor.visitBlock(blk)
-    if (calledFns.isEmpty() && !callsTraitMethodOnNonSelf && !(hasAnyMethodCall && assocTypeNames.isNotEmpty())) {
+    if (calledFns.isEmpty() && !callsTraitMethodOnNonSelf && !callsSelfWrappingAdapter && !(hasAnyMethodCall && assocTypeNames.isNotEmpty())) {
         return Triple(emptyList(), emptySet(), false)
     }
 
-    var requiresSelfBound = callsTraitMethodOnNonSelf
+    var requiresSelfBound = callsTraitMethodOnNonSelf || callsSelfWrappingAdapter
     val assocSet = assocTypeNames.toSet()
     val requiredAssocs = linkedSetOf<String>()
     if (hasAnyMethodCall && assocSet.isNotEmpty()) {
@@ -3454,6 +3500,9 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     if (!isLocalItem && isRedundantAutoTraitDynForwardingImpl(item)) {
         return ""
     }
+    if (!isLocalItem && !headerContext.rawAbiMode && isRedundantRefForwardingCmpImpl(item)) {
+        return ""
+    }
     if (isAttachedDynTraitCompanionImplFor(item) != null) {
         return ""
     }
@@ -3477,7 +3526,17 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         }
     }
     val implGenerics = projectStandaloneSelfTraitBound(item)
-    val writableSliceReceivers = borrowedSliceReceiverMethods(item).filterValues { it }.keys
+    val isBorrowedSliceImpl = borrowedSliceImplElement(item) != null
+    val standaloneTraitDeclForSlice =
+        if (isBorrowedSliceImpl) {
+            item.traitPath
+                ?.path
+                ?.lastKotlinTypeName()
+                ?.let { lookupDeclaredTraitAst(it, item.traitPath?.path) }
+        } else {
+            null
+        }
+    val writableSliceReceivers = borrowedSliceReceiverMethods(item, standaloneTraitDeclForSlice).filterValues { it }.keys
     val implComments = (renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)).trimEnd()
     val closureRecv = extractFnTraitClosureReceiver(item)
     val prevSubst = substitutedTypeParamTypes
@@ -3795,7 +3854,11 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                     (selfBase !in implTypeParamNames || selfIsConstrainedTypeParam) &&
                     selfBase !in KOTLIN_JVM_VALUE_TYPES &&
                     selfBase !in setOf("Unit", "Any", "String") &&
-                    (selfTargetSyn is SynType.Ptr || (selfTargetSyn is SynType.Path && selfTargetSyn.qself == null))
+                    (
+                        selfTargetSyn is SynType.Ptr ||
+                            (selfTargetSyn is SynType.Path && selfTargetSyn.qself == null) ||
+                            (selfTargetSyn is SynType.Slice && isBorrowedSliceImpl)
+                    )
             if (isExternalConcreteReceiver) {
                 val traitDecl = inspector.declaredTraitsByName[standaloneTraitKt]
                 if (traitDecl != null) {
@@ -3820,20 +3883,210 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                                     block = tItem.default!!,
                                 )
                             }
+                    val isForeignSelfParamTrait =
+                        selfBase !in inspector.declaredTypeNames &&
+                            isSelfParameterizedTraitName(standaloneTraitKt) &&
+                            !selfIsConstrainedTypeParam
+                    val foreignAdapterName =
+                        if (isForeignSelfParamTrait) {
+                            "${selfTypeRendered.filter { it.isLetterOrDigit() }}${standaloneTraitKt}Adapter"
+                        } else {
+                            null
+                        }
+                    val emittedForeignAdapter =
+                        if (foreignAdapterName != null && synthDefaultFns.isNotEmpty()) {
+                            val reqFns =
+                                traitDecl.items
+                                    .filterIsInstance<TraitItem.Fn>()
+                                    .filter { tItem ->
+                                        !traitItemHasDocOnlyCfg(tItem) &&
+                                            tItem.sig.hasSelfReceiver() &&
+                                            tItem.default == null
+                                    }
+                            val adapterTargetSigs =
+                                if (isBorrowedSliceImpl) {
+                                    val traitDefaultNames =
+                                        traitDecl.items
+                                            .filterIsInstance<TraitItem.Fn>()
+                                            .filter { !traitItemHasDocOnlyCfg(it) && it.default != null && it.sig.hasSelfReceiver() }
+                                            .mapTo(hashSetOf()) { it.sig.cleanFnName() }
+                                    val explicitOverrideSigs =
+                                        item.items
+                                            .filterIsInstance<ImplItem.Fn>()
+                                            .filter {
+                                                !implItemHasDocOnlyCfg(it) &&
+                                                    it.sig.hasSelfReceiver() &&
+                                                    it.sig.cleanFnName() in traitDefaultNames
+                                            }.map { it.sig }
+                                    (reqFns.map { it.sig } + explicitOverrideSigs).distinctBy { it.cleanFnName() }
+                                } else {
+                                    reqFns.map { it.sig }
+                                }
+                            val reqMethods =
+                                adapterTargetSigs.mapNotNull { targetSig ->
+                                    val mHeader =
+                                        withGenericParamScope(targetSig.generics) {
+                                            withSignatureInspectionDefScope {
+                                                renderFunctionSignature(
+                                                    sig = targetSig,
+                                                    visPrefix = "public ",
+                                                    openPrefix = "override ",
+                                                    selfTypeName = foreignAdapterName,
+                                                    ownerGenerics = filteredImplGenerics,
+                                                    implGenerics = filteredImplGenerics,
+                                                    scopeSignatures = linkedMapOf(),
+                                                    isInterfaceMethod = false,
+                                                    asTopLevelExtension = false,
+                                                    isCompanionMember = false,
+                                                    fnBlock = null,
+                                                )
+                                            }
+                                        } ?: return@mapNotNull null
+                                    val fArgs = extractSigHeaderForwardArgs(mHeader)
+                                    val ktName = rustMethodIdentToKotlin(targetSig.cleanFnName())
+                                    val targetRecv =
+                                        if (isBorrowedSliceImpl && targetSig.cleanFnName() in writableSliceReceivers) {
+                                            "this::value"
+                                        } else {
+                                            "this.value"
+                                        }
+                                    "$indent    $mHeader = $targetRecv.$ktName(${fArgs.joinToString(", ")})"
+                                }
+                            if (reqMethods.size == adapterTargetSigs.size && reqMethods.isNotEmpty()) {
+                                val traitTargetRendered =
+                                    withBoundedTypeScope(boundedType = foreignAdapterName, suppressAssocs = true, allowStarSelfProjection = false) {
+                                        renderPathAsType(traitPath, foreignAdapterName)
+                                    }
+                                if (isBorrowedSliceImpl) {
+                                    renderedMembers +=
+                                        "${indent}public class $foreignAdapterName internal constructor(\n$indent    internal var value: $selfTypeRendered,\n$indent) : $traitTargetRendered {\n${reqMethods.joinToString("\n\n")}\n$indent}"
+                                    renderedMembers +=
+                                        "${indent}public fun $selfTypeRendered.as$standaloneTraitKt(): $foreignAdapterName = $foreignAdapterName(this)"
+                                } else {
+                                    renderedMembers +=
+                                        "${indent}internal class $foreignAdapterName(\n$indent    private val value: $selfTypeRendered,\n$indent) : $traitTargetRendered {\n${reqMethods.joinToString("\n\n")}\n$indent}"
+                                    renderedMembers +=
+                                        "${indent}internal fun $selfTypeRendered.as$standaloneTraitKt(): $foreignAdapterName = $foreignAdapterName(this)"
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                     if (synthDefaultFns.isNotEmpty()) {
-                        withGenericParamScope(filteredImplGenerics) {
-                            ImplBlockMemberEmitter(
-                                emitter = this,
-                                selfTypeName = selfTypeRendered,
-                                ownerGenerics = filteredImplGenerics,
-                                implGenerics = filteredImplGenerics,
-                                indent = indent,
-                                isLocalItem = isLocalItem,
-                                asTopLevelExtension = true,
-                                routeStaticsAndConstsToCompanion = false,
-                                instanceMembers = renderedMembers,
-                                instanceSignatures = scopeSignatures,
-                            ).emitItems(synthDefaultFns)
+                        if (isBorrowedSliceImpl && emittedForeignAdapter && foreignAdapterName != null) {
+                            for (defFn in synthDefaultFns) {
+                                val rawDefName = defFn.sig.cleanFnName()
+                                val isMutReceiver = rawDefName in writableSliceReceivers
+                                val extHeader =
+                                    withGenericParamScope(defFn.sig.generics) {
+                                        withSignatureInspectionDefScope {
+                                            renderFunctionSignatureParts(
+                                                sig = defFn.sig,
+                                                visPrefix = "public ",
+                                                openPrefix = "",
+                                                selfTypeName = if (isMutReceiver) selfTypeRendered else foreignAdapterName,
+                                                ownerGenerics = filteredImplGenerics,
+                                                implGenerics = filteredImplGenerics,
+                                                scopeSignatures = scopeSignatures,
+                                                isInterfaceMethod = false,
+                                                asTopLevelExtension = true,
+                                                isCompanionMember = false,
+                                                fnBlock = null,
+                                                extensionReceiverType =
+                                                    if (isMutReceiver) {
+                                                        "kotlin.reflect.KMutableProperty0<$selfTypeRendered>"
+                                                    } else {
+                                                        selfTypeRendered
+                                                    },
+                                            )?.header
+                                        }
+                                    } ?: continue
+                                val fArgs = extractSigHeaderForwardArgs(extHeader)
+                                val ktName = rustMethodIdentToKotlin(rawDefName)
+                                if (isMutReceiver) {
+                                    val returnsUnit = extractReturnSynType(defFn.sig.output) == null
+                                    val returnPrefix = if (returnsUnit) "" else "return "
+                                    renderedMembers +=
+                                        buildString {
+                                            appendLine("$indent$extHeader {")
+                                            appendLine("$indent    var selfMut by this")
+                                            appendLine("$indent    val adapter = $foreignAdapterName(selfMut)")
+                                            appendLine("$indent    ${returnPrefix}try {")
+                                            appendLine("$indent        adapter.$ktName(${fArgs.joinToString(", ")})")
+                                            appendLine("$indent    } finally {")
+                                            appendLine("$indent        selfMut = adapter.value")
+                                            appendLine("$indent    }")
+                                            append("$indent}")
+                                        }
+                                } else {
+                                    renderedMembers += "$indent$extHeader = this.as$standaloneTraitKt().$ktName(${fArgs.joinToString(", ")})"
+                                }
+                            }
+                        } else {
+                            val (forwardDefaultFns, emitDefaultFns) =
+                                if (emittedForeignAdapter) {
+                                    synthDefaultFns.partition { fn ->
+                                        var passesSelfMethodAsArg = false
+                                        object : Visit() {
+                                            override fun visitExprMethodCall(e: Expr.MethodCall) {
+                                                for (a in e.args.toList()) {
+                                                    val ua = unwrapParenOrGroupExpr(a)
+                                                    if (ua is Expr.MethodCall &&
+                                                        (unwrapParenOrGroupExpr(ua.receiver) as? Expr.Path)?.path?.isIdent("self") == true
+                                                    ) {
+                                                        passesSelfMethodAsArg = true
+                                                    }
+                                                }
+                                                super.visitExprMethodCall(e)
+                                            }
+                                        }.visitBlock(fn.block)
+                                        passesSelfMethodAsArg
+                                    }
+                                } else {
+                                    emptyList<ImplItem.Fn>() to synthDefaultFns
+                                }
+                            for (fwdFn in forwardDefaultFns) {
+                                val extHeader =
+                                    withGenericParamScope(fwdFn.sig.generics) {
+                                        withSignatureInspectionDefScope {
+                                            renderFunctionSignature(
+                                                sig = fwdFn.sig,
+                                                visPrefix = "public ",
+                                                openPrefix = "",
+                                                selfTypeName = selfTypeRendered,
+                                                ownerGenerics = filteredImplGenerics,
+                                                implGenerics = filteredImplGenerics,
+                                                scopeSignatures = scopeSignatures,
+                                                isInterfaceMethod = false,
+                                                asTopLevelExtension = true,
+                                                isCompanionMember = false,
+                                                fnBlock = null,
+                                            )
+                                        }
+                                    } ?: continue
+                                val fArgs = extractSigHeaderForwardArgs(extHeader)
+                                val ktName = rustMethodIdentToKotlin(fwdFn.sig.cleanFnName())
+                                renderedMembers += "$indent$extHeader = this.as$standaloneTraitKt().$ktName(${fArgs.joinToString(", ")})"
+                            }
+                            if (emitDefaultFns.isNotEmpty()) {
+                                withGenericParamScope(filteredImplGenerics) {
+                                    ImplBlockMemberEmitter(
+                                        emitter = this,
+                                        selfTypeName = selfTypeRendered,
+                                        ownerGenerics = filteredImplGenerics,
+                                        implGenerics = filteredImplGenerics,
+                                        indent = indent,
+                                        isLocalItem = isLocalItem,
+                                        asTopLevelExtension = true,
+                                        routeStaticsAndConstsToCompanion = false,
+                                        instanceMembers = renderedMembers,
+                                        instanceSignatures = scopeSignatures,
+                                    ).emitItems(emitDefaultFns)
+                                }
+                            }
                         }
                     }
                 }
@@ -4151,6 +4404,40 @@ private fun KotlinJ2KEmitter.projectStandaloneSelfTraitBound(item: Item.Impl): G
     return generics.copy(params = params)
 }
 
+private fun KotlinJ2KEmitter.isRedundantRefForwardingCmpImpl(item: Item.Impl): Boolean {
+    val traitPath = item.traitPath?.path ?: return false
+    val lastSeg = traitPath.segments.last() ?: return false
+    val traitName = lastSeg.cleanIdent()
+    if (traitName != "PartialEq" && traitName != "PartialOrd") return false
+    val rhsArg = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.singleOrNull() as? GenericArgument.TypeArg ?: return false
+    val refRhs = unwrapSynType(rhsArg.type) as? SynType.Reference ?: return false
+    val targetTpRaw = unwrapSynType(refRhs.elem).unqualifiedPath()?.singleSegment()?.cleanIdent() ?: return false
+    val implTpRawNames =
+        item.generics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .mapTo(hashSetOf()) { it.ident.cleanIdent() }
+    if (targetTpRaw !in implTpRawNames) return false
+    val selfSimple = unwrapSynType(item.selfType).unqualifiedPath()?.lastCleanIdent() ?: return false
+    val wherePreds =
+        item.generics.whereClause
+            ?.predicates
+            ?.toList()
+            .orEmpty()
+    return wherePreds.any { pred ->
+        if (pred !is WherePredicate.TypePredicate) return@any false
+        val bounded = unwrapSynType(pred.boundedTy).unqualifiedPath()?.lastCleanIdent() ?: return@any false
+        if (bounded != selfSimple && bounded != "Self") return@any false
+        pred.bounds.toList().any { bound ->
+            if (bound !is TypeParamBound.Trait || bound.maybe != null) return@any false
+            val bSeg = bound.path.segments.last() ?: return@any false
+            if (bSeg.cleanIdent() != traitName) return@any false
+            val bArg = (bSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.singleOrNull() as? GenericArgument.TypeArg ?: return@any false
+            unwrapSynType(bArg.type).unqualifiedPath()?.singleSegment()?.cleanIdent() == targetTpRaw
+        }
+    }
+}
+
 private fun KotlinJ2KEmitter.isRedundantAutoTraitDynForwardingImpl(item: Item.Impl): Boolean {
     if (item.traitPath != null) return false
     val dynObj = unwrapSynType(item.selfType) as? SynType.TraitObject ?: return false
@@ -4356,23 +4643,33 @@ internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(
             return adapterMethodName
         }
     }
+    val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
+    val hasLocalImplForOwner =
+        scopeItems.filterIsInstance<Item.Impl>().any { impl ->
+            impl.traitPath?.path?.lastKotlinTypeName() == traitKt &&
+                extractDirectOwnerTypeName(impl.selfType, impl.generics) == ownerBase
+        }
+    if (!hasLocalImplForOwner && "$ownerBase.as$traitKt" in headerContext.crateCompanionExtensionSubpackages) {
+        registerCompanionExtensionImportIfNeeded("$ownerBase.as$traitKt", overloadable = true)
+        return "as$traitKt"
+    }
     val selfParameterized = isSelfParameterizedTraitName(traitKt)
     if (selfParameterized && borrowedMethods == null) return null
-    val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
-    val expectedTrait = lookupDeclaredTraitAst(traitKt, expectedTraitPath) ?: return null
+    val expectedTrait = lookupDeclaredTraitAst(traitKt, expectedTraitPath)
     val matching =
-        scopeItems.filterIsInstance<Item.Impl>().any { impl ->
-            val path = impl.traitPath?.path ?: return@any false
-            path.lastKotlinTypeName() == traitKt &&
-                lookupDeclaredTraitAst(traitKt, path) == expectedTrait &&
-                isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (ownerBase to traitKt) &&
-                (
-                    !selfParameterized ||
-                        borrowedMethods.orEmpty().all { method ->
-                            impl.items.filterIsInstance<ImplItem.Fn>().any { !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == method }
-                        }
-                )
-        }
+        expectedTrait != null &&
+            scopeItems.filterIsInstance<Item.Impl>().any { impl ->
+                val path = impl.traitPath?.path ?: return@any false
+                path.lastKotlinTypeName() == traitKt &&
+                    lookupDeclaredTraitAst(traitKt, path) == expectedTrait &&
+                    isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (ownerBase to traitKt) &&
+                    (
+                        !selfParameterized ||
+                            borrowedMethods.orEmpty().all { method ->
+                                impl.items.filterIsInstance<ImplItem.Fn>().any { !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == method }
+                            }
+                    )
+            }
     return if (matching) "as$traitKt" else null
 }
 
@@ -5191,6 +5488,26 @@ private fun KotlinJ2KEmitter.renderBlanketTraitDefaultFnHelper(
                 allowExpressionBody = true,
             )
         "$indent${sigHeader.header} $body"
+    }
+}
+
+internal fun KotlinJ2KEmitter.renderGenericCompanionConstAsFn(
+    item: ImplItem.Const,
+    implGenerics: Generics,
+    indent: String,
+    selfTypeName: String?,
+    scopeSignatures: MutableMap<String, Int>,
+    isLocalItem: Boolean = false,
+): String {
+    val (sb, vis) = beginItemHeaderAndVisibility(renderLeadingTrivia(item, indent), item.attrs, item.vis, indent, isLocalItem)
+    val name = disambiguateName(rustConstIdentToKotlin(item.ident.toString()), scopeSignatures)
+    return withGenericParamScope(implGenerics) {
+        val tpRendered = renderTypeParameters(implGenerics, selfTypeName = selfTypeName)
+        val whereRendered = renderWhereClause(implGenerics.whereClause, selfTypeName = selfTypeName, ownerGenerics = implGenerics)
+        val ty = renderType(item.ty, selfTypeName)
+        val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
+        val tpPrefix = if (tpRendered.isEmpty()) "" else "$tpRendered "
+        sb.append("${indent}${vis}fun $tpPrefix$name(): $ty$whereRendered = $expr").toString()
     }
 }
 

@@ -2317,4 +2317,556 @@ class TranslatorSemanticsFixesTest {
         assertFalse("@kotlin.test.Test" in miriKt, miriKt)
         assertFalse("@kotlin.test.Ignore" in miriKt, miriKt)
     }
+
+    @Test
+    fun bytesWave1PointerCastAbortTryFromDanglingAndBoundMatchLowerCleanly() {
+        val rust =
+            """
+            use core::ops::Bound;
+            use core::ptr::NonNull;
+            pub fn ptr_mask(p: *mut u8, mask: usize) -> usize {
+                (p as usize) & mask
+            }
+            pub fn die() -> ! {
+                std::process::abort()
+            }
+            pub fn cast_u64(b: u64) -> usize {
+                match usize::try_from(b) {
+                    Ok(v) => v,
+                    Err(_) => 0,
+                }
+            }
+            pub fn make_dangling() -> NonNull<u8> {
+                NonNull::dangling()
+            }
+            pub fn start_of(b: Bound<&usize>) -> usize {
+                match b {
+                    Bound::Included(&n) => n,
+                    Bound::Excluded(&n) => n,
+                    Bound::Unbounded => 0,
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "p.rawAddress.toUsize()")
+        assertContains(kt, "error(\"process aborted\")")
+        assertFalse("std.process.abort" in kt, kt)
+        assertContains(kt, "Usize.tryFrom(b)")
+        assertFalse("b.toByte()" in kt, kt)
+        assertContains(kt, "NonNull.dangling()")
+        assertFalse("NonNull.dangling<" in kt, kt)
+        assertContains(kt, "is Bound.Unbounded")
+    }
+
+    @Test
+    fun bytesWave2AbortVecDequeMutRefTryClosureRangesCheckedAddToVecBoxAndAllocImports() {
+        val rust =
+            """
+            use alloc::boxed::Box;
+            use alloc::collections::VecDeque;
+            use alloc::vec::Vec;
+            use core::ops::{Range, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
+            use core::sync::atomic::AtomicPtr;
+            use core::sync::atomic::AtomicUsize;
+
+            pub fn abort() -> ! {
+                std::process::abort()
+            }
+
+            pub fn deque_len(d: &VecDeque<u8>) -> usize {
+                d.len()
+            }
+
+            pub fn with_mut_ptr<R>(p: &mut AtomicPtr<u8>, f: impl FnOnce(&mut *mut u8) -> R) -> R {
+                f(p.get_mut())
+            }
+
+            pub fn try_closure_ok(x: Result<u64, ()>) -> u64 {
+                (|| -> Result<u64, ()> {
+                    let v = x?;
+                    return Ok(v);
+                })().unwrap_or(0)
+            }
+
+            pub fn slice_with_ranges(
+                xs: &mut [u8],
+                rf: RangeFull,
+                r: Range<usize>,
+                ri: RangeInclusive<usize>,
+                rt: RangeTo<usize>,
+                rti: RangeToInclusive<usize>,
+            ) -> usize {
+                xs[rf].len() + xs[r].len() + xs[ri].len() + xs[rt].len() + xs[rti].len()
+            }
+
+            pub fn inc_checked(n: usize) -> Option<usize> {
+                n.checked_add(1)
+            }
+
+            pub fn copy_bytes(data: &[u8]) -> Vec<u8> {
+                data.to_vec()
+            }
+
+            pub fn box_roundtrip(x: u64, c: &mut AtomicUsize) -> usize {
+                let _ = c;
+                let p = Box::into_raw(Box::new(x));
+                let addr = p as usize;
+                let _b = unsafe { Box::<u64>::from_raw(p) };
+                addr
+            }
+
+            pub fn vec_raw(ptr: *mut u8, len: usize, cap: usize) -> Vec<u8> {
+                let _s = unsafe { core::slice::from_raw_parts(ptr, len) };
+                unsafe { Vec::from_raw_parts(ptr, len, cap) }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "error(\"process aborted\")")
+        assertFalse("std.process.abort" in kt, kt)
+        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.collections.VecDeque")
+        assertContains(kt, "MutRef(ref.pointer.rawAddress, ref.layout)")
+        assertContains(kt, "r.let { rangeVal -> xs.subList(rangeVal.start.toIndex(), rangeVal.end.toIndex()) }")
+        assertContains(kt, "ri.let { rangeVal -> xs.subList(rangeVal.start().toIndex(), rangeVal.end().toIndex() + 1) }")
+        assertContains(kt, "rt.let { rangeVal -> xs.subList(0, rangeVal.end.toIndex()) }")
+        assertContains(kt, "rti.let { rangeVal -> xs.subList(0, rangeVal.end.toIndex() + 1) }")
+        assertContains(kt, "n.checkedAdd(1u.toUsize())")
+        assertContains(kt, "Vec.from(data, PrimitiveLayouts.U8)")
+        assertContains(kt, "p.rawAddress.toUsize()")
+        assertContains(kt, "Box.fromRaw<ULong>(p, PrimitiveLayouts.U64)")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.boxed.new")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.vec.fromRawParts")
+    }
+
+    @Test
+    fun bytesWave3ZipMutEnumeratePartialEqManuallyDropBoxAndMemTake() {
+        val rust =
+            """
+            use alloc::boxed::Box;
+            use alloc::vec::Vec;
+            use core::mem::{self, ManuallyDrop};
+
+            pub struct MyBytes;
+            impl PartialEq<str> for MyBytes {
+                fn eq(&self, _other: &str) -> bool { true }
+            }
+            pub fn eq_str(other: &str, b: &MyBytes) -> bool {
+                b == other
+            }
+
+            pub fn zip_assign(dst: &mut [u8], src: &[u8]) {
+                for (i, (d, s)) in dst.iter_mut().zip(src.iter()).enumerate() {
+                    let _ = i;
+                    *d = *s;
+                }
+            }
+
+            pub struct Shared { pub cap: usize }
+            pub fn take_vec_field(v: &mut Vec<u8>) -> Vec<u8> {
+                mem::take(v)
+            }
+            pub fn box_shared_roundtrip(cap: usize) -> usize {
+                let s = Box::new(Shared { cap });
+                let p = Box::into_raw(s);
+                let b = unsafe { Box::from_raw(p) };
+                let md = ManuallyDrop::new(b);
+                md.cap
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "b.eq(other)")
+        assertContains(kt, "for (zipIdx in 0 until minOf(dst.size, src.size))")
+        assertContains(kt, "dst[zipIdx] = s")
+        assertContains(kt, "Vec.new<UByte>(PrimitiveLayouts.U8)")
+        assertContains(kt, "Box.new(s, Shared.TYPE_LAYOUT)")
+        assertContains(kt, "Box.fromRaw<Shared>(p, Shared.TYPE_LAYOUT)")
+        assertContains(kt, "(md).deref().deref().cap")
+    }
+
+    @Test
+    fun bytesWave4GenericConstPointerIdBoxFromRawAndBlanketCmpSkip() {
+        val rust =
+            """
+            use alloc::boxed::Box;
+            use alloc::vec::Vec;
+            use core::mem::ManuallyDrop;
+            use core::ops::{Bound, RangeBounds};
+            use core::ptr;
+
+            pub struct Vtable { pub id: usize }
+            static STATIC_VT: Vtable = Vtable { id: 1 };
+
+            pub struct Holder { pub vt: &'static Vtable }
+            impl Holder {
+                pub fn is_static(&self) -> bool {
+                    self.vt as *const Vtable == &STATIC_VT
+                }
+            }
+
+            pub struct Owned<T> { pub owner: T }
+            impl<T> Owned<T> {
+                const VTABLE: Vtable = Vtable { id: core::mem::size_of::<T>() };
+            }
+            pub fn owned_vt<T>() -> &'static Vtable {
+                &Owned::<T>::VTABLE
+            }
+
+            pub struct Shared { pub cap: usize }
+            pub fn box_from_raw_into_vec(shared: *mut Shared) -> Vec<u8> {
+                let b = unsafe { Box::from_raw(shared) };
+                let _md = ManuallyDrop::new(b);
+                Vec::new()
+            }
+
+            pub fn null_u8_add(n: usize) -> *const u8 {
+                ptr::null::<u8>().wrapping_add(n)
+            }
+
+            pub fn null_mut_u8_add(n: usize) -> *mut u8 {
+                ptr::null_mut::<u8>().wrapping_add(n)
+            }
+
+            pub fn range_start_inc(r: impl RangeBounds<usize>) -> usize {
+                match r.start_bound() {
+                    Bound::Excluded(n) => n.checked_add(1).unwrap(),
+                    _ => 0,
+                }
+            }
+
+            pub struct Foo;
+            impl PartialEq<[u8]> for Foo {
+                fn eq(&self, _other: &[u8]) -> bool { true }
+            }
+            impl<'a, T: ?Sized> PartialEq<&'a T> for Foo where Foo: PartialEq<T> {
+                fn eq(&self, other: &&'a T) -> bool { *self == **other }
+            }
+            impl<'a, T: ?Sized> PartialOrd<&'a T> for Foo where Foo: PartialOrd<T> {
+                fn partial_cmp(&self, other: &&'a T) -> Option<core::cmp::Ordering> {
+                    self.partial_cmp(&**other)
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "this.vt === STATIC_VT")
+        assertContains(kt, "public fun <T> VTABLE(): Vtable")
+        assertContains(kt, "Owned.VTABLE<T>()")
+        assertContains(kt, "Box.fromRaw<Shared>(shared, Shared.TYPE_LAYOUT)")
+        assertFalse("Box.fromRaw<Shared>(shared, Shared.TYPE_LAYOUT).deref()" in kt, kt)
+        assertContains(kt, "ConstPtr(0L).wrappingAdd(n, PrimitiveLayouts.U8)")
+        assertContains(kt, "MutPtr(0L).wrappingAdd(n, PrimitiveLayouts.U8)")
+        assertContains(kt, "checkedAdd(1u.toUsize())")
+        assertFalse("partialCmpPartialOrd" in kt, kt)
+        assertContains(kt, "eq(other: List<UByte>)")
+    }
+
+    @Test
+    fun bytesWave5ManuallyDropVecBoxFromRawIntoRawAndTraitSelfTake() {
+        val rust =
+            """
+            use alloc::boxed::Box;
+            use alloc::vec::Vec;
+            use core::mem::ManuallyDrop;
+            use core::ops::Deref;
+
+            pub struct Shared { pub buf: *mut u8, pub cap: usize }
+            pub struct Owned<T> { pub owner: T }
+
+            pub struct MyBytes;
+            impl Deref for MyBytes {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] { &[] }
+            }
+
+            pub trait MyBufMut {
+                fn put_u8(&mut self, _n: u8) {}
+            }
+
+            pub struct MyMut;
+            impl Deref for MyMut {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] { &[] }
+            }
+            impl MyBufMut for MyMut {}
+            impl MyMut {
+                pub fn extend_from_slice(&mut self, _s: &[u8]) {}
+                pub fn put_res(&mut self, r: Result<MyMut, MyBytes>) {
+                    match r {
+                        Ok(m) => { *self = m; }
+                        Err(bytes) => self.extend_from_slice(&bytes),
+                    }
+                }
+                pub fn put_iter(&mut self, it: impl Iterator<Item = u8>) {
+                    for b in it {
+                        self.put_u8(b);
+                    }
+                }
+            }
+
+            pub fn md_vec_ptr(v: Vec<u8>) -> *mut u8 {
+                let mut md = ManuallyDrop::new(v);
+                md.as_mut_ptr()
+            }
+
+            pub fn box_from_raw_md_field(shared: *mut Shared) -> usize {
+                let s = unsafe { *Box::from_raw(shared) };
+                let s = ManuallyDrop::new(s);
+                s.cap
+            }
+
+            pub fn md_vec_with_cap_extend(n: usize, data: &[u8]) -> usize {
+                let mut v = ManuallyDrop::new(Vec::with_capacity(n));
+                v.extend_from_slice(data);
+                v.capacity()
+            }
+
+            pub fn box_into_raw_deref_field<T: AsRef<[u8]>>(owner: T) -> *mut Owned<T> {
+                let owned = Box::into_raw(Box::new(Owned { owner }));
+                let _o = unsafe { &*owned }.owner.as_ref();
+                owned
+            }
+
+            pub fn box_into_raw_deref_slice_as_ref(owner: &[u8]) -> &[u8] {
+                let owned = Box::into_raw(Box::new(Owned { owner }));
+                unsafe { &*owned }.owner.as_ref()
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "md.deref().asMutPtr()")
+        assertContains(kt, "(s1).deref().cap")
+        assertFalse("(s1).deref().deref().cap" in kt, kt)
+        assertContains(kt, "ManuallyDrop.new(Vec.withCapacity<UByte>(n, PrimitiveLayouts.U8))")
+        assertContains(kt, "rustDerefPtr<Owned<List<UByte>>>(owned).owner")
+        assertFalse("List<UByte>>>(owned).owner.asRef()" in kt, kt)
+        assertContains(kt, "selfMut.extendFromSlice(bytes.deref())")
+        assertFalse("bytes.deref().deref()" in kt, kt)
+        assertContains(kt, "this.putU8(b)")
+        assertFalse("this.deref().putU8" in kt, kt)
+    }
+
+    @Test
+    fun bytesWave6TraitDefaultSelfTakeAdapter() {
+        val out =
+            translateCrate(
+                "bytes-wave6-take-adapter",
+                "lib.rs" to
+                    """
+                    pub mod buf;
+                    pub mod bytes_mut;
+                    pub use buf::{Buf, BufMut};
+                    pub use bytes_mut::BytesMut;
+                    """.trimIndent(),
+                "buf/mod.rs" to
+                    """
+                    mod buf_impl;
+                    mod buf_mut;
+                    mod take;
+                    pub use buf_impl::Buf;
+                    pub use buf_mut::BufMut;
+                    pub use take::Take;
+                    """.trimIndent(),
+                "buf/buf_impl.rs" to
+                    """
+                    use super::Take;
+
+                    pub trait Buf {
+                        fn remaining(&self) -> usize;
+                        fn chunk(&self) -> &[u8];
+                        fn advance(&mut self, cnt: usize);
+                        fn copy_to_bytes(&mut self, len: usize) -> crate::BytesMut {
+                            use super::BufMut;
+                            let mut ret = crate::BytesMut::with_capacity(len);
+                            ret.put(self.take(len));
+                            ret
+                        }
+                        fn take(self, limit: usize) -> Take<Self> where Self: Sized {
+                            Take { inner: self, limit }
+                        }
+                    }
+                    """.trimIndent(),
+                "buf/buf_mut.rs" to
+                    """
+                    pub unsafe trait BufMut {
+                        fn remaining_mut(&self) -> usize;
+                        fn put<T: super::Buf>(&mut self, mut _src: T) where Self: Sized {}
+                    }
+                    """.trimIndent(),
+                "buf/take.rs" to
+                    """
+                    use super::Buf;
+
+                    pub struct Take<T> {
+                        pub inner: T,
+                        pub limit: usize,
+                    }
+
+                    impl<T: Buf> Buf for Take<T> {
+                        fn remaining(&self) -> usize { self.inner.remaining().min(self.limit) }
+                        fn chunk(&self) -> &[u8] { self.inner.chunk() }
+                        fn advance(&mut self, cnt: usize) { self.inner.advance(cnt); }
+                    }
+                    """.trimIndent(),
+                "bytes_mut.rs" to
+                    """
+                    use crate::buf::BufMut;
+
+                    pub struct BytesMut;
+                    impl BytesMut {
+                        pub fn with_capacity(_n: usize) -> BytesMut { BytesMut }
+                    }
+                    unsafe impl BufMut for BytesMut {
+                        fn remaining_mut(&self) -> usize { 0 }
+                        fn put<T: crate::buf::Buf>(&mut self, mut _src: T) where Self: Sized {}
+                    }
+                    """.trimIndent(),
+            )
+        val bufImpl = out("common/commonMain:buf/bufimpl/BufImpl.kt")
+        assertContains(bufImpl, "public interface Buf<T : Buf<T>>")
+        assertContains(bufImpl, "ret.put(this.take(len).asBuf())")
+    }
+
+    @Test
+    fun bytesWave8IoSliceCheckedRangeGet() {
+        val rust =
+            """
+            use std::io::IoSlice;
+
+            pub fn slice_get<'a>(s: IoSlice<'a>, limit: usize) -> Option<&'a [u8]> {
+                s.get(..limit)
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "val rRecv = s.deref();")
+        assertContains(kt, "else null")
+        assertFalse(".get(0u.toUsize() until limit)" in kt, kt)
+    }
+
+    @Test
+    fun bytesWave9FromBitsIoSliceVecFromEqAndBorrowedSliceBufDefaults() {
+        val bitsKt =
+            renderSingleKotlinFile(
+                """
+                pub fn decode() -> f32 {
+                    f32::from_bits(0xff46_7172)
+                }
+                pub fn decode64() -> f64 {
+                    f64::from_bits(0x4009_21fb_5444_2d18)
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(bitsKt, "Float.fromBits(0xff467172u.toInt())")
+        assertFalse(".toIndex()" in bitsKt, bitsKt)
+        assertContains(bitsKt, "Double.fromBits(0x400921fb54442d18uL.toLong())")
+
+        val ioSliceKt =
+            renderSingleKotlinFile(
+                """
+                use std::io::IoSlice;
+
+                pub fn check_vectored(n: usize) -> Vec<u8> {
+                    let bufs = [IoSlice::new(&[]); 16];
+                    assert!(bufs.iter().all(|b| b.is_empty()));
+                    let out = Vec::from(bufs[..n].iter().flat_map(|b| b.iter().copied()).collect::<Vec<u8>>());
+                    for i in n..16 {
+                        assert!(bufs[i].is_empty());
+                    }
+                    out
+                }
+                """.trimIndent(),
+            ).text
+        assertFalse(".iter().all(" in ioSliceKt, ioSliceKt)
+        assertContains(ioSliceKt, ".deref().isEmpty()")
+        assertFalse(".copied()" in ioSliceKt, ioSliceKt)
+
+        val out =
+            translateCrate(
+                "byteswave9",
+                "lib.rs" to
+                    """
+                    pub mod buf;
+                    pub mod bytes;
+                    pub mod user;
+                    """.trimIndent(),
+                "buf/mod.rs" to
+                    """
+                    mod buf_impl;
+                    pub use self::buf_impl::Buf;
+                    """.trimIndent(),
+                "buf/buf_impl.rs" to
+                    """
+                    pub trait Buf {
+                        fn remaining(&self) -> usize;
+                        fn chunk(&self) -> &[u8];
+                        fn advance(&mut self, cnt: usize);
+                        fn has_remaining(&self) -> bool {
+                            self.remaining() > 0
+                        }
+                        fn get_u8(&mut self) -> u8 {
+                            let b = self.chunk()[0];
+                            self.advance(1);
+                            b
+                        }
+                        fn chain<U: Buf>(self, next: U) -> (Self, U)
+                        where
+                            Self: Sized,
+                        {
+                            (self, next)
+                        }
+                    }
+
+                    impl Buf for &[u8] {
+                        fn remaining(&self) -> usize { self.len() }
+                        fn chunk(&self) -> &[u8] { self }
+                        fn advance(&mut self, cnt: usize) { *self = &self[cnt..]; }
+                    }
+                    """.trimIndent(),
+                "bytes.rs" to
+                    """
+                    use crate::buf::Buf;
+                    use core::ops::Deref;
+
+                    pub struct Bytes(pub Vec<u8>);
+
+                    impl Deref for Bytes {
+                        type Target = [u8];
+                        fn deref(&self) -> &[u8] { &self.0 }
+                    }
+
+                    impl Buf for Bytes {
+                        fn remaining(&self) -> usize { self.0.len() }
+                        fn chunk(&self) -> &[u8] { &self.0 }
+                        fn advance(&mut self, _cnt: usize) {}
+                    }
+                    """.trimIndent(),
+                "user.rs" to
+                    """
+                    use crate::buf::Buf;
+                    use crate::bytes::Bytes;
+
+                    pub fn test_all(input: &[u8], a: Bytes, b: Bytes) -> u8 {
+                        let mut s = input;
+                        assert!(s.has_remaining());
+                        s.advance(1);
+                        let v = Vec::from(b"abc");
+                        assert!(a == b"abc");
+                        assert!(v.len() == 3);
+                        let _chained = a.chain(b);
+                        s.get_u8()
+                    }
+                    """.trimIndent(),
+            )
+        val bufKt = out("common/commonMain:buf/bufimpl/BufImpl.kt")
+        assertContains(bufKt, "public class ListUByteBufAdapter internal constructor(")
+        assertContains(bufKt, "public fun List<UByte>.asBuf(): ListUByteBufAdapter")
+        assertContains(bufKt, "public fun List<UByte>.hasRemaining(): Boolean = this.asBuf().hasRemaining()")
+        assertContains(bufKt, "public fun kotlin.reflect.KMutableProperty0<List<UByte>>.getU8(): UByte {")
+        assertContains(bufKt, "public fun <U : Buf<*>> List<UByte>.chain(next: U): Pair<ListUByteBufAdapter, U>")
+
+        val userKt = out("common/commonMain:user/User.kt")
+        assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.hasRemaining")
+        assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.advance")
+        assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.getU8")
+        assertContains(userKt, "advance(1u.toUsize())")
+        assertContains(userKt, "Vec.from((\"abc\".encodeToByteArray().toUByteArray()).asList()")
+        assertContains(userKt, "a.deref() == (\"abc\".encodeToByteArray().toUByteArray()).asList()")
+        assertContains(userKt, "a.chain(b)")
+    }
 }
