@@ -4382,22 +4382,41 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             if (cleanRecvTy in PRIMITIVE_ARRAY_TYPES && emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0]) is Expr.Range) {
                 renderArrayRange(ctx)?.let { return it }
             }
-            if (isListOrMutList) {
+            val recvSimple = cleanRecvTy?.headKotlinTypePath()?.simpleKotlinTypeName()
+            val isDerefToList =
+                !isListOrMutList &&
+                    cleanRecvTy != null &&
+                    recvSimple != null &&
+                    ctx.method !in emitter.inspector.instanceMethodsByType[recvSimple].orEmpty() &&
+                    "$recvSimple.${ctx.method}" !in emitter.headerContext.crateInstanceMethodKeys &&
+                    emitter.resolveDirectDerefTarget(cleanRecvTy)?.removeSuffix("?")?.trim()?.let {
+                        it.startsWith("List<") || it.startsWith("MutableList<")
+                    } == true
+            if (isListOrMutList || isDerefToList) {
+                val sliceRecv =
+                    when {
+                        isListOrMutList || ctx.recvAtom.endsWith(".deref()") || ctx.recvAtom.endsWith(".derefMut()") -> ctx.recvAtom
+                        rawMethod == "get_mut" && recvSimple == "IoSliceMut" -> "${ctx.recvAtom}.derefMut()"
+                        else -> {
+                            emitter.registerCompanionExtensionImportIfNeeded("${cleanRecvTy.headKotlinTypePath()}.deref")
+                            "${ctx.recvAtom}.deref()"
+                        }
+                    }
                 val arg0 = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
                 if (arg0 is Expr.Range) {
-                    if (arg0.start == null && arg0.end == null) return ctx.recvAtom
-                    return emitter.renderCheckedPart(ctx.recvAtom, arg0, ctx.indent, ctx.selfTypeName)
+                    if (arg0.start == null && arg0.end == null) return sliceRecv
+                    return emitter.renderCheckedPart(sliceRecv, arg0, ctx.indent, ctx.selfTypeName)
                 }
                 // A range held in a value is the runtime's range object: its bounds are read once and checked as Rust checks them.
                 when (emitter.rangeValueBoundsKind(arg0, ctx.selfTypeName)) {
                     RangeValueBounds.START_END ->
-                        return "run { val rRecv = ${ctx.recvAtom}; val rArg = ${args[0]}; val rStart = rArg.start; val rEnd = rArg.end; " +
+                        return "run { val rRecv = $sliceRecv; val rArg = ${args[0]}; val rStart = rArg.start; val rEnd = rArg.end; " +
                             "if (rStart <= rEnd && rEnd <= rRecv.size.toUsize()) rRecv.subList(rStart.toIndex(), rEnd.toIndex()) else null }"
                     RangeValueBounds.START ->
-                        return "run { val rRecv = ${ctx.recvAtom}; val rStart = ${emitter.atomicRecvExpr(arg0, args[0])}.start; " +
+                        return "run { val rRecv = $sliceRecv; val rStart = ${emitter.atomicRecvExpr(arg0, args[0])}.start; " +
                             "if (rStart <= rRecv.size.toUsize()) rRecv.subList(rStart.toIndex(), rRecv.size) else null }"
                     RangeValueBounds.END ->
-                        return "run { val rRecv = ${ctx.recvAtom}; val rEnd = ${emitter.atomicRecvExpr(arg0, args[0])}.end; " +
+                        return "run { val rRecv = $sliceRecv; val rEnd = ${emitter.atomicRecvExpr(arg0, args[0])}.end; " +
                             "if (rEnd <= rRecv.size.toUsize()) rRecv.subList(0, rEnd.toIndex()) else null }"
                     null -> Unit
                 }

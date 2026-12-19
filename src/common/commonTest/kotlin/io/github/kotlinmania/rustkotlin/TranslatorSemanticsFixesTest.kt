@@ -2722,4 +2722,20 @@ class TranslatorSemanticsFixesTest {
         assertContains(bufImpl, "public interface Buf<T : Buf<T>>")
         assertContains(bufImpl, "ret.put(this.take(len).asBuf())")
     }
+
+    @Test
+    fun bytesWave8IoSliceCheckedRangeGet() {
+        val rust =
+            """
+            use std::io::IoSlice;
+
+            pub fn slice_get<'a>(s: IoSlice<'a>, limit: usize) -> Option<&'a [u8]> {
+                s.get(..limit)
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "val rRecv = s.deref();")
+        assertContains(kt, "else null")
+        assertFalse(".get(0u.toUsize() until limit)" in kt, kt)
+    }
 }
