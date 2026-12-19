@@ -10,7 +10,7 @@ import io.github.kotlinmania.syn.QSelf
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
 
-private val PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE: Map<String, String>
+internal val PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE: Map<String, String>
     get() = activeRules().map("primitiveLayoutsByKtType")
 
 /**
@@ -516,6 +516,29 @@ internal fun KotlinJ2KEmitter.resolveConcreteTypeLayoutExpr(
             return "Box.typeLayout(${resolveRenderedTypeLayoutExpr(elemTy)})"
         }
     }
+    if (parsedSimple == "MaybeUninit" && parsed.typeArgs.isNotEmpty() && "MaybeUninit" !in inspector.declaredTypeNames) {
+        val elemTy = parsed.typeArgs[0].trim()
+        if (elemTy.isNotEmpty() && elemTy != "*") {
+            CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.maybeuninit.MaybeUninit")
+            return "MaybeUninit.typeLayout(${resolveRustArrayElementLayoutExpr(null, elemTy, null)})"
+        }
+    }
+    if (parsedSimple == "ManuallyDrop" && parsed.typeArgs.isNotEmpty() && "ManuallyDrop" !in inspector.declaredTypeNames) {
+        val elemTy = parsed.typeArgs[0].trim()
+        if (elemTy.isNotEmpty() && elemTy != "*") {
+            CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.manuallydrop.ManuallyDrop")
+            return "ManuallyDrop.typeLayout(${resolveRustArrayElementLayoutExpr(null, elemTy, null)})"
+        }
+    }
+    if (parsedSimple == "Wrapping" && parsed.typeArgs.isNotEmpty() && "Wrapping" !in inspector.declaredTypeNames) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val elemTy = parsed.typeArgs[0].trim()
+        if (elemTy.isNotEmpty() && elemTy != "*") {
+            CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.TransparentTypeLayout")
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.wrapping.Wrapping")
+            return "TransparentTypeLayout(${resolveRustArrayElementLayoutExpr(null, elemTy, null)}, { Wrapping(it) }, { it.value })"
+        }
+    }
     if (parsedSimple == "NonNull" && "NonNull" !in inspector.declaredTypeNames) {
         CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
         return "PrimitiveLayouts.NON_NULL"
@@ -570,6 +593,81 @@ internal fun KotlinJ2KEmitter.resolveRenderedTypeLayoutExpr(targetKtRaw: String)
         return "PrimitiveLayouts.$factory<$innerPointee>(${activeCfgProfile.pointerWidth}L)"
     }
     return resolveConcreteTypeLayoutExpr(pointeeKt, memPkg)
+}
+
+/**
+ * Resolves the `TypeLayout<T>` expression for an element of a `RustArray<T>`, `SliceRef<T>`, or `SliceMut<T>`.
+ */
+internal fun KotlinJ2KEmitter.resolveRustArrayElementLayoutExpr(
+    elemSynType: SynType?,
+    elemRendered: String,
+    selfTypeName: String?,
+): String {
+    val clean = elemRendered.trim()
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val memPkg = "$coreNs.mem"
+    if (clean.isNotEmpty() && clean != "*") {
+        primitiveTypeLayoutExpression(clean)?.let { return it }
+    }
+    val unwrapped = elemSynType?.let(::unwrapSynType)
+    if (clean.startsWith("SliceRef<") || clean.startsWith("SliceMut<")) {
+        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.NativeHandleTypeLayout")
+        return "NativeHandleTypeLayout<$clean>()"
+    }
+    if (!clean.startsWith("SliceRef<") && !clean.startsWith("SliceMut<") && unwrapped is SynType.Array) {
+        val innerRendered = renderType(unwrapped.elem, selfTypeName).trim()
+        val innerLayout = resolveRustArrayElementLayoutExpr(unwrapped.elem, innerRendered, selfTypeName)
+        val staticLen = StructLayoutComputer.extractStaticIntLiteral(unwrapped.len)
+        val lenExpr = staticLen?.toString() ?: renderUsize(unwrapped.len, "", selfTypeName)
+        val lenIntArg = staticLen?.toString() ?: normalizeArrayLengthToIntExpr(lenExpr, unwrapped.len, selfTypeName)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+        return "RustArray.typeLayout($innerLayout, $lenIntArg)"
+    }
+    val parsed = clean.asKotlinRenderedType()
+    val parsedSimple = parsed?.simpleName
+    if (parsedSimple == "MaybeUninit" && parsed.typeArgs.isNotEmpty() && "MaybeUninit" !in inspector.declaredTypeNames) {
+        val inner = parsed.typeArgs[0].trim()
+        if (inner.isNotEmpty() && inner != "*") {
+            CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.maybeuninit.MaybeUninit")
+            return "MaybeUninit.typeLayout(${resolveRustArrayElementLayoutExpr(null, inner, selfTypeName)})"
+        }
+    }
+    if (parsedSimple == "ManuallyDrop" && parsed.typeArgs.isNotEmpty() && "ManuallyDrop" !in inspector.declaredTypeNames) {
+        val inner = parsed.typeArgs[0].trim()
+        if (inner.isNotEmpty() && inner != "*") {
+            CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.manuallydrop.ManuallyDrop")
+            return "ManuallyDrop.typeLayout(${resolveRustArrayElementLayoutExpr(null, inner, selfTypeName)})"
+        }
+    }
+    if (parsedSimple == "Wrapping" && parsed.typeArgs.isNotEmpty() && "Wrapping" !in inspector.declaredTypeNames) {
+        val inner = parsed.typeArgs[0].trim()
+        if (inner.isNotEmpty() && inner != "*") {
+            CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.TransparentTypeLayout")
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.wrapping.Wrapping")
+            return "TransparentTypeLayout(${resolveRustArrayElementLayoutExpr(null, inner, selfTypeName)}, { Wrapping(it) }, { it.value })"
+        }
+    }
+    if (clean.isNotEmpty() && clean != "*") {
+        lookupInScopeTypeLayoutLocal(clean, memPkg, allowUnqualified = true)?.let { return it }
+        rawPointerPointeeType(clean)?.let { innerPointee ->
+            CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
+            val factory = if (isMutRawPointerRenderedType(clean)) "mutPtrLayout" else "constPtrLayout"
+            return "PrimitiveLayouts.$factory<$innerPointee>(${activeCfgProfile.pointerWidth}L)"
+        }
+    }
+    if (clean in activeTypeParamNames) {
+        val candidate = StructLayoutComputer.typeLayoutParamName(clean)
+        if (candidate in currentTypedLocals) return candidate
+        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.NativeHandleTypeLayout")
+        return "NativeHandleTypeLayout<$clean>()"
+    }
+    if (unwrapped != null && unwrapped !is SynType.Slice) {
+        StructLayoutComputer
+            .layoutExprOfType(unwrapped, this)
+            ?.takeUnless { "UnresolvedTypeLayout" in it }
+            ?.let { return it }
+    }
+    return resolveConcreteTypeLayoutExpr(clean.ifEmpty { "Any?" }, memPkg)
 }
 
 internal fun KotlinJ2KEmitter.isRuntimeRustCharType(renderedType: String): Boolean {
@@ -679,6 +777,7 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
             baseTy == "CharArray" ||
             baseTy.startsWith("Array<")
     if (!isKotlinArray && !isStdVec) return null
+    if (!headerContext.rawAbiMode && isStdVec && !expectMutableList()) return null
     val needsMutableList = isStdVec || expectMutableList()
     val base = renderExpr(place.expr, indent, selfTypeName)
     val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
@@ -1019,19 +1118,37 @@ internal fun KotlinJ2KEmitter.renderPrimitiveBytesFunction(ownerRaw: String, met
     val isBigEndian = method.endsWith("_be_bytes") || (method.endsWith("_ne_bytes") && activeCfgProfile.targetEndian == "big")
     if (kind.isLibraryType) {
         val name = rustFunctionIdentToKotlin(method)
-        CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.num.$name")
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.$name")
+        if (!headerContext.rawAbiMode && method.startsWith("from_")) {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceRef")
+            return "{ bytes: SliceRef<UByte> -> $type.$name(bytes) }"
+        }
         return if (method.startsWith("from_")) "{ bytes: UByteArray -> $type.$name(bytes) }" else "{ value: $type -> value.$name() }"
     }
     if (method.startsWith("from_")) {
         val value = primitiveFromBytesText(kind.name.lowercase(), isBigEndian, "bytes") ?: return null
-        return "{ bytes: UByteArray -> $value }"
+        return if (!headerContext.rawAbiMode) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceRef")
+            "{ bytes: SliceRef<UByte> -> $value }"
+        } else {
+            "{ bytes: UByteArray -> $value }"
+        }
     }
     val width = kind.name.drop(1).toInt() / 8
     val shifts = (0 until width).map { it * 8 }.let { if (isBigEndian) it.reversed() else it }
     val bits = if (width == 8) "toULong" else "toUInt"
     val value = if (type == "UInt" || type == "ULong") "value" else "value.$bits()"
     val elements = shifts.joinToString(", ") { if (it == 0) "$value.toUByte()" else "($value shr $it).toUByte()" }
-    return "{ value: $type -> ubyteArrayOf($elements) }"
+    return if (!headerContext.rawAbiMode) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+        "{ value: $type -> RustArray.of(PrimitiveLayouts.U8, $elements) }"
+    } else {
+        "{ value: $type -> ubyteArrayOf($elements) }"
+    }
 }
 
 internal data class StaticPrimitiveCallSpec(

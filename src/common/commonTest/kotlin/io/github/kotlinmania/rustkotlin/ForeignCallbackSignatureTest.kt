@@ -47,8 +47,8 @@ class ForeignCallbackSignatureTest {
     @Test
     fun theCallbackTypeAndTheBoundCFunctionTakeTheSameParameterTypes() {
         val text = renderSingleKotlinFile(source, header).text
-        assertContains(text, "public operator fun invoke(table: Table, key: ULongArray)", message = text)
-        assertContains(text, "fun tableInit(table: Table, key1: ULongArray) = makeExternTableInit(table, key1)", message = text)
+        assertContains(text, "public operator fun invoke(table: Table, key: SliceRef<ULong>)", message = text)
+        assertContains(text, "fun tableInit(table: Table, key1: SliceRef<ULong>) = makeExternTableInit(table, key1)", message = text)
         assertContains(text, "Table.new(::tableInit, key)", message = text)
         // The callback is called with the objects the function holds.
         assertContains(text, "init(r, key)", message = text)

@@ -67,7 +67,7 @@ class StartUpOrderTest {
     fun filesThatNeedEachOtherComputeTheirConstantsWhenTheyAreRead() {
         val table = constants("common/commonMain:table/Table.kt")
         assertContains(table, "public val WORDS: Usize by lazy {")
-        assertContains(table, "public val FIRST: ULongArray by lazy {")
+        assertContains(table, "public val FIRST: RustArray<ULong> by lazy {")
         assertContains(table, "public val LEN: Usize by lazy { BYTES * 2u.toUsize() }")
         val width = constants("common/commonMain:width/Width.kt")
         assertContains(width, "public val BYTES: Usize by lazy {")

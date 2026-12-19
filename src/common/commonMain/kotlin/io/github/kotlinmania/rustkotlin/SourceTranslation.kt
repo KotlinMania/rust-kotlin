@@ -1887,7 +1887,26 @@ private class KotlinFileImportSynthesizer(
             setOf("boxed", "vec", "rawvec", "slice", "string", "sync", "rc", "collections.vecdeque", "collections.btree.map", "collections.btree.set", "io.error")
 
         val TRACKED_CORE_EXT_METHODS =
-            setOf("clone", "len", "peekable", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
+            setOf(
+                "clone",
+                "len",
+                "peekable",
+                "asRef",
+                "asPtr",
+                "asMutPtr",
+                "chunksMut",
+                "splitFirstChunk",
+                "splitFirstChunkMut",
+                "chunks",
+                "chunksExact",
+                "chunksExactMut",
+                "splitAt",
+                "splitAtMut",
+                "copyFromSlice",
+                "cloneFromSlice",
+                "getUnchecked",
+                "getUncheckedMut",
+            )
 
         val KOTLIN_IMPLICIT_OPERATOR_NAMES =
             setOf(

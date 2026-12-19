@@ -769,7 +769,11 @@ public object StructLayoutComputer {
                     pointerWidthBits = ptrBytes * 8L,
                 )
             val layoutExpr =
-                if (primitiveFactory != null) {
+                if (!emitter.headerContext.rawAbiMode) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                    val rustArrayRef = qualOrImportMemSymbol("RustArray", "$coreNs.array", emitter)
+                    "$rustArrayRef.typeLayout(${elemSpec.layoutExpr}, $lenIntArg)"
+                } else if (primitiveFactory != null) {
                     val primitiveArrayLayoutsRef = qualOrImportMemSymbol("PrimitiveArrayLayouts", memPkg, emitter)
                     "$primitiveArrayLayoutsRef.$primitiveFactory($lenIntArg)"
                 } else {
@@ -1221,7 +1225,7 @@ public object StructLayoutComputer {
         }
     }
 
-    private fun extractStaticIntLiteral(expr: Expr): Long? {
+    internal fun extractStaticIntLiteral(expr: Expr): Long? {
         val unwrapped = unwrapExprParens(expr)
         val lit = (unwrapped as? Expr.Lit)?.lit as? Lit.Int ?: return null
         return lit.value.base10Digits().toLongOrNull()
@@ -1235,7 +1239,7 @@ public object StructLayoutComputer {
     ): String {
         val rawClean = ktFieldType.trim().removeSuffix("?").trim()
         val clean = (emitter?.expandValueAlias(rawClean) ?: rawClean).trim().removeSuffix("?").trim()
-        if (fieldLayoutExpr.contains("PrimitiveArrayLayouts.")) {
+        if (fieldLayoutExpr.contains("PrimitiveArrayLayouts.") || (fieldLayoutExpr.contains(".typeLayout(") && clean.startsWith("RustArray<"))) {
             return if (clean.startsWith("MutableList<")) "$rawReadExpr.toMutableList()" else rawReadExpr
         }
         PrimitiveArrayTypeCatalog.toArrayMethodName(clean)?.let { return "$rawReadExpr.$it()" }
@@ -1262,7 +1266,7 @@ public object StructLayoutComputer {
         ktFieldType: String,
         fieldLayoutExpr: String,
     ): String {
-        if (fieldLayoutExpr.contains("PrimitiveArrayLayouts.")) return rawValueExpr
+        if (fieldLayoutExpr.contains("PrimitiveArrayLayouts.") || fieldLayoutExpr.contains("RustArray.typeLayout(")) return rawValueExpr
         val clean = ktFieldType.trim()
         if (PrimitiveArrayTypeCatalog.isPrimitiveArrayType(clean)) return "$rawValueExpr.toList()"
         val innerList =

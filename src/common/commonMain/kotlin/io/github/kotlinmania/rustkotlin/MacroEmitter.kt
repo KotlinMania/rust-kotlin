@@ -766,7 +766,15 @@ private object IncludeFileMacroRule : BuiltinMacroCallRule("include_bytes", "inc
                 ?: error("${ctx.macroName}! expects a compile-time string path argument")
         if (evaluator.referencesUnresolvedBuildEnv) {
             return when (ctx.macroName) {
-                "include_bytes" -> "emptyList()"
+                "include_bytes" ->
+                    if (!ctx.emitter.headerContext.rawAbiMode) {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(ctx.emitter.headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "$coreNs.ptr.SliceRef")
+                        CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "$coreNs.mem.PrimitiveLayouts")
+                        "SliceRef.empty(PrimitiveLayouts.U8)"
+                    } else {
+                        "emptyList()"
+                    }
                 "include_str" -> "\"\""
                 else -> error("unsupported include macro: ${ctx.macroName}")
             }
@@ -780,7 +788,18 @@ private object IncludeFileMacroRule : BuiltinMacroCallRule("include_bytes", "inc
         val bytes = SystemFileSystem.readBytes(kmPath)
         return when (ctx.macroName) {
             "include_bytes" -> {
-                if (bytes.isEmpty()) {
+                if (!ctx.emitter.headerContext.rawAbiMode) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(ctx.emitter.headerContext)
+                    if (bytes.isEmpty()) {
+                        CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "$coreNs.ptr.SliceRef")
+                        CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "$coreNs.mem.PrimitiveLayouts")
+                        "SliceRef.empty(PrimitiveLayouts.U8)"
+                    } else {
+                        CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "$coreNs.array.RustArray")
+                        ctx.emitter.extraTypePathImports += "import kotlin.io.encoding.Base64"
+                        "RustArray.fromBytes(${renderChunkedBase64ByteArrayExpr(Base64.Default.encode(bytes), ctx.indent)})"
+                    }
+                } else if (bytes.isEmpty()) {
                     "emptyList()"
                 } else {
                     ctx.emitter.extraTypePathImports += "import kotlin.io.encoding.Base64"
@@ -1697,6 +1716,25 @@ internal open class RustLiteralKotlinEmitter(
             emitter.currentExpectedParseTargetType
                 ?: if (emitter.callArgumentNestingDepth == 0) emitter.currentEnclosingReturnRenderedType else null
         val cleanTarget = expectedTarget?.removeSuffix("?")?.trim()
+        if (!emitter.headerContext.rawAbiMode) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            val isAscii = bytes.all { it <= Byte.MAX_VALUE.toUByte() }
+            if (cleanTarget == "RustArray<UByte>") {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.array.RustArray")
+                return if (isAscii) {
+                    "RustArray.fromUtf8(${renderKotlinDoubleQuotedString(bytes.joinToString("") { it.toInt().toChar().toString() })})"
+                } else {
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.PrimitiveLayouts")
+                    "RustArray.of(PrimitiveLayouts.U8, ${bytes.joinToString(", ") { "${it}u.toUByte()" }})"
+                }
+            }
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.SliceRef")
+            return if (isAscii) {
+                "SliceRef.staticBytes(${renderKotlinDoubleQuotedString(bytes.joinToString("") { it.toInt().toChar().toString() })})"
+            } else {
+                "SliceRef.staticUBytes(${bytes.joinToString(", ") { "${it}u.toUByte()" }})"
+            }
+        }
         return if (bytes.any { it > Byte.MAX_VALUE.toUByte() }) {
             val ubyteArrayExpr = "ubyteArrayOf(${bytes.joinToString(", ") { "${it}u.toUByte()" }})"
             when (cleanTarget) {

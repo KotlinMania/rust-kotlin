@@ -158,8 +158,8 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(layoutPlainKt, "id.data1 == 0x11223344u")
         assertContains(layoutPlainKt, "id.data2 == 0x5566u.toUShort()")
         assertContains(layoutPlainKt, "id.data3 == 0x7788u.toUShort()")
-        assertContains(layoutPlainKt, "id.data4[0] == 0x99u.toUByte()")
-        assertContains(layoutPlainKt, "id.data4[7] == 0x00u.toUByte()")
+        assertContains(layoutPlainKt, "id.data4[0u.toUsize()] == 0x99u.toUByte()")
+        assertContains(layoutPlainKt, "id.data4[7u.toUsize()] == 0x00u.toUByte()")
 
         val layoutRawKt =
             renderSingleKotlinFile(
@@ -437,7 +437,7 @@ class SingleFileTranslationTypesAndLoweringTest {
             ).text
         assertContains(kt, "FieldSpec(\"len\", PrimitiveLayouts.USIZE.sizeBytes, PrimitiveLayouts.USIZE.alignBytes)")
         assertContains(kt, "(PrimitiveLayouts.USIZE).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"len\"))")
-        assertContains(kt, "(PrimitiveArrayLayouts.uByteArray(8)).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"name\"))")
+        assertContains(kt, "(RustArray.typeLayout(PrimitiveLayouts.U8, 8)).readNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"name\"))")
         assertContains(kt, ".writeNative(addr + TYPE_LAYOUT.structLayout.offsetOf(\"name\"), value.name)")
         assertContains(kt, "public val TYPE_LAYOUT: StructTypeLayout<SmallBuf> =")
         assertContains(kt, "StructLayout.compute(")
@@ -615,7 +615,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertFalse(loweredKt.contains("Result.failure"), loweredKt)
         assertContains(loweredKt, "public open fun extract(n: Usize): Usize")
         assertContains(loweredKt, "check(n == this.items.len())")
-        assertContains(loweredKt, "matches: MutableList<Boolean>")
+        assertContains(loweredKt, "matches: SliceMut<Boolean>")
         assertContains(loweredKt, "pat: String")
         assertContains(loweredKt, "mat.asBytes()")
         assertContains(loweredKt, ".indexOfFirst({ b -> b == needle }).takeIf { it >= 0 }")
@@ -705,7 +705,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kernelsKt, "public fun vecOpsVecAddFloat(")
         assertContains(kernelsKt, "public fun vecOpsVecDotFloat(")
         assertContains(kernelsKt, "public fun vecOpsVecReduceSumFloat(")
-        assertContains(kernelsKt, "for (i in 0 until minOf(lhs.size, rhs.size, res.size))")
+        assertContains(kernelsKt, "for (i in 0 until minOf(lhs.len.toInt(), rhs.len.toInt(), res.len.toInt()))")
         assertContains(kernelsKt, "res[i] = a + b")
     }
 
@@ -789,11 +789,11 @@ class SingleFileTranslationTypesAndLoweringTest {
                 ),
             ).text
         assertContains(kt, "public var d: F16,")
-        assertContains(kt, "public var qs: UByteArray,")
-        assertContains(kt, "public var mat: List<UByteArray>,")
+        assertContains(kt, "public var qs: RustArray<UByte> = qsCtorArg")
+        assertContains(kt, "public var mat: RustArray<RustArray<UByte>> = matCtorArg")
         assertContains(kt, "PrimitiveLayouts.F16_LAYOUT")
-        assertContains(kt, "PrimitiveArrayLayouts.uByteArray(4)")
-        assertContains(kt, "fixedListTypeLayout(")
+        assertContains(kt, "RustArray.typeLayout(PrimitiveLayouts.U8, 4)")
+        assertContains(kt, "RustArray.typeLayout(RustArray.typeLayout(PrimitiveLayouts.U8, 4), 2)")
         assertContains(kt, "public val TYPE_LAYOUT: StructTypeLayout<BlockQ40> =")
         assertContains(kt, "StructLayout.compute(")
         assertFalse(kt.contains("FixedArray<"), "Expected unboxed UByteArray instead of FixedArray in:\n$kt")
@@ -841,18 +841,18 @@ class SingleFileTranslationTypesAndLoweringTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(kt, "Pair<UByteArray, UByteArray>")
-        assertContains(kt, "ubyteArrayOf((rawBits shr 24).toUByte()")
+        assertContains(kt, "Pair<RustArray<UByte>, RustArray<UByte>>")
+        assertContains(kt, "RustArray.of(PrimitiveLayouts.U8, (rawBits shr 24).toUByte()")
         assertContains(kt, "y.toLeBytes()")
-        assertContains(kt, "U128.fromBeBytes(((buf).subList(14, 30)).toUByteArray())")
-        assertContains(kt, "(arr).sliceArray(0 until 2)")
+        assertContains(kt, "U128.fromBeBytes(RustArray.fromSliceCopy(buf[Range(start = 14u.toUsize(), end = 30u.toUsize())]))")
+        assertContains(kt, "arr[RangeTo(end = 2u.toUsize())]")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f32.f32FromLeBytes")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f64.f64FromBeBytes")
         assertContains(kt, "f32FromLeBytes(")
         assertContains(kt, "f64FromBeBytes(")
-        assertContains(kt, "val vendorId = UByteArray(12) { 0u.toUByte() }")
-        assertContains(kt, ".copyInto(vendorId, destinationOffset = 0)")
-        assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.size)")
+        assertContains(kt, "var vendorId = RustArray.zeroed(12, PrimitiveLayouts.U8)")
+        assertContains(kt, "vendorId.sliceMut(Range(start = 0u.toUsize(), end = 4u.toUsize())).copyFromSlice(")
+        assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.len.toInt())")
         assertFalse(kt.contains("FixedArray<"), "Expected unboxed UByteArray instead of FixedArray in:\n$kt")
     }
 
@@ -992,11 +992,11 @@ class SingleFileTranslationTypesAndLoweringTest {
             """.trimIndent()
         val kt = renderSingleKotlinFile(source).text
         assertContains(kt, "val result = Vec.new<Pair<RustAllocString, RustAllocString>>(NativeHandleTypeLayout<Pair<RustAllocString, RustAllocString>>())")
-        assertContains(kt, ".subList(1, (input).size)))?.let({")
+        assertContains(kt, "input[RangeFrom(start = 1u.toUsize())]")
         assertContains(kt, "return pos?.let({")
         assertContains(kt, "return Env.new(result)")
         assertFalse(kt.contains("return run {"), "Tail unsafe ending in return should not emit unreachable outer return:\n$kt")
-        assertFalse(kt.contains(".toVec()"), "Byte slice .to_vec() should lower to Vec.from(...):\n$kt")
+        assertContains(kt, ".toVec()")
         assertFalse(kt.contains(".flatten()"), "Option .flatten() should erase in Kotlin:\n$kt")
     }
 
@@ -1829,7 +1829,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(vxKt, "PrimitiveArrayLayouts.uByteArray(SIZEOF_LOCK.toIndex())")
+        assertContains(vxKt, "(RustArray.typeLayout(PrimitiveLayouts.U8, SIZEOF_LOCK.toIndex()))")
         assert(!vxKt.contains("PrimitiveArrayLayouts.uByteArray((SIZEOF_LOCK).toInt())")) { "Unexpected redundant .toInt() on SIZEOF_LOCK:\n$vxKt" }
         assert(!vxKt.contains("Nfsstat.NfserrWflush.value.toInt()")) { "Unexpected redundant .value.toInt():\n$vxKt" }
         assert(!vxKt.contains("cmsgAlign(n).toInt()")) { "Unexpected redundant cmsgAlign(n).toInt():\n$vxKt" }

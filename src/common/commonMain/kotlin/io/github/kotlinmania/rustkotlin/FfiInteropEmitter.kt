@@ -2204,6 +2204,7 @@ internal class FfiInteropCollector(
                 add("MutRef" to "$coreNs.ptr")
                 add("SliceRef" to "$coreNs.ptr")
                 add("SliceMut" to "$coreNs.ptr")
+                add("RustArray" to "$coreNs.array")
                 add("RustMutableReference" to "$coreNs.mem")
                 // A generic struct's layout is built from its arguments' layouts: `BitLength.typeLayout<CInt>(PrimitiveLayouts.I32)`.
                 add("PrimitiveLayouts" to "$coreNs.mem")
@@ -2330,7 +2331,12 @@ internal class FfiInteropCollector(
             }
         }
         val simpleKt = ktType.substringAfterLast('.')
-        if (simpleKt.startsWith("MutRef") || simpleKt.startsWith("Ref<") || simpleKt.startsWith("SliceRef") || simpleKt.startsWith("SliceMut")) {
+        if (simpleKt.startsWith("MutRef") ||
+            simpleKt.startsWith("Ref<") ||
+            simpleKt.startsWith("SliceRef") ||
+            simpleKt.startsWith("SliceMut") ||
+            simpleKt.startsWith("RustArray")
+        ) {
             return "${param.kotlinName}.rawAddress"
         }
         if (simpleKt.startsWith("RustMutableReference")) {
@@ -2453,6 +2459,7 @@ internal class FfiInteropCollector(
                             simpleType == "MutPtr" || simpleType.startsWith("MutPtr<") ||
                             simpleType.startsWith("MutRef") || simpleType.startsWith("Ref<") ||
                             simpleType.startsWith("SliceRef") || simpleType.startsWith("SliceMut") ||
+                            simpleType.startsWith("RustArray") ||
                             simpleType.startsWith("RustMutableReference") ||
                             renderedKotlinType.endsWith("?") -> CAbiBridgeKind.OPAQUE_PTR
                         simpleType.startsWith("Cfn") ||

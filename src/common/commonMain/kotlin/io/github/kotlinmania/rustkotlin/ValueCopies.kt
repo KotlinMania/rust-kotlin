@@ -39,11 +39,18 @@ internal fun KotlinJ2KEmitter.copyReadValue(
             is Expr.Unary -> place.op is UnOp.Deref
             else -> false
         }
-    if (!isPlace || rendered.endsWith(".copyOf()") || rendered.endsWith(".clone()")) return rendered
+    if (!isPlace || rendered.endsWith(".copyOf()") || rendered.endsWith(".copy()") || rendered.endsWith(".clone()")) return rendered
     if (place !is Expr.Unary && !readsValue(place, selfTypeName)) return rendered
     val type = inferExprRenderedType(place, selfTypeName)?.trim() ?: return rendered
+    val head = type.headKotlinTypePath().simpleKotlinTypeName()
     val atom = if (isAtomicPostfixReceiver(place, rendered)) rendered else "($rendered)"
     return when {
+        head == "RustArray" -> "$atom.copy()"
+        place is Expr.Unary && head in setOf("SliceRef", "SliceMut") && isArrayPlace(place) -> {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+            "RustArray.fromSliceCopy($atom)"
+        }
         type in PRIMITIVE_ARRAY_TYPES -> "$atom.copyOf()"
         isWritten && place is Expr.Unary && type.startsWith("List<") && isArrayPlace(place) -> "$atom.toMutableList()"
         isClonedCopyType(type) -> {
@@ -77,6 +84,7 @@ internal fun KotlinJ2KEmitter.copyBoundValue(
     val type = given.firstOrNull { readsValue(it, selfTypeName) }?.let { inferExprRenderedType(it, selfTypeName)?.trim() }
     return when {
         !isShared || type == null -> rendered
+        type.headKotlinTypePath().simpleKotlinTypeName() == "RustArray" -> "($rendered).copy()"
         type in PRIMITIVE_ARRAY_TYPES -> "($rendered).copyOf()"
         isClonedCopyType(type) -> {
             memberResolvedCloneCallCount++
@@ -167,6 +175,7 @@ internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String,
     // In a class that a function declares, a bare name is the function's own variable before it is the field.
     if (!name.startsWith("this.") && scopeBuilder.resolveLocalKotlinName(name) != null) return cloneFieldText("this.$name", renderedType, declared)
     return when {
+        type.headKotlinTypePath().simpleKotlinTypeName() == "RustArray" -> "$name.copy()"
         type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
         type.startsWith("MutableList<") -> "$name.toMutableList()"
         isClonedOnItsOwn(type, declared) -> {
@@ -226,6 +235,7 @@ internal fun KotlinJ2KEmitter.enumCloneText(item: Item.Enum, typeName: String, i
 internal fun KotlinJ2KEmitter.copyRepeatedValue(value: Expr, name: String): String {
     val type = inferExprRenderedType(value, null)?.trim() ?: return name
     return when {
+        type.headKotlinTypePath().simpleKotlinTypeName() == "RustArray" -> "$name.copy()"
         type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
         isClonedCopyType(type) -> {
             memberResolvedCloneCallCount++
@@ -242,7 +252,11 @@ internal fun KotlinJ2KEmitter.isWrittenArrayParameter(arg: FnArg.Typed): Boolean
 
 internal fun KotlinJ2KEmitter.arrayParameterCopy(arg: FnArg.Typed, name: String): String {
     val type = declaredValueArray(arg.patType.ty)?.let { renderType(it, null).trim() }
-    return if (type in PRIMITIVE_ARRAY_TYPES) "$name.copyOf()" else "$name.toMutableList()"
+    return when {
+        type?.headKotlinTypePath()?.simpleKotlinTypeName() == "RustArray" -> "$name.copy()"
+        type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
+        else -> "$name.toMutableList()"
+    }
 }
 
 internal fun KotlinJ2KEmitter.writtenArrayParameterShadow(arg: FnArg.Typed, rawName: String, indent: String): String {
@@ -272,8 +286,13 @@ internal fun KotlinJ2KEmitter.renderArrayWrite(reference: Expr, value: Expr, ind
     if (place.path.lastCleanIdent() in activeGuardBindingSubstitutions) return null
     val type = inferExprRenderedType(place, selfTypeName)?.trim() ?: return null
     if (isOwnedBuffer(type)) return "$local.cloneFrom(${renderExpr(value, indent, selfTypeName)})"
+    val head = type.headKotlinTypePath().simpleKotlinTypeName()
+    val isNativeArrayOrSlice = head in setOf("RustArray", "SliceMut")
     // Only a reference is dereferenced, so the name of an array here is always the caller's array.
-    val isArray = type in PRIMITIVE_ARRAY_TYPES || (type.startsWith("MutableList<") && sourceInitializerType(place)?.let(::declaredArray) != null)
+    val isArray =
+        isNativeArrayOrSlice ||
+            type in PRIMITIVE_ARRAY_TYPES ||
+            (type.startsWith("MutableList<") && sourceInitializerType(place)?.let(::declaredArray) != null)
     if (!isArray) return null
     val previousTarget = currentExpectedParseTargetType
     currentExpectedParseTargetType = type
@@ -283,6 +302,7 @@ internal fun KotlinJ2KEmitter.renderArrayWrite(reference: Expr, value: Expr, ind
         } finally {
             currentExpectedParseTargetType = previousTarget
         }
+    if (isNativeArrayOrSlice) return "$local.cloneFromSlice(${rendered.removeSuffix(".copy()")})"
     if (type in PRIMITIVE_ARRAY_TYPES) return "(${rendered.removeSuffix(".copyOf()")}).copyInto($local)"
     return "run {\n$indent    val newValue = $rendered\n$indent    for (i in newValue.indices) $local[i] = newValue[i]\n$indent}"
 }
@@ -332,6 +352,11 @@ internal fun KotlinJ2KEmitter.asMutableListValue(initializer: Expr, rendered: St
 internal fun renderArrayIntoItself(rendered: String, type: String?, targetType: String?): String? {
     val source = type?.trim() ?: return null
     val target = targetType?.trim() ?: return null
+    val sourceHead = source.headKotlinTypePath().simpleKotlinTypeName()
+    val targetHead = target.headKotlinTypePath().simpleKotlinTypeName()
+    if (sourceHead == "RustArray" && targetHead in setOf("RustArray", "SliceRef", "SliceMut")) return rendered
+    if (sourceHead == "SliceMut" && targetHead in setOf("SliceRef", "SliceMut")) return rendered
+    if (sourceHead == "SliceRef" && targetHead == "SliceRef") return rendered
     val element = PrimitiveArrayTypeCatalog.elemType(target, "Float")
     return when {
         element != null && source == target -> rendered

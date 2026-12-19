@@ -110,7 +110,7 @@ class CrateWideNamesTest {
                     }
                     """,
             ).values.joinToString("\n")
-        assertContains(kt, "for (subIdx0 in r.limbs.indices) r.limbs[subIdx0] = PrimitiveLayouts.U64.readNative(")
+        assertContains(kt, "p256Sqr(r.limbs.asMutPtr(), a.limbs.asPtr())")
     }
 
     private companion object {

@@ -102,9 +102,9 @@ class SettledTypesTest {
         assertContains(bigint, "Elem<M, RR>(")
         assertContains(bigint, "amm(fromStorageM(this))")
         val modulus = modules("common/commonMain:bigint/modulus/Modulus.kt")
-        assertContains(modulus, "BoxedLimbs.zero<L>(l.limbs().size.toUsize())")
+        assertContains(modulus, "BoxedLimbs.zero<L>(l.limbs().len())")
         assertContains(modulus, "Elem<L, Unencoded>(limbs = limbs, encoding = PhantomData())")
-        assertContains(modulus, "public open fun allocZero(): BoxedLimbs<M> = BoxedLimbs.zero<M>(this.limbs.size.toUsize())")
+        assertContains(modulus, "public open fun allocZero(): BoxedLimbs<M> = BoxedLimbs.zero<M>(this.limbs.len())")
     }
 
     @Test
@@ -124,10 +124,10 @@ class SettledTypesTest {
 
     @Test
     fun anAliasOfASliceOrABoxIsWrittenInPlace() {
-        assertContains(types("common/commonMain:bigint/Bigint.kt"), "out[out.size.toUsize() - 1u] = out[out.size.toUsize() - 1u] and")
+        assertContains(types("common/commonMain:bigint/Bigint.kt"), "out[out.len() - 1u] = out[out.len() - 1u] and")
         val modules = modules("common/commonMain:bigint/boxed/Boxed.kt")
-        assertContains(modules, "public var limbs: MutableList<Limb>,")
-        assertContains(modules, "BoxedLimbs<M>(limbs = MutableList(len.toIndex()) { 0uL }, m = PhantomData())")
+        assertContains(modules, "public var limbs: SliceMut<Limb> = limbsCtorArg")
+        assertContains(modules, "BoxedLimbs<M>(limbs = RustArray.zeroed(len.toIndex(), NativeHandleTypeLayout<Limb>()).also { it.disarmCleaner() }, m = PhantomData())")
         assertContains(modules("common/commonMain:bigint/priv/Private.kt"), "PrivateExponent(limbs = dP.intoLimbs())")
     }
 
@@ -150,7 +150,7 @@ class SettledTypesTest {
 
     @Test
     fun aDefaultThatIsAnEarlierParameterIsWhatThatParameterIs() {
-        assertContains(modules("common/commonMain:rsa/keypair/Keypair.kt"), "structArg0: KeyPairComponents<List<UByte>, List<UByte>>, f: UInt")
+        assertContains(modules("common/commonMain:rsa/keypair/Keypair.kt"), "structArg0: KeyPairComponents<SliceRef<UByte>, SliceRef<UByte>>, f: UInt")
     }
 
     @Test
@@ -178,8 +178,8 @@ class SettledTypesTest {
     @Test
     fun anArrayGivenAsASliceIsAListInATuple() {
         val bigint = modules("common/commonMain:bigint/Bigint.kt")
-        assertContains(bigint, "val one = ULongArray(MAX_LIMBS.toIndex()) { 0uL }")
-        assertContains(bigint, "AliasingSlices3OfTuple2(Pair(AliasingSlices2OfMutSlice(inOut.derefMut()), one1.asList()))")
+        assertContains(bigint, "val one = RustArray.zeroed(MAX_LIMBS.toIndex(), PrimitiveLayouts.U64)")
+        assertContains(bigint, "AliasingSlices3OfTuple2(Pair(AliasingSlices2OfMutSlice(inOut.derefMut()), one1))")
     }
 
     @Test

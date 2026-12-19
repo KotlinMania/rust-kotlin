@@ -25,10 +25,10 @@ class TraitOnForeignIntegersTest {
     @Test
     fun eachFunctionIsWrittenForEachOfTheTypes() {
         val kt = inPackage("sha")
-        assertContains(kt, "fun blockWrappingU32(upperH: MutableList<Wrapping<UInt>>, m: List<Wrapping<UInt>>): MutableList<Wrapping<UInt>>")
-        assertContains(kt, "fun blockWrappingU64(upperH: MutableList<Wrapping<ULong>>, m: List<Wrapping<ULong>>): MutableList<Wrapping<ULong>>")
+        assertContains(kt, "fun blockWrappingU32(upperH: RustArray<Wrapping<UInt>>, m: SliceRef<Wrapping<UInt>>): RustArray<Wrapping<UInt>>")
+        assertContains(kt, "fun blockWrappingU64(upperH: RustArray<Wrapping<ULong>>, m: SliceRef<Wrapping<ULong>>): RustArray<Wrapping<ULong>>")
         assertContains(kt, "val SHA2_BIG_SIGMA_0_WRAPPING_U32: UInt = 2u")
-        assertContains(kt, "mutableListOf(Wrapping(0x428a2f98d728ae22uL), Wrapping(0x7137449123ef65cduL))")
+        assertContains(kt, "RustArray.of(TransparentTypeLayout(PrimitiveLayouts.U64, { Wrapping(it) }, { it.value }), Wrapping(0x428a2f98d728ae22uL), Wrapping(0x7137449123ef65cduL))")
         assertContains(kt, "fun sha2RotrWrappingU32(value: Wrapping<UInt>, count: UInt): Wrapping<UInt> = Wrapping(value.value.rotateRight(count))")
         assertFalse("interface Sha2" in kt, kt)
     }
@@ -40,15 +40,15 @@ class TraitOnForeignIntegersTest {
         assertContains(kt, "fun sigma0WrappingU32(x: Wrapping<UInt>): Wrapping<UInt> = sha2RotrWrappingU32(x, SHA2_SMALL_SIGMA_0_WRAPPING_U32)")
         assertContains(kt, "w1[i] = upperSigma0WrappingU32(mt)")
         assertContains(kt, "val t1 = Wrapping((h.value + sigma0WrappingU32(wt).value) + kt.value)")
-        assertContains(kt, "upperH1[1] = Wrapping(upperH1[1].value + h.value)")
+        assertContains(kt, "upperH1[1u.toUsize()] = Wrapping(upperH1[1u.toUsize()].value + h.value)")
     }
 
     @Test
     fun anotherFileCallsTheCopyOfItsOwnType() {
         val kt = inPackage("rounds")
         assertContains(kt, "import $NAMESPACE.sha.blockWrappingU32")
-        assertContains(kt, "val newValue = blockWrappingU32(state1, m)")
-        assertContains(kt, "for (i in newValue.indices) state1[i] = newValue[i]")
+        assertContains(kt, "state1.cloneFromSlice(blockWrappingU32(state1, m))")
+        assertFalse("for (i in newValue.indices)" in kt, kt)
     }
 
     @Test
@@ -65,7 +65,7 @@ class TraitOnForeignIntegersTest {
     fun aCallThatAMacroWroteCallsTheCopyOfItsOwnTypeToo() {
         val kt = inPackage("chosen")
         assertContains(kt, "import $NAMESPACE.sha.blockWrappingU32")
-        assertContains(kt, "val newValue = blockWrappingU32(state1, m)")
+        assertContains(kt, "state1.cloneFromSlice(blockWrappingU32(state1, m))")
     }
 
     private companion object {

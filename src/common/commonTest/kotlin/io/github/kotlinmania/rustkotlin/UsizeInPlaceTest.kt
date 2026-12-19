@@ -11,8 +11,6 @@ class UsizeInPlaceTest {
     @Test
     fun anAliasOfAnArrayIsIndexedAsAnArray() {
         assertContains(text, "x1[a1] = x1[a1].wrappingAdd(x1[b1])")
-        assertContains(text, "import io.github.kotlinmania.rustlang.core.slice.get\n")
-        assertContains(text, "import io.github.kotlinmania.rustlang.core.slice.set\n")
     }
 
     @Test
@@ -24,9 +22,9 @@ class UsizeInPlaceTest {
 
     @Test
     fun anArrayFromAFunctionCountsInUsize() {
-        assertContains(text, "ULongArray(4) { at ->\nval i = at.toUsize()\n square(i + 1u)  }")
-        assertContains(text, "ULongArray(4) { at -> square(at.toUsize()) }")
-        assertContains(text, "UByteArray(3) { 7u.toUByte() }")
+        assertContains(text, "RustArray.allocate(4, PrimitiveLayouts.U64) { at ->\nval i = at.toUsize()\n square(i + 1u)  }")
+        assertContains(text, "RustArray.allocate(4, PrimitiveLayouts.U64) { at -> square(at.toUsize()) }")
+        assertContains(text, "RustArray.allocate(3, PrimitiveLayouts.U8) { 7u.toUByte() }")
     }
 
     @Test
@@ -46,7 +44,7 @@ class UsizeInPlaceTest {
     fun aRangeWrittenAsAStructHasTheTypeOfItsField() {
         val constants = renderSingleKotlinFile(STATICS).text
         assertContains(constants, "held = Range(start = 2u.toUsize(), end = 5u.toUsize())")
-        assertContains(constants, "of.held.clone().let { it.start.toIndex() until it.end.toIndex() }")
+        assertContains(constants, "return of.bytes[of.held.clone()]")
     }
 
     @Test
@@ -62,7 +60,7 @@ class UsizeInPlaceTest {
 
     @Test
     fun aNumberInATupleIsOfTheTypeBesideIt() {
-        assertContains(text, "Pair(at, rest.size.toUsize()) == Pair(len, 0u.toUsize())")
+        assertContains(text, "Pair(at, rest.len()) == Pair(len, 0u.toUsize())")
     }
 
     @Test
@@ -72,8 +70,7 @@ class UsizeInPlaceTest {
 
     @Test
     fun aVecIsCopiedIntoAtAUsize() {
-        assertContains(text, "check(copyStart0 in 0..copyLen0 && srcTmp0.size == copyLen0 - copyStart0)")
-        assertContains(text, "made[((copyStart0) + idxTmp0).toUsize()] = srcTmp0[idxTmp0]")
+        assertContains(text, "made.asSliceMut().sliceMut(RangeFrom(start = n)).copyFromSlice(RustArray.of(PrimitiveLayouts.U8, 1u.toUByte(), 2u.toUByte()))")
     }
 
     @Test
@@ -88,7 +85,7 @@ class UsizeInPlaceTest {
 
     @Test
     fun anArrayWrittenAsAListIsGivenOnAsOne() {
-        assertContains(text, "val block = listOf(1u.toUByte(), 2u.toUByte())\n    return head(block)")
+        assertContains(text, "val block = RustArray.of(PrimitiveLayouts.U8, 1u.toUByte(), 2u.toUByte())\n    return head(block)")
     }
 
     private companion object {

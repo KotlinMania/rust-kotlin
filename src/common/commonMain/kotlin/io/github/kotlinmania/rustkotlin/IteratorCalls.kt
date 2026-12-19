@@ -133,7 +133,7 @@ private fun KotlinJ2KEmitter.isKotlinIterated(receiver: Expr, selfTypeName: Stri
     return call.method.cleanIdent() in ADAPTERS && expressionTypes?.itemOf(call.receiver) == null
 }
 
-private val KOTLIN_ITERATED = setOf("List", "MutableList", "ArrayList", "ArrayDeque", "Array", "Iterable", "Collection", "Sequence", "Set", "MutableSet")
+private val KOTLIN_ITERATED = setOf("List", "MutableList", "ArrayList", "ArrayDeque", "Array", "Iterable", "Collection", "Sequence", "Set", "MutableSet", "SliceRef", "SliceMut", "RustArray")
 
 private val ADAPTERS = setOf("iter", "iter_mut", "into_iter", "copied", "cloned", "filter", "map", "filter_map", "flat_map", "zip", "take_while", "skip_while", "chars", "bytes")
 
@@ -172,6 +172,7 @@ private fun KotlinJ2KEmitter.mappedArrayType(expr: Expr.MethodCall): String? {
 
 /** [function], which gives arrays of integers, for a parameter whose function gives lists, or null where it is not one. */
 internal fun KotlinJ2KEmitter.renderFunctionGivingLists(function: Expr, indent: String, selfTypeName: String?): String? {
+    if (!headerContext.rawAbiMode) return null
     if (function !is Expr.Path || expressionTypes?.givesArrayForList(function) != true) return null
     val rendered = renderExpr(function, indent, selfTypeName)
     return if (rendered.startsWith("{")) "${rendered.removeSuffix("}").trimEnd()}.asList() }" else "{ ${rendered.removePrefix("::")}(it).asList() }"

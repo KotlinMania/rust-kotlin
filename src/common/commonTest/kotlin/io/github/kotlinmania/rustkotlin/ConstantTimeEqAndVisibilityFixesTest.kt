@@ -48,9 +48,9 @@ class ConstantTimeEqAndVisibilityFixesTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rust).text
-        assertContains(kt, "internal fun helperNe(a: List<UByte>, b: List<UByte>): UByte")
+        assertContains(kt, "internal fun helperNe(a: SliceRef<UByte>, b: SliceRef<UByte>): UByte")
         assertFalse(kt.contains("public fun helperNe("), "Private Rust fn must not emit public fun:\n$kt")
-        assertContains(kt, "public fun constantTimeEq(a: List<UByte>, b: List<UByte>): Boolean")
+        assertContains(kt, "public fun constantTimeEq(a: SliceRef<UByte>, b: SliceRef<UByte>): Boolean")
         assertContains(kt, "@kotlin.test.Test\n    public fun smokeCheck()")
     }
 
@@ -136,10 +136,10 @@ class ConstantTimeEqAndVisibilityFixesTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rust).text
-        assertContains(kt, "check(constantTimeEq16(UByteArray(16) { 3u.toUByte() }, UByteArray(16) { 3u.toUByte() }))")
+        assertContains(kt, "check(constantTimeEq16(RustArray.filled(16, 3u.toUByte(), PrimitiveLayouts.U8), RustArray.filled(16, 3u.toUByte(), PrimitiveLayouts.U8)))")
         assertFalse(kt.contains("ExperimentalUnsignedTypes.cls"), "Must never mangle ::class to .cls:\n$kt")
         assertFalse(kt.contains("doctestEntry"), "Doctest wrapper must unwrap cleanly even with @file:OptIn:\n$kt")
-        assertContains(kt, "@file:OptIn(ExperimentalUnsignedTypes::class)")
+        assertFalse(kt.contains("@file:OptIn(ExperimentalUnsignedTypes::class)"))
     }
 
     @Test

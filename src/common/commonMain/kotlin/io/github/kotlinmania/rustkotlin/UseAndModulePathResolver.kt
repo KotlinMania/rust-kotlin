@@ -2825,7 +2825,9 @@ private class KotlinImportPathResolver(
         val sub = mapped[1]
         return when {
             sub == "mem" && leaf == "MaybeUninit" -> "$coreNs.mem.maybeuninit.MaybeUninit"
+            sub == "mem" && leaf == "ManuallyDrop" -> "$coreNs.mem.manuallydrop.ManuallyDrop"
             sub == "mem" && leaf == "drop" -> "$coreNs.mem.drop"
+            sub == "num" && leaf == "Wrapping" -> "$coreNs.num.wrapping.Wrapping"
             sub == "cell" && leaf == "OnceCell" -> "$coreNs.cell.once.OnceCell"
             sub == "cell" && leaf in STDLIB_CELL_TYPES -> "$coreNs.cell.$leaf"
             sub == "vec" && leaf == "Vec" -> "$allocNs.vec.Vec"

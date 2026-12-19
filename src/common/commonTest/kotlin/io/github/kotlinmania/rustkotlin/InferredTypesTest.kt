@@ -57,22 +57,22 @@ class InferredTypesTest {
     fun aMethodOfArraysOfSeveralLengthsIsAFunctionForEach() {
         val file = translate("split", "lib.rs" to "pub mod split;\npub mod tag;", "split.rs" to SPLIT, "tag.rs" to TAG)
         val tag = file("common/commonMain:tag/Tag.kt")
-        assertContains(tag, "public fun key(value: UByteArray): Key = Key(words = arraySplitMapU8x16ToU32x4(value, ")
+        assertContains(tag, "public fun key(value: RustArray<UByte>): Key = Key(words = arraySplitMapU8x16ToU32x4(value, ")
         assertContains(tag, "val (n0, n1, n2) = arraySplitMapU8x12ToU32x3(nonce.asRef(), ")
-        assertContains(tag, "val unswapped: ULongArray = arraySplitMapU8x16ToU64x2(xi, ")
+        assertContains(tag, "val unswapped: RustArray<ULong> = arraySplitMapU8x16ToU64x2(xi, ")
         val split = file("common/commonMain:split/Split.kt")
-        assertContains(split, "fun arraySplitMapU8x16ToU32x4(array: UByteArray, f: (UByteArray) -> UInt): UIntArray")
+        assertContains(split, "fun arraySplitMapU8x16ToU32x4(array: RustArray<UByte>, f: (RustArray<UByte>) -> UInt): RustArray<UInt>")
     }
 
     @Test
     fun aConversionGoesToTheTypeItsResultIsUsedAs() {
         val tag = translate("into", "lib.rs" to "pub mod split;\npub mod tag;", "split.rs" to SPLIT, "tag.rs" to TAG)("common/commonMain:tag/Tag.kt")
-        assertContains(tag, "public fun sealed(raw: UByteArray): Usize = finish(Tag.from(raw))")
+        assertContains(tag, "public fun sealed(raw: RustArray<UByte>): Usize = finish(Tag.from(raw))")
         assertContains(tag, "val tag = when (val tryResult = Tag.tryFrom(data))")
         val over = translate("over", "lib.rs" to "pub mod over;\npub mod uses;", "over.rs" to OVER, "uses.rs" to USES)
         val declared = over("common/commonMain:over/Over.kt")
-        assertContains(declared, "public fun within(data: MutableList<UByte>): Usize = encrypt(Overlapping.from(data))")
-        assertContains(declared, "public fun one(a: UByteArray): Usize = update(AsChunks.from((a).asList()))")
+        assertContains(declared, "public fun within(data: SliceMut<UByte>): Usize = encrypt(Overlapping.from(data))")
+        assertContains(declared, "public fun one(a: RustArray<UByte>): Usize = update((a).into())")
         val uses = over("common/commonMain:uses/Uses.kt")
         assertContains(uses, "import io.github.kotlinmania.demo.over.from\n")
         assertContains(uses, "public fun near(len: BlockLen): Usize = Usize.from(len)")
@@ -83,17 +83,17 @@ class InferredTypesTest {
         val numbers = translate("numbers", "lib.rs" to "pub mod numbers;", "numbers.rs" to NUMBERS)("common/commonMain:numbers/Numbers.kt")
         assertContains(numbers, "tail.fill(0u.toUByte())")
         assertContains(numbers, "bytes.fold(0u.toUByte(), { acc, b -> acc or b }) == 0u.toUByte()")
-        assertContains(numbers, "val key1 = run { val slice = key; check(slice.size == 32); slice.toUByteArray() }")
-        assertContains(numbers, "val a = UIntArray(4) { 0u }")
+        assertContains(numbers, "val key1 = run { val slice = key; check(slice.len.toInt() == 32); slice }")
+        assertContains(numbers, "val a = RustArray.zeroed(4, PrimitiveLayouts.U32)")
     }
 
     @Test
     fun aTypeThatOnlyTheResultTellsIsWritten() {
         val curve = translate("result", "lib.rs" to "pub mod mont;\npub mod curve;", "mont.rs" to MONT, "curve.rs" to CURVE)("common/commonMain:curve/Curve.kt")
-        assertContains(curve, "generate<UByteArray>(n, { constructableZeroUByteArray32() })")
+        assertContains(curve, "generate<RustArray<UByte>>(n, { constructableZeroUByteArray32() })")
         assertContains(curve, "val zz: Elem<R> = q.elemProduct(z, z)\n    val plain: Elem<Unencoded> = run {")
         assertContains(curve, "val tmp = Elem.zero<R>()")
-        assertContains(curve, "val bytes = UByteArray(32) { 0u.toUByte() }")
+        assertContains(curve, "val bytes = RustArray.zeroed(32, PrimitiveLayouts.U8)")
     }
 }
 

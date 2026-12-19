@@ -33,8 +33,8 @@ class IntegerConversionLoweringTest {
                 """,
             )
         assertContains(kt, "Wrapping((x.value xor y.value) xor z.value)")
-        assertContains(kt, "h[0] = Wrapping(h[0].value + a.value)")
-        assertContains(kt, "h[1] = Wrapping((h[0].value and a.value) + a.value.inv())")
+        assertContains(kt, "h[0u.toUsize()] = Wrapping(h[0u.toUsize()].value + a.value)")
+        assertContains(kt, "h[1u.toUsize()] = Wrapping((h[0u.toUsize()].value and a.value) + a.value.inv())")
         assertContains(kt, "Wrapping((((x.value.toUInt() + x.value.toUInt()).toUByte()).toUInt() shl (n.toInt() and 7)).toUByte())")
         assertContains(kt, "= x.value < n")
     }
@@ -68,7 +68,7 @@ class IntegerConversionLoweringTest {
                 pub fn remaining(iterations: NonZeroU32) -> u32 { iterations.into() }
                 """,
             )
-        assertContains(kt, "value: ULong -> ubyteArrayOf((value shr 56).toUByte()")
+        assertContains(kt, "value: ULong -> RustArray.of(PrimitiveLayouts.U8, (value shr 56).toUByte()")
         assertContains(kt, "fun remaining(iterations: NonZeroU32): UInt = iterations.get()")
     }
 

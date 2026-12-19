@@ -4814,6 +4814,24 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                             if (singleSrcTy == mappedKt) {
                                 val resName = sourceResultName()
                                 "{ wArg0 -> $resName.Ok<$mappedKt, kotlin.Nothing>(wArg0) }"
+                            } else if (!headerContext.rawAbiMode &&
+                                expandedTarget.startsWith("RustArray<") &&
+                                singleSrcTy?.asKotlinRenderedType()?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
+                            ) {
+                                val resName = sourceResultName()
+                                val arraySyn = targetArgSyn?.let(::unwrapSynType)?.takeIf { it is SynType.Array } ?: aliasTarget(mappedKt)?.let(::unwrapSynType)
+                                val lenExpr = (arraySyn as? SynType.Array)?.len
+                                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+                                if (lenExpr != null) {
+                                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.Usize")
+                                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.toUsize")
+                                    val errTy = bindOrQualifyResolvedCrossSymbol("$coreNs.array.TryFromSliceError")
+                                    val lenKt = renderTypedNumericInitializer(lenExpr, NumericKind.USIZE, "", selfTypeName)
+                                    "{ wArg0 -> if (wArg0.len == $lenKt) $resName.Ok<$mappedKt, $errTy>(RustArray.fromSliceCopy(wArg0)) else $resName.Err<$mappedKt, $errTy>($errTy(Unit)) }"
+                                } else {
+                                    "{ wArg0 -> $resName.Ok<$mappedKt, kotlin.Nothing>(RustArray.fromSliceCopy(wArg0)) }"
+                                }
                             } else if (expandedTarget == "UByteArray" && singleSrcTy in setOf("List<UByte>", "MutableList<UByte>")) {
                                 val resName = sourceResultName()
                                 val arraySyn = targetArgSyn?.let(::unwrapSynType)?.takeIf { it is SynType.Array } ?: aliasTarget(mappedKt)?.let(::unwrapSynType)

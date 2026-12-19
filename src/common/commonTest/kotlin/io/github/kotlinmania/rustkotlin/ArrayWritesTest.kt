@@ -28,12 +28,8 @@ class ArrayWritesTest {
                 }
                 """,
             )
-        assertContains(kt, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocMutPtr(r.limbs); val subSlice1 = callFrame.allocPtr(a.limbs); try { f(subSlice0, subSlice1) } finally {")
-        assertContains(
-            kt,
-            "for (subIdx0 in r.limbs.indices) r.limbs[subIdx0] = " +
-                "PrimitiveLayouts.U64.readNative(subSlice0.rawAddress + subIdx0 * PrimitiveLayouts.U64.strideBytes)",
-        )
+        assertContains(kt, "f(r.limbs.asMutPtr(), a.limbs.asPtr())")
+        assertContains(kt, "val r = Elem(limbs = RustArray.zeroed(6, PrimitiveLayouts.U64))")
     }
 
     @Test
@@ -50,12 +46,12 @@ class ArrayWritesTest {
                 pub fn by_value(mut h: [u64; 4]) -> [u64; 4] { h[0] += 1; h }
                 """,
             )
-        assertContains(kt, "fun clone(): Elem = Elem(limbs.copyOf())")
+        assertContains(kt, "public open fun clone(): Elem = Elem(limbs.copy())")
         assertContains(kt, "val acc = d[i].clone()")
-        assertContains(kt, "val x = input.copyOf()")
-        assertContains(kt, "MutableList(3) { repeatElem0.clone() }")
-        assertContains(kt, "d[0] = a.clone()")
-        assertContains(kt, "val h1 = h.copyOf()")
+        assertContains(kt, "val x = RustArray.fromSliceCopy(input)")
+        assertContains(kt, "RustArray.allocate(3, Elem.typeLayout()) { repeatElem0.clone() }")
+        assertContains(kt, "d[0u.toUsize()] = a.clone()")
+        assertContains(kt, "val h1 = h.copy()")
     }
 
     @Test
@@ -77,9 +73,10 @@ class ArrayWritesTest {
                 }
                 """,
             )
-        assertContains(kt, "override fun set(index: Int, element: ULong): ULong = array[index].also { array[index] = element }")
-        assertContains(kt, "}.subList(2, n.toIndex())\n    parse(bytes, part)\n    part[1] = 7uL\n    return n\n")
-        assertContains(kt, "}.subList(0, 3)\n    parse(bytes, part)\n    return part[0]\n")
+        assertContains(kt, "val part = limbs.sliceMut(Range(start = 2u.toUsize(), end = n))")
+        assertContains(kt, "parse(bytes, part)\n    part[1u.toUsize()] = 7uL\n    return n")
+        assertContains(kt, "val part = limbs.sliceMut(RangeTo(end = 3u.toUsize()))")
+        assertContains(kt, "parse(bytes, part)\n    return part[0u.toUsize()]")
     }
 
     @Test
@@ -94,8 +91,8 @@ class ArrayWritesTest {
                 pub fn leak(a: &Elem, n: usize) -> &[Limb] { &a.limbs[..n] }
                 """,
             )
-        assertContains(kt, "val subSlice0 = a.limbs.slice(0 until n.toIndex()).toMutableList(); try { add(subSlice0, ((b.limbs).sliceArray(0 until n.toIndex())).asList()) }")
-        assertContains(kt, "fun leak(a: Elem, n: Usize): List<Limb> = ((a.limbs).sliceArray(0 until n.toIndex())).asList()")
+        assertContains(kt, "add(a.limbs.sliceMut(RangeTo(end = n)), b.limbs[RangeTo(end = n)])")
+        assertContains(kt, "fun leak(a: Elem, n: Usize): SliceRef<Limb> = a.limbs[RangeTo(end = n)]")
     }
 
     @Test
@@ -115,7 +112,7 @@ class ArrayWritesTest {
         assertContains(kt, "r1[i] = a1.inv()")
         assertContains(kt, "if (!zipIter1.hasNext()) break")
         assertContains(kt, "out[zipIdx] = i")
-        assertContains(kt, "for (i in 0 until minOf(x1.size, input.size)) {")
+        assertContains(kt, "for (i in 0 until minOf(r1.len.toInt(), a.len.toInt())) {")
         assertContains(kt, "x1[i] = x1[i].wrappingAdd(input1)")
     }
 
@@ -135,8 +132,8 @@ class ArrayWritesTest {
                 }
                 """,
             )
-        assertContains(kt, "(v).copyInto(state1)")
-        assertContains(kt, "val x = input.copyOf()")
+        assertContains(kt, "state1.cloneFromSlice(v)")
+        assertContains(kt, "val x = RustArray.fromSliceCopy(input)")
         assertContains(kt, "matchVal[0] = separator")
     }
 
@@ -178,9 +175,9 @@ class ArrayWritesTest {
                 pub fn plain(a: &[u64; 2]) -> [u64; 3] { [a[1], a[0], word(1)] }
                 """,
             )
-        assertContains(kt, "= ULongArray(2).also { elems0 -> elems0[0] = f(1u.toUByte()); elems0[1] = f(2u.toUByte()) }")
-        assertContains(kt, ".also { elems1 -> elems1[0] = words[0].get(0u.toUsize()); elems1[1] = words[0].get(1u.toUsize()) }")
-        assertContains(kt, "= ULongArray(2).also { elems2 -> elems2[0] = a!!; elems2[1] = 0uL }")
-        assertContains(kt, "= ulongArrayOf(a[1], a[0], word(1u.toUByte()))")
+        assertContains(kt, "= RustArray.of(PrimitiveLayouts.U64, f(1u.toUByte()), f(2u.toUByte()))")
+        assertContains(kt, "= RustArray.of(PrimitiveLayouts.U64, words[0u.toUsize()].get(0u.toUsize()), words[0u.toUsize()].get(1u.toUsize()))")
+        assertContains(kt, "= RustArray.of(PrimitiveLayouts.U64, a!!, 0uL)")
+        assertContains(kt, "= RustArray.of(PrimitiveLayouts.U64, a[1u.toUsize()], a[0u.toUsize()], word(1u.toUByte()))")
     }
 }

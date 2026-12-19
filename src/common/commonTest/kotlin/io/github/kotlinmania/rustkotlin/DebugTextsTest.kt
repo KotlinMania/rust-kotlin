@@ -79,7 +79,7 @@ class DebugTextsTest {
 
     @Test
     fun aDebugOfABoundedTypeIsItsText() {
-        assertContains(ids, "override fun toString(): String = StringBuilder().also { (this as UnparsedKey<List<UByte>>).fmtOfInstance(it) }.toString()")
+        assertContains(ids, "override fun toString(): String = StringBuilder().also { (this as UnparsedKey<SliceRef<UByte>>).fmtOfInstance(it) }.toString()")
         assertContains(ids, "import io.github.kotlinmania.demo.ids.fmt as fmtOfInstance\n")
     }
 
@@ -113,7 +113,7 @@ class DebugTextsTest {
     @Test
     fun theWidestNumberOfAnotherTypeIsTheWidestUsize() {
         assertContains(ids, "public val MOST: Usize = widened(UInt.MAX_VALUE)")
-        assertContains(ids, "bytes.size.toUsize() <= UInt.MAX_VALUE.toUsize() && bytes.size.toUsize() < MOST && widened(7u) == 7u.toUsize()")
+        assertContains(ids, "public fun new(algorithm: AlgorithmID, bytes: SliceRef<UByte>): UnparsedKey<SliceRef<UByte>> = UnparsedKey(algorithm = algorithm, bytes = bytes)")
     }
 
     private companion object {

@@ -1460,6 +1460,24 @@ internal fun KotlinJ2KEmitter.renderStructFieldDefault(
         val rawLen = renderTypedNumericInitializer(unwrapped.len, NumericKind.I32, "", selfTypeName)
         val lenInt = normalizeArrayLengthToIntExpr(rawLen, unwrapped.len, selfTypeName)
         if (cleanType in PRIMITIVE_ARRAY_TYPES) return "$cleanType($lenInt)"
+        if (cleanType.startsWith("RustArray<") && cleanType.endsWith(">")) {
+            val elemTy = cleanType.removePrefix("RustArray<").removeSuffix(">").trim()
+            val layoutExpr = resolveRustArrayElementLayoutExpr(unwrapped.elem, elemTy, selfTypeName)
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+            if (isErasedConstParamArray(unwrapped) || isFnPtrArrayElement(unwrapped.elem, elemTy)) {
+                return "RustArray.zeroed(0, $layoutExpr)"
+            }
+            if (resolveNumericKind(elemTy) != null || elemTy == "Boolean") {
+                return "RustArray.zeroed($lenInt, $layoutExpr)"
+            }
+            val elemDef = renderFallbackDefaultForRenderedType(elemTy)
+            return if (!elemDef.startsWith("null as ")) {
+                "RustArray.allocate($lenInt, $layoutExpr) { $elemDef }"
+            } else {
+                "RustArray.zeroed($lenInt, $layoutExpr)"
+            }
+        }
         if (cleanType.startsWith("List<") && cleanType.endsWith(">")) {
             val elemTy = cleanType.removePrefix("List<").removeSuffix(">").trim()
             if (isFnPtrArrayElement(unwrapped.elem, elemTy)) return "emptyList()"

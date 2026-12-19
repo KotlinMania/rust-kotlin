@@ -824,7 +824,11 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
         is SynType.Ptr -> renderPointerType(ty, selfTypeName)
         is SynType.Slice -> {
             val elemRendered = renderType(ty.elem, selfTypeName)
-            if (elemRendered.asKotlinRenderedType()?.simpleName == "MaybeUninit") {
+            if (!headerContext.rawAbiMode) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceRef")
+                "SliceRef<$elemRendered>"
+            } else if (elemRendered.asKotlinRenderedType()?.simpleName == "MaybeUninit") {
                 "MutableList<$elemRendered>"
             } else {
                 "List<$elemRendered>"
@@ -945,6 +949,25 @@ private fun KotlinJ2KEmitter.renderReferenceType(ty: SynType.Reference, selfType
             unwrappedElem is SynType.Path -> declaredValueArray(unwrappedElem) ?: unwrappedElem
             else -> unwrappedElem
         }
+    val sharedElem =
+        when {
+            ty.mutability != null -> null
+            unwrappedElem is SynType.Path -> declaredValueArray(unwrappedElem) ?: unwrappedElem
+            else -> unwrappedElem
+        }
+    if (!headerContext.rawAbiMode) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        if (mutElem is SynType.Slice || mutElem is SynType.Array) {
+            val elem = if (mutElem is SynType.Slice) mutElem.elem else (mutElem as SynType.Array).elem
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceMut")
+            return "SliceMut<${renderType(elem, selfTypeName)}>"
+        }
+        if (sharedElem is SynType.Slice || sharedElem is SynType.Array) {
+            val elem = if (sharedElem is SynType.Slice) sharedElem.elem else (sharedElem as SynType.Array).elem
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceRef")
+            return "SliceRef<${renderType(elem, selfTypeName)}>"
+        }
+    }
     return when {
         mutElem is SynType.Slice -> "MutableList<${renderType(mutElem.elem, selfTypeName)}>"
         mutElem is SynType.Array && renderType(mutElem, selfTypeName).startsWith("List<") ->
@@ -986,6 +1009,11 @@ private val CELLS_WRITTEN_IN_PLACE = setOf("MaybeUninit", "Wrapping")
 
 private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: String?): String {
     val elemRendered = renderType(ty.elem, selfTypeName)
+    if (!headerContext.rawAbiMode) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+        return "RustArray<$elemRendered>"
+    }
     if (elemRendered == "Boolean") return "BooleanArray"
     return when (resolveNumericKind(elemRendered)) {
         NumericKind.I8 -> "ByteArray"

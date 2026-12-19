@@ -1371,7 +1371,7 @@ internal open class RustTypeSliceInspector(
                             numericKinds = numericKinds,
                             subpkg = subpkg,
                         )
-                    return elemKt?.let { "List<$it>" }
+                    return elemKt?.let { if (rawAbiMode) "List<$it>" else "SliceRef<$it>" }
                 }
                 return refInner.mapFieldTypeQuick(
                     rawAbiMode = rawAbiMode,
@@ -1491,19 +1491,23 @@ internal open class RustTypeSliceInspector(
                     null
                 }
             if (resolvedElemKind != null && resolvedElemKind != "BOOL") {
-                SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.arrayType?.let { return it }
-                if (!rawAbiMode) {
-                    SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.kotlinType?.let { return "MutableList<$it>" }
+                if (rawAbiMode) {
+                    SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.arrayType?.let { return it }
+                } else {
+                    SCANNER_SCALAR_DESCRIPTORS_BY_KIND[resolvedElemKind]?.kotlinType?.let { return "RustArray<$it>" }
                 }
             }
             return when (elemLeaf) {
-                "usize" -> if (rawAbiMode) "ULongArray" else "MutableList<Usize>"
-                "isize" -> if (rawAbiMode) "LongArray" else "MutableList<Isize>"
+                "usize" -> if (rawAbiMode) "ULongArray" else "RustArray<Usize>"
+                "isize" -> if (rawAbiMode) "LongArray" else "RustArray<Isize>"
                 else -> {
                     val kind = elemLeaf?.let { SCANNER_RUST_TO_SCALAR_KIND[it] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[it] }
                     kind?.let { k ->
-                        SCANNER_SCALAR_DESCRIPTORS_BY_KIND[k]?.arrayType
-                            ?: if (!rawAbiMode) SCANNER_SCALAR_DESCRIPTORS_BY_KIND[k]?.kotlinType?.let { "MutableList<$it>" } else null
+                        if (rawAbiMode) {
+                            SCANNER_SCALAR_DESCRIPTORS_BY_KIND[k]?.arrayType
+                        } else {
+                            SCANNER_SCALAR_DESCRIPTORS_BY_KIND[k]?.kotlinType?.let { "RustArray<$it>" }
+                        }
                     }
                         ?: if (!rawAbiMode) {
                             innerInspector
@@ -1513,7 +1517,7 @@ internal open class RustTypeSliceInspector(
                                     insideExternBlock = insideExternBlock,
                                     numericKinds = numericKinds,
                                     subpkg = subpkg,
-                                )?.let { "List<$it>" }
+                                )?.let { "RustArray<$it>" }
                         } else {
                             null
                         }
@@ -1530,7 +1534,7 @@ internal open class RustTypeSliceInspector(
                         numericKinds = numericKinds,
                         subpkg = subpkg,
                     )
-                return elemKt?.let { "List<$it>" }
+                return elemKt?.let { if (rawAbiMode) "List<$it>" else "SliceRef<$it>" }
             }
             groupAt(0, Delimiter.Parenthesis)?.let { parenGrp ->
                 val innerToks = parenGrp.stream().toList()
@@ -2106,7 +2110,26 @@ internal class RustItemHeaderTokenScanner(
 
         if (rhsSlice.size == 1 && rhsSlice.groupAt(0, Delimiter.Bracket) != null) {
             val mapped = rhsSlice.mapFieldTypeQuick(rawAbiMode)
-            val defaultExpr = if (mapped != null && mapped.endsWith("Array")) "$mapped(0)" else "emptyList()"
+            val defaultExpr =
+                when {
+                    mapped != null && mapped.endsWith("Array") -> "$mapped(0)"
+                    mapped != null && mapped.startsWith("RustArray<") && mapped.endsWith(">") -> {
+                        val elem = mapped.removePrefix("RustArray<").removeSuffix(">").trim()
+                        val layoutName = PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[elem] ?: "U8"
+                        "RustArray.zeroed(0, PrimitiveLayouts.$layoutName)"
+                    }
+                    mapped != null && mapped.startsWith("SliceMut<") && mapped.endsWith(">") -> {
+                        val elem = mapped.removePrefix("SliceMut<").removeSuffix(">").trim()
+                        val layoutName = PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[elem] ?: "U8"
+                        "SliceMut.emptyMut(PrimitiveLayouts.$layoutName)"
+                    }
+                    mapped != null && mapped.startsWith("SliceRef<") && mapped.endsWith(">") -> {
+                        val elem = mapped.removePrefix("SliceRef<").removeSuffix(">").trim()
+                        val layoutName = PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[elem] ?: "U8"
+                        "SliceRef.empty(PrimitiveLayouts.$layoutName)"
+                    }
+                    else -> "emptyList()"
+                }
             sink.putScopedDefault(subpkg, ktName, defaultExpr)
             return endIdx
         }

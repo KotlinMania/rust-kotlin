@@ -475,6 +475,9 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
             nonUnitArgs = nonUnitArgs,
         )
 
+    if (!headerContext.rawAbiMode) {
+        tryEmitNativeSliceOrArrayMethod(ctx)?.let { return it }
+    }
     for (rule in RECEIVER_FIRST_METHOD_RULES) {
         rule.tryRender(ctx)?.let { return it }
     }
@@ -488,7 +491,7 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
 
 internal fun KotlinJ2KEmitter.resolveBorrowedSliceMethod(rawMethod: String, receiverType: String?): BorrowedSliceMethodSpec? {
     val receiver = receiverType.asKotlinRenderedType() ?: return null
-    if (receiver.isNullable || receiver.simpleName != "List") return null
+    if (receiver.isNullable || receiver.simpleName !in setOf("List", "SliceRef")) return null
     val element = receiver.typeArgs.singleOrNull()?.trim() ?: return null
     val crateMethods = CrateFnAstRegistry.lookupBorrowedSliceMethods(headerContext.crateFnAstRegistryKey, rawMethod)
     val candidates =
@@ -3309,6 +3312,10 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                     recvListTy.asKotlinRenderedType()?.simpleName == "Vec" &&
                     "Vec" !in emitter.inspector.declaredTypeNames
             if (isVecUncheckedRecv && arg0Unwrapped is Expr.Range) {
+                if (!emitter.headerContext.rawAbiMode) {
+                    val rangeObj = emitter.renderUsizeRangeObject(arg0Unwrapped, ctx.indent, ctx.selfTypeName)
+                    return "${ctx.recvAtom}.asSliceRef().getChecked($rangeObj)"
+                }
                 val startStr = arg0Unwrapped.start?.let { emitter.renderKotlinBound(it, ctx.indent, ctx.selfTypeName) }
                 val endStr = arg0Unwrapped.end?.let { emitter.renderKotlinBound(it, ctx.indent, ctx.selfTypeName) }
                 val isClosed = arg0Unwrapped.limits is io.github.kotlinmania.syn.RangeLimits.Closed
@@ -3505,8 +3512,24 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             }
         }
         if (rawMethod == "as_mut_slice" && args.isEmpty() && ctx.typeArgs.isEmpty() && ctx.isVecReceiver && "Vec" !in emitter.inspector.declaredTypeNames) {
+            if (!emitter.headerContext.rawAbiMode) return "${ctx.recvAtom}.asSliceMut()"
             val elem = emitter.inferredVecElement(ctx.expr.receiver, ctx.selfTypeName) ?: return "${ctx.recvAtom}.asSlice()"
             return emitter.renderVecView(ctx.receiver, elem)
+        }
+        if (rawMethod == "as_slice" && args.isEmpty() && ctx.typeArgs.isEmpty() && ctx.isVecReceiver && "Vec" !in emitter.inspector.declaredTypeNames && !emitter.headerContext.rawAbiMode) {
+            return "${ctx.recvAtom}.asSliceRef()"
+        }
+        if (rawMethod == "spare_capacity_mut" && args.isEmpty() && ctx.typeArgs.isEmpty() && ctx.isVecReceiver && "Vec" !in emitter.inspector.declaredTypeNames && !emitter.headerContext.rawAbiMode) {
+            return "${ctx.recvAtom}.spareCapacitySliceMut()"
+        }
+        if (rawMethod == "extend_from_slice" &&
+            args.size == 1 &&
+            ctx.typeArgs.isEmpty() &&
+            ctx.isVecReceiver &&
+            "Vec" !in emitter.inspector.declaredTypeNames &&
+            !emitter.headerContext.rawAbiMode
+        ) {
+            return "${ctx.recvAtom}.extendFromSliceRef(${args[0]})"
         }
         if (rawMethod in setOf("as_mut_slice", "as_slice") &&
             args.isEmpty() &&
@@ -3946,6 +3969,17 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         }
         if (rawMethod == "map" && ctx.allMethodArgs.size == 1 && args.size == 1) {
             if (emitter.isTransparentWrapperOrIdentityMapArg(ctx.allMethodArgs[0])) return receiver
+            if (!emitter.headerContext.rawAbiMode &&
+                noTypeArgs &&
+                isIdentityLambdaText(args[0]) &&
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.asKotlinRenderedType()
+                    ?.simpleName == "RustArray"
+            ) {
+                return "${ctx.recvAtom}.copy()"
+            }
             if (noTypeArgs && emitter.expressionTypes?.typeOf(ctx.expr.receiver) is SynType.Array) {
                 val array = (emitter.expressionTypes?.typeOf(ctx.expr) as? SynType.Array)?.let { emitter.renderType(it, ctx.selfTypeName) }
                 if (array in PRIMITIVE_ARRAY_TYPES) {
@@ -4295,6 +4329,38 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             }
         }
         if (noTypeArgs && rawMethod == "rev" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {
+            if (!emitter.headerContext.rawAbiMode) {
+                val innerIterCall = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) as? Expr.MethodCall
+                if (innerIterCall != null &&
+                    innerIterCall.method.cleanIdent() == "iter" &&
+                    innerIterCall.args.isEmpty() &&
+                    innerIterCall.turbofish == null
+                ) {
+                    val baseSimple =
+                        emitter
+                            .inferExprRenderedType(innerIterCall.receiver, ctx.selfTypeName)
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.asKotlinRenderedType()
+                            ?.simpleName
+                    val expectedSimple =
+                        (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                            ?.let { rustResultOkPayloadType(it) ?: it }
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.headKotlinTypePath()
+                            ?.substringAfterLast('.')
+                    if (baseSimple in setOf("SliceRef", "SliceMut", "RustArray") && expectedSimple != "Rev") {
+                        ctx.registerCoreSubpkgImport("slice", "iter")
+                        val sliceExpr =
+                            emitter.atomicRecvExpr(
+                                innerIterCall.receiver,
+                                emitter.renderExpr(innerIterCall.receiver, ctx.indent, ctx.selfTypeName),
+                            )
+                        return "$sliceExpr.toList().asReversed().iter()"
+                    }
+                }
+            }
             val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
             val recvHead = cleanRecv?.headKotlinTypePath()
             when {
@@ -4343,6 +4409,18 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     ?.trim()
                     ?.headKotlinTypePath()
                     ?.substringAfterLast('.')
+            if (rawMethod == "copied" && recvHead == "Rev") {
+                ctx.registerCoreSubpkgImport("iter.adapters.rev", "copied")
+                return "${ctx.recvAtom}.copied()"
+            }
+            if (!emitter.headerContext.rawAbiMode &&
+                rawMethod == "copied" &&
+                recvHead == "Iter" &&
+                "Iter" !in emitter.inspector.declaredTypeNames &&
+                ctx.inferredRecvTy?.endsWith("?") != true
+            ) {
+                return ctx.recvAtom
+            }
             val isCrateIterableIter =
                 recvHead in setOf("Iter", "IterMut", "IntoIter", "Drain", "Values", "Keys", "Chunks", "ChunksMut", "ChunksExact", "ChunksExactMut", "Windows") &&
                     ctx.inferredRecvTy?.endsWith("?") != true &&
@@ -4390,6 +4468,18 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 renderArrayRange(ctx)?.let { return it }
             }
             val recvSimple = cleanRecvTy?.headKotlinTypePath()?.simpleKotlinTypeName()
+            if (!emitter.headerContext.rawAbiMode && recvSimple in setOf("IoSlice", "IoSliceMut")) {
+                val sliceMethod = if (rawMethod == "get_mut") "asSliceMut" else "asSliceRef"
+                val arg0 = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
+                if (arg0 is Expr.Range) {
+                    if (arg0.start == null && arg0.end == null) return "${ctx.recvAtom}.$sliceMethod()"
+                    val getMethod = if (rawMethod == "get_mut") "getMutChecked" else "getChecked"
+                    return "${ctx.recvAtom}.$sliceMethod().$getMethod(${emitter.renderUsizeRangeObject(arg0, ctx.indent, ctx.selfTypeName)})"
+                }
+                val idxExpr = emitter.renderTypedNumericInitializer(ctx.allMethodArgs[0], NumericKind.USIZE, ctx.indent, ctx.selfTypeName)
+                val getMethod = if (rawMethod == "get_mut") "mutRefAt" else "getChecked"
+                return "${ctx.recvAtom}.$sliceMethod().$getMethod($idxExpr)"
+            }
             val isDerefToList =
                 !isListOrMutList &&
                     cleanRecvTy != null &&
@@ -4403,7 +4493,8 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 val sliceRecv =
                     when {
                         isListOrMutList || ctx.recvAtom.endsWith(".deref()") || ctx.recvAtom.endsWith(".derefMut()") -> ctx.recvAtom
-                        rawMethod == "get_mut" && recvSimple == "IoSliceMut" -> "${ctx.recvAtom}.derefMut()"
+                        rawMethod == "get_mut" && recvSimple == "IoSliceMut" ->
+                            if (emitter.headerContext.rawAbiMode) "${ctx.recvAtom}.derefMut()" else "${ctx.recvAtom}.asSliceMut()"
                         else -> {
                             emitter.registerCompanionExtensionImportIfNeeded("${cleanRecvTy.headKotlinTypePath()}.deref")
                             "${ctx.recvAtom}.deref()"
@@ -6109,10 +6200,14 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 rawMethod == "reserve_exact" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.reserveExact($args)"
                                 rawMethod == "as_mut_ptr" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.asMutPtr()"
                                 rawMethod == "as_ptr" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.asPtr()"
-                                rawMethod == "as_mut_slice" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.asMutSlice()"
+                                rawMethod == "as_mut_slice" && valueArgs.isEmpty() ->
+                                    if (emitter.headerContext.rawAbiMode) "$receiver$defaultSingleDerefAccessor.asMutSlice()" else "$receiver$defaultSingleDerefAccessor.asSliceMut()"
+                                rawMethod == "spare_capacity_mut" && valueArgs.isEmpty() && !emitter.headerContext.rawAbiMode ->
+                                    "$receiver$defaultSingleDerefAccessor.spareCapacitySliceMut()"
                                 rawMethod == "is_empty" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.isEmpty()"
                                 rawMethod == "extend" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.extend($args)"
-                                rawMethod == "extend_from_slice" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.extendFromSlice($args)"
+                                rawMethod == "extend_from_slice" && valueArgs.size == 1 ->
+                                    if (emitter.headerContext.rawAbiMode) "$receiver$defaultSingleDerefAccessor.extendFromSlice($args)" else "$receiver$defaultSingleDerefAccessor.extendFromSliceRef($args)"
                                 rawMethod == "retain" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.retain($args)"
                                 rawMethod == "resize" && valueArgs.size == 2 -> "$receiver$defaultSingleDerefAccessor.resize($args)"
                                 rawMethod == "truncate" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.truncate($args)"
@@ -6120,7 +6215,8 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 rawMethod == "insert" && valueArgs.size == 2 -> "$receiver$defaultSingleDerefAccessor.insert($args)"
                                 rawMethod == "remove" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.remove($args)"
                                 rawMethod == "swap_remove" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.swapRemove($args)"
-                                rawMethod == "as_slice" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.asSlice()"
+                                rawMethod == "as_slice" && valueArgs.isEmpty() ->
+                                    if (emitter.headerContext.rawAbiMode) "$receiver$defaultSingleDerefAccessor.asSlice()" else "$receiver$defaultSingleDerefAccessor.asSliceRef()"
                                 rawMethod in setOf("first", "first_mut") && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.first()"
                                 rawMethod in setOf("last", "last_mut") && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.last()"
                                 rawMethod in setOf("get", "get_mut") && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.getChecked($args)"
@@ -7123,7 +7219,14 @@ internal fun KotlinJ2KEmitter.renderIntToBytesMethodCall(
     return when (recvKind) {
         NumericKind.U8, NumericKind.I8 -> {
             val byteExpr = if (inferredReceiverType == "UByte") receiver else coerceRenderedNumericExpr(sourceReceiver, receiver, NumericKind.U8)
-            "ubyteArrayOf($byteExpr)"
+            if (!headerContext.rawAbiMode) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+                "RustArray.of(PrimitiveLayouts.U8, $byteExpr)"
+            } else {
+                "ubyteArrayOf($byteExpr)"
+            }
         }
         else -> {
             val rawBitsExpr =
@@ -7145,7 +7248,14 @@ internal fun KotlinJ2KEmitter.renderIntToBytesMethodCall(
                 }
             val shifts = if (isBigEndian) bitWidths else bitWidths.reversed()
             val elems = shifts.joinToString(", ") { s -> if (s == 0) "rawBits.toUByte()" else "(rawBits shr $s).toUByte()" }
-            "run { val rawBits = $rawBitsExpr; ubyteArrayOf($elems) }"
+            if (!headerContext.rawAbiMode) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+                "run { val rawBits = $rawBitsExpr; RustArray.of(PrimitiveLayouts.U8, $elems) }"
+            } else {
+                "run { val rawBits = $rawBitsExpr; ubyteArrayOf($elems) }"
+            }
         }
     }
 }
@@ -7190,6 +7300,7 @@ private class ZippedForEachLoopEmitter(
                 val rendered =
                     (if (isWritten) emitter.renderWrittenPart(sliceNode, indent, selfTypeName) else null)
                         ?: emitter.renderExpr(sliceNode, indent, selfTypeName)
+                if (rendered.contains(".asSequence()") || rendered.contains("generateSequence")) return null
                 val isReusablePath = sliceNode is Expr.Path && sliceNode.qself == null && sliceNode.path.segments.len() == 1
                 if (isReusablePath) {
                     rendered
@@ -7251,7 +7362,17 @@ private class ZippedForEachLoopEmitter(
             } finally {
                 emitter.scopeBuilder.exitDef()
             }
-        val sizeArgs = sliceRefs.joinToString(", ") { "$it.size" }
+        val sizeArgs =
+            sliceRefs.withIndex().joinToString(", ") { (idx, ref) ->
+                val isNative =
+                    !emitter.headerContext.rawAbiMode &&
+                        types[idx]
+                            .removeSuffix("?")
+                            .trim()
+                            .asKotlinRenderedType()
+                            ?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
+                if (isNative) "$ref.len.toInt()" else "$ref.size"
+            }
         val forBlock = "for ($idxVar in 0 until minOf($sizeArgs)) {\n${loopLines.joinToString("\n")}\n$indent}"
         if (prepLines.isEmpty()) return forBlock
         return buildString {
@@ -7376,8 +7497,33 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
     val isVec =
         "Vec" !in inspector.declaredTypeNames &&
             (if (srcTy == null) inferredVecElement(srcExpr, selfTypeName) != null else srcTy.asKotlinRenderedType()?.simpleName == "Vec")
-    val srcAtom = (if (isAtomicPostfixReceiver(srcExpr, srcRendered)) srcRendered else "($srcRendered)") + if (isVec) ".asSlice()" else ""
+    val srcAtom =
+        (if (isAtomicPostfixReceiver(srcExpr, srcRendered)) srcRendered else "($srcRendered)") +
+            if (isVec) {
+                if (headerContext.rawAbiMode) ".asSlice()" else ".asSliceRef()"
+            } else {
+                ""
+            }
     val dstIsVec = "Vec" !in inspector.declaredTypeNames && dstTy?.asKotlinRenderedType()?.simpleName == "Vec"
+    val dstSimple =
+        dstTy?.let {
+            (expandValueAlias(it) ?: it)
+                .removeSuffix("?")
+                .trim()
+                .asKotlinRenderedType()
+                ?.simpleName
+        }
+    val dstIsNativeMut = dstSimple in setOf("SliceMut", "RustArray")
+    if (!headerContext.rawAbiMode && (dstIsNativeMut || dstIsVec || dstIsPrimArray || (!dstIsListLike && dstTy == null))) {
+        val targetMut = if (dstIsVec) "$dstAtom.asSliceMut()" else dstAtom
+        val slicedTarget =
+            if (rangeExpr != null) {
+                "$targetMut.sliceMut(${renderUsizeRangeObject(rangeExpr, indent, selfTypeName)})"
+            } else {
+                targetMut
+            }
+        return "$slicedTarget.copyFromSlice($srcAtom)"
+    }
     if (!dstIsPrimArray && !dstIsListLike && !dstIsVec && (rangeExpr == null || dstTy != null)) {
         return null
     }
@@ -7701,7 +7847,26 @@ internal fun isIdentityLambdaText(rendered: String): Boolean {
 }
 
 private val TRACKED_METHOD_CALL_CORE_EXTS =
-    setOf("clone", "len", "peekable", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")
+    setOf(
+        "clone",
+        "len",
+        "peekable",
+        "asRef",
+        "asPtr",
+        "asMutPtr",
+        "chunksMut",
+        "splitFirstChunk",
+        "splitFirstChunkMut",
+        "chunks",
+        "chunksExact",
+        "chunksExactMut",
+        "splitAt",
+        "splitAtMut",
+        "copyFromSlice",
+        "cloneFromSlice",
+        "getUnchecked",
+        "getUncheckedMut",
+    )
 
 private val CONST_PTR_EXT_METHODS =
     setOf("len", "asRef", "asPtr")
@@ -7922,5 +8087,142 @@ private fun recordTrackedCoreExtMethodCall(
         emitter.recordCoreExtTargetPkg("clone", "$coreNs.clone")
     } else {
         emitter.recordUnclassifiedCoreExt(method)
+    }
+}
+
+private val NATIVE_SLICE_EXT_METHODS: Set<String> =
+    setOf(
+        "split_at",
+        "split_at_mut",
+        "split_first",
+        "split_first_mut",
+        "split_last",
+        "split_last_mut",
+        "chunks",
+        "chunks_mut",
+        "chunks_exact",
+        "chunks_exact_mut",
+        "windows",
+        "rchunks",
+        "fill",
+        "fill_with",
+        "swap",
+        "reverse",
+        "rotate_left",
+        "rotate_right",
+        "copy_within",
+        "binary_search_by",
+        "partition_point",
+        "align_to",
+        "align_to_mut",
+        "to_vec",
+        "is_ascii",
+        "as_ascii",
+    )
+
+private val NATIVE_SLICE_MEMBER_METHODS: Set<String> =
+    setOf(
+        "is_empty",
+        "first",
+        "last",
+        "contains",
+        "starts_with",
+        "ends_with",
+        "strip_prefix",
+        "strip_suffix",
+        "as_ptr",
+        "as_mut_ptr",
+        "as_ptr_range",
+        "as_mut_ptr_range",
+        "as_slice",
+        "as_mut_slice",
+        "copy_from_slice",
+        "clone_from_slice",
+        "get_unchecked",
+        "get_unchecked_mut",
+    )
+
+private fun KotlinJ2KEmitter.tryEmitNativeSliceOrArrayMethod(ctx: MethodCallLoweringContext): String? {
+    if (ctx.expr.turbofish != null) return null
+    val directRecvTy = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+    val recvSimple =
+        directRecvTy
+            ?.let {
+                (expandValueAlias(it) ?: it)
+                    .removeSuffix("?")
+                    .trim()
+                    .headKotlinTypePath()
+                    .simpleKotlinTypeName()
+            }
+            ?: run {
+                val unwrapped = unwrapParenOrGroupExpr(ctx.expr.receiver)
+                if (unwrapped is Expr.Index) {
+                    val baseTy = inferExprRenderedType(unwrapped.expr, ctx.selfTypeName)?.removeSuffix("?")?.trim()
+                    val baseSimple = baseTy?.let { (expandValueAlias(it) ?: it).headKotlinTypePath().simpleKotlinTypeName() }
+                    baseSimple?.takeIf { it in setOf("SliceRef", "SliceMut", "RustArray") }
+                } else {
+                    null
+                }
+            }
+            ?: return null
+    if (recvSimple !in setOf("SliceRef", "SliceMut", "RustArray")) return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val rawMethod = ctx.rawMethod
+    val args = ctx.allMethodArgs
+    val recvAtom = ctx.recvAtom
+    return when {
+        rawMethod == "len" && args.isEmpty() -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.slice.len")
+            "$recvAtom.len()"
+        }
+        rawMethod == "iter" && args.isEmpty() -> "$recvAtom.iter()"
+        rawMethod == "iter_mut" && args.isEmpty() -> "$recvAtom.iterMut()"
+        rawMethod == "get" && args.size == 1 -> {
+            val arg0 = unwrapParenOrGroupExpr(args[0])
+            val argText =
+                if (arg0 is Expr.Range) {
+                    renderUsizeRangeObject(arg0, ctx.indent, ctx.selfTypeName)
+                } else {
+                    renderTypedNumericInitializer(args[0], NumericKind.USIZE, ctx.indent, ctx.selfTypeName)
+                }
+            "$recvAtom.getChecked($argText)"
+        }
+        rawMethod == "get_mut" && args.size == 1 -> {
+            val arg0 = unwrapParenOrGroupExpr(args[0])
+            if (arg0 is Expr.Range) {
+                "$recvAtom.getMutChecked(${renderUsizeRangeObject(arg0, ctx.indent, ctx.selfTypeName)})"
+            } else {
+                "$recvAtom.mutRefAt(${renderTypedNumericInitializer(args[0], NumericKind.USIZE, ctx.indent, ctx.selfTypeName)})"
+            }
+        }
+        rawMethod in NATIVE_SLICE_MEMBER_METHODS -> {
+            val ktMethod = rustMethodIdentToKotlin(rawMethod)
+            recordMemberResolvedCoreExt(ktMethod)
+            val renderedArgs =
+                args.mapIndexed { idx, arg ->
+                    if (rawMethod in setOf("get_unchecked", "get_unchecked_mut") && idx == 0) {
+                        renderTypedNumericInitializer(arg, NumericKind.USIZE, ctx.indent, ctx.selfTypeName)
+                    } else {
+                        renderExpr(arg, ctx.indent, ctx.selfTypeName)
+                    }
+                }
+            "$recvAtom.$ktMethod(${renderedArgs.joinToString(", ")})"
+        }
+        rawMethod in NATIVE_SLICE_EXT_METHODS -> {
+            val ktMethod = rustMethodIdentToKotlin(rawMethod)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.slice.$ktMethod")
+            val renderedArgs =
+                args.mapIndexed { idx, arg ->
+                    if (rawMethod in setOf("split_at", "split_at_mut", "chunks", "chunks_mut", "chunks_exact", "chunks_exact_mut", "windows", "rchunks", "rotate_left", "rotate_right", "swap") &&
+                        (idx == 0 || (rawMethod == "swap" && idx == 1))
+                    ) {
+                        renderTypedNumericInitializer(arg, NumericKind.USIZE, ctx.indent, ctx.selfTypeName)
+                    } else {
+                        renderExpr(arg, ctx.indent, ctx.selfTypeName)
+                    }
+                }
+            "$recvAtom.$ktMethod(${renderedArgs.joinToString(", ")})"
+        }
+        else -> null
     }
 }

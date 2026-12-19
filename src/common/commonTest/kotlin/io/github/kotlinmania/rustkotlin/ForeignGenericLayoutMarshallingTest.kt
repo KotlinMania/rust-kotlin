@@ -102,7 +102,7 @@ class ForeignGenericLayoutMarshallingTest {
         val base = function(jvm(rendered), "x25519GeScalarmultBase")
         assertContains(base, "val hLayout = ExtPoint.TYPE_LAYOUT")
         for (field in listOf("x", "y", "z", "t")) assertContains(base, "h.$field = hAfter.$field")
-        assertContains(base, "OpsJniBridge.probeOpsX25519GeScalarmultBase(hAddr, aAddr, hasAdx)")
+        assertContains(base, "OpsJniBridge.probeOpsX25519GeScalarmultBase(hAddr, a.rawAddress, hasAdx)")
     }
 
     @Test
@@ -159,22 +159,22 @@ class ForeignGenericLayoutMarshallingTest {
         assertContains(
             rendered.text,
             "public fun typeLayout(): TypeLayout<HTable> = " +
-                "TransparentTypeLayout(AlignedTypeLayout(fixedListTypeLayout(U128.typeLayout(), HTABLE_LEN.toIndex()), 16L), " +
+                "TransparentTypeLayout(AlignedTypeLayout(RustArray.typeLayout(U128.typeLayout(), HTABLE_LEN.toIndex()), 16L), " +
                 "{ ptr, layout -> HTable(ptr, layout) }, { it.htable })",
         )
-        assertContains(rendered.text, "expect fun gcmGmult(xi: UByteArray, htable: HTable)")
+        assertContains(rendered.text, "expect fun gcmGmult(xi: SliceMut<UByte>, htable: HTable)")
         assertNoBodyThrows(rendered)
 
         val gmult = function(jvm(rendered), "gcmGmult")
         assertContains(gmult, "val htableLayout = HTable.typeLayout()")
         assertContains(gmult, "htableLayout.writeNative(htableAddr, htable)")
-        assertContains(gmult, "GcmJniBridge.probeGcmGcmGmult(xiAddr, htableAddr)")
+        assertContains(gmult, "GcmJniBridge.probeGcmGcmGmult(xi.rawAddress, htableAddr)")
         assertFalse("htableAfter" in gmult, gmult)
         // `&mut HTable` is the object too, in the struct's own file as in any other; what C wrote is read back.
-        assertContains(rendered.text, "expect fun gcmInit(htable: HTable, h: ULongArray)")
+        assertContains(rendered.text, "expect fun gcmInit(htable: HTable, h: SliceRef<ULong>)")
         val init = function(jvm(rendered), "gcmInit")
         assertContains(init, "val htableLayout = HTable.typeLayout()")
-        assertContains(init, "GcmJniBridge.probeGcmGcmInit(htableAddr, hAddr)")
+        assertContains(init, "GcmJniBridge.probeGcmGcmInit(htableAddr, h.rawAddress)")
         assertContains(init, "htable.htable = htableAfter.htable")
     }
 

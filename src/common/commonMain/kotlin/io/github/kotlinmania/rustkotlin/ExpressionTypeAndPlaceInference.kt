@@ -328,15 +328,15 @@ internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: Str
                 ?.typeArgs
                 ?.first()
                 ?.trim()
-            ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet")
+            ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet", "SliceRef", "SliceMut", "RustArray")
             ?: parsed.singleArgOf("Iter", "IterMut", "Once", "Rev", "Copied", "Cloned")
             ?: parsed
                 .takeIf { it.simpleName in setOf("ExactSizeIterator", "DoubleEndedIterator", "Iterator", "Peekable", "FlatMap") && it.typeArgs.size >= 2 }
                 ?.typeArgs
                 ?.last()
                 ?.trim()
-            ?: parsed.singleArgOf("Chunks", "ChunksExact", "RChunks", "RChunksExact", "Windows")?.let { "List<$it>" }
-            ?: parsed.singleArgOf("ChunksMut", "ChunksExactMut", "RChunksMut", "RChunksExactMut")?.let { "MutableList<$it>" }
+            ?: parsed.singleArgOf("Chunks", "ChunksExact", "RChunks", "RChunksExact", "Windows")?.let { if (headerContext.rawAbiMode) "List<$it>" else "SliceRef<$it>" }
+            ?: parsed.singleArgOf("ChunksMut", "ChunksExactMut", "RChunksMut", "RChunksExactMut")?.let { if (headerContext.rawAbiMode) "MutableList<$it>" else "SliceMut<$it>" }
             ?: parsed.singleArgOf("AsRef", "Borrow")?.let { extractIndexedElementRenderedType(it, selfTypeName) }
             ?: parsed
                 .takeIf { it.typeArgs.isEmpty() && it.simpleName in activeTypeParamNames }
@@ -1124,12 +1124,16 @@ private class ExprTypeInferenceEngine(
                 )
             is Expr.Repeat -> {
                 val elemTy = emitter.inferExplicitArrayElementRenderedType(expr.expr, selfTypeName)
-                emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
+                if (!emitter.headerContext.rawAbiMode) {
+                    elemTy?.let { "RustArray<$it>" }
+                } else {
+                    emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
+                }
             }
             is Expr.Lit ->
                 when (expr.lit) {
                     is Lit.Str -> "String"
-                    is Lit.ByteStr -> "UByteArray"
+                    is Lit.ByteStr -> if (emitter.headerContext.rawAbiMode) "UByteArray" else "SliceRef<UByte>"
                     is Lit.Bool -> "Boolean"
                     else -> null
                 }
@@ -1140,7 +1144,11 @@ private class ExprTypeInferenceEngine(
                 val elemTy =
                     emitter.inferUnifiedResultSiblingElementType(elemList, selfTypeName)
                         ?: elemList.firstNotNullOfOrNull { emitter.inferExplicitArrayElementRenderedType(it, selfTypeName) }
-                emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
+                if (!emitter.headerContext.rawAbiMode) {
+                    elemTy?.let { "RustArray<$it>" }
+                } else {
+                    emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
+                }
             }
             is Expr.Range ->
                 if (expr.start != null && expr.end != null) {
@@ -2764,12 +2772,25 @@ private class ExprTypeInferenceEngine(
         if (expr.turbofish == null && expr.args.len() == 1 && rawMethod in setOf("split_at", "split_at_mut", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked", "chunks", "chunks_mut", "chunks_exact", "chunks_exact_mut")) {
             val recvTy = lazyRecvType?.removeSuffix("?")?.trim()
             val elemTy = recvTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }?.trim()
-            if (elemTy != null && elemTy.isNotEmpty() && (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<") || recvTy.startsWith("Vec<") || recvTy.headKotlinTypePath() in PRIMITIVE_ARRAY_TYPES)) {
+            if (elemTy != null && elemTy.isNotEmpty() &&
+                (
+                    recvTy.startsWith("List<") ||
+                        recvTy.startsWith("MutableList<") ||
+                        recvTy.startsWith("Vec<") ||
+                        recvTy.headKotlinTypePath() in PRIMITIVE_ARRAY_TYPES ||
+                        (!emitter.headerContext.rawAbiMode && recvTy.asKotlinRenderedType()?.simpleName in setOf("SliceRef", "SliceMut", "RustArray"))
+                )
+            ) {
+                val isNativeSeqOrVec =
+                    !emitter.headerContext.rawAbiMode &&
+                        recvTy.asKotlinRenderedType()?.simpleName in setOf("SliceRef", "SliceMut", "RustArray", "Vec")
+                val refTy = if (isNativeSeqOrVec) "SliceRef<$elemTy>" else "List<$elemTy>"
+                val mutTy = if (isNativeSeqOrVec) "SliceMut<$elemTy>" else "MutableList<$elemTy>"
                 return when (rawMethod) {
-                    "split_at", "split_at_unchecked" -> "Pair<List<$elemTy>, List<$elemTy>>"
-                    "split_at_mut", "split_at_mut_unchecked" -> "Pair<MutableList<$elemTy>, MutableList<$elemTy>>"
-                    "split_at_checked" -> "Pair<List<$elemTy>, List<$elemTy>>?"
-                    "split_at_mut_checked" -> "Pair<MutableList<$elemTy>, MutableList<$elemTy>>?"
+                    "split_at", "split_at_unchecked" -> "Pair<$refTy, $refTy>"
+                    "split_at_mut", "split_at_mut_unchecked" -> "Pair<$mutTy, $mutTy>"
+                    "split_at_checked" -> "Pair<$refTy, $refTy>?"
+                    "split_at_mut_checked" -> "Pair<$mutTy, $mutTy>?"
                     "chunks" -> "Chunks<$elemTy>"
                     "chunks_mut" -> "ChunksMut<$elemTy>"
                     "chunks_exact" -> "ChunksExact<$elemTy>"
@@ -2782,8 +2803,8 @@ private class ExprTypeInferenceEngine(
             if (rawMethod == "remainder") {
                 val recvParsed = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
                 when (recvParsed?.simpleName) {
-                    "ChunksExact", "RChunksExact" -> recvParsed.singleTypeArg?.trim()?.let { return "List<$it>" }
-                    "ChunksExactMut", "RChunksExactMut" -> recvParsed.singleTypeArg?.trim()?.let { return "MutableList<$it>" }
+                    "ChunksExact", "RChunksExact" -> recvParsed.singleTypeArg?.trim()?.let { return if (emitter.headerContext.rawAbiMode) "List<$it>" else "SliceRef<$it>" }
+                    "ChunksExactMut", "RChunksExactMut" -> recvParsed.singleTypeArg?.trim()?.let { return if (emitter.headerContext.rawAbiMode) "MutableList<$it>" else "SliceMut<$it>" }
                 }
             }
             if (rawMethod == "ok") {
@@ -3465,6 +3486,9 @@ private class ExprTypeInferenceEngine(
                 !emitter.isKnownNullableOptionExpr(expr.receiver, "", selfTypeName)
             ) {
                 val elemTy = emitter.extractIndexedElementRenderedType(recvRendered, selfTypeName)?.trim()
+                val recvSimple = recvRendered.asKotlinRenderedType()?.simpleName
+                val isNativeSeqRecv = !emitter.headerContext.rawAbiMode && recvSimple in setOf("SliceRef", "SliceMut", "RustArray")
+                val isNativeSeqOrVecRecv = isNativeSeqRecv || (!emitter.headerContext.rawAbiMode && recvSimple == "Vec")
                 if (elemTy != null) {
                     when {
                         rawMethod == "into_iter" && expr.args.isEmpty() &&
@@ -3478,6 +3502,8 @@ private class ExprTypeInferenceEngine(
                                     )
                             ) ->
                             return "Iterator<$elemTy>"
+                        rawMethod == "iter" && expr.args.isEmpty() && isNativeSeqRecv ->
+                            return "Iter<$elemTy>"
                         rawMethod in setOf("iter", "iter_mut", "into_iter") && expr.args.isEmpty() ->
                             return "ArrayDeque<$elemTy>"
                         rawMethod == "map" && expr.args.size == 1 &&
@@ -3511,21 +3537,30 @@ private class ExprTypeInferenceEngine(
                         (rawMethod == "get" || rawMethod == "get_mut") &&
                             expr.args.size == 1 &&
                             emitter.isRangeExprOrRangeValue(expr.args.first(), selfTypeName) ->
-                            return if (rawMethod == "get_mut") "MutableList<$elemTy>?" else "List<$elemTy>?"
+                            return when {
+                                isNativeSeqOrVecRecv -> if (rawMethod == "get_mut") "SliceMut<$elemTy>?" else "SliceRef<$elemTy>?"
+                                rawMethod == "get_mut" -> "MutableList<$elemTy>?"
+                                else -> "List<$elemTy>?"
+                            }
                         (rawMethod == "first" || rawMethod == "first_mut" || rawMethod == "last" || rawMethod == "last_mut") &&
                             expr.args.isEmpty() ->
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
                         (rawMethod == "split_first" || rawMethod == "split_last") && expr.args.isEmpty() ->
-                            return "Pair<$elemTy, List<$elemTy>>?"
+                            return if (isNativeSeqOrVecRecv) "Pair<$elemTy, SliceRef<$elemTy>>?" else "Pair<$elemTy, List<$elemTy>>?"
                         (rawMethod == "split_first_mut" || rawMethod == "split_last_mut") && expr.args.isEmpty() ->
-                            return "Pair<$elemTy, MutableList<$elemTy>>?"
+                            return if (isNativeSeqOrVecRecv) "Pair<$elemTy, SliceMut<$elemTy>>?" else "Pair<$elemTy, MutableList<$elemTy>>?"
                     }
                 } else if (rawMethod in setOf("iter", "iter_mut") && expr.args.isEmpty()) {
+                    val derefTarget = emitter.resolveDirectDerefTarget(recvRendered)
                     val derefElem =
-                        emitter
-                            .resolveDirectDerefTarget(recvRendered)
-                            ?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName)?.trim() }
-                    if (derefElem != null) return "ArrayDeque<$derefElem>"
+                        derefTarget?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName)?.trim() }
+                    if (derefElem != null) {
+                        val isNativeDeref =
+                            !emitter.headerContext.rawAbiMode &&
+                                rawMethod == "iter" &&
+                                derefTarget.asKotlinRenderedType()?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
+                        return if (isNativeDeref) "Iter<$derefElem>" else "ArrayDeque<$derefElem>"
+                    }
                 }
             }
         }
@@ -3676,6 +3711,50 @@ private class ExprTypeInferenceEngine(
                 "ArrayDeque<$elemTy>"
             }
             rawMethod == "step_by" && expr.args.size == 1 && isPointerSizedRange(lazyRecvType) -> "${rangeElement(lazyRecvType)}Progression"
+            !headerContext.rawAbiMode &&
+                rawMethod == "iter" &&
+                expr.args.isEmpty() &&
+                lazyRecvType
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.asKotlinRenderedType()
+                    ?.simpleName in setOf("SliceRef", "SliceMut", "RustArray") -> {
+                val elemTy =
+                    lazyRecvType!!
+                        .removeSuffix("?")
+                        .trim()
+                        .asKotlinRenderedType()
+                        ?.singleTypeArg
+                        ?.trim()
+                if (!elemTy.isNullOrEmpty()) "Iter<$elemTy>" else null
+            }
+            !headerContext.rawAbiMode &&
+                !emitter.hasCrateDeclaredTrait("Iterator") &&
+                rawMethod == "rev" &&
+                expr.args.isEmpty() &&
+                lazyRecvType
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.asKotlinRenderedType()
+                    ?.simpleName in setOf("Iter", "IterMut", "IntoIter", "Chunks", "ChunksExact", "Windows") -> {
+                val innerIterCall = emitter.unwrapParenOrGroupExpr(expr.receiver) as? Expr.MethodCall
+                val innerIsNativeSliceIter =
+                    innerIterCall != null &&
+                        innerIterCall.method.cleanIdent() == "iter" &&
+                        innerIterCall.args.isEmpty() &&
+                        innerIterCall.turbofish == null &&
+                        emitter
+                            .inferExprRenderedType(innerIterCall.receiver, selfTypeName)
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.asKotlinRenderedType()
+                            ?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
+                if (innerIsNativeSliceIter) {
+                    lazyRecvType!!.removeSuffix("?").trim()
+                } else {
+                    "Rev<${lazyRecvType!!.removeSuffix("?").trim()}>"
+                }
+            }
             !emitter.hasCrateDeclaredTrait("Iterator") &&
                 rawMethod in setOf("filter", "take_while", "skip_while", "rev", "by_ref", "inspect", "take", "skip", "step_by", "enumerate", "find") &&
                 lazyRecvType?.removeSuffix("?")?.trim()?.let { cleanR ->
@@ -3706,7 +3785,8 @@ private class ExprTypeInferenceEngine(
                 if (pointee != null) registerCorePtrType(isMut = rawMethod == "cast_mut", pointee = pointee) else recvTy
             }
             rawMethod == "wrapping_mul" && expr.args.size == 1 -> lazyRecvType
-            (rawMethod == "to_be_bytes" || rawMethod == "to_le_bytes" || rawMethod == "to_ne_bytes") && expr.args.isEmpty() -> "UByteArray"
+            (rawMethod == "to_be_bytes" || rawMethod == "to_le_bytes" || rawMethod == "to_ne_bytes") && expr.args.isEmpty() ->
+                if (headerContext.rawAbiMode) "UByteArray" else "RustArray<UByte>"
             rawMethod == "as_bytes" && expr.args.isEmpty() ->
                 if (headerContext.rawAbiMode || headerContext.finalClasses) "UByteArray" else "List<UByte>"
             (rawMethod == "to_bytes" || rawMethod == "to_bytes_with_nul") &&
@@ -5940,8 +6020,12 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
     val parsed = curTy.asKotlinRenderedType() ?: return null
     val ownerSimple = parsed.simpleName
     if (ownerSimple.isEmpty()) return null
-    if (ownerSimple == "IoSlice" && ownerSimple !in inspector.declaredTypeNames) return "List<UByte>"
-    if (ownerSimple == "IoSliceMut" && ownerSimple !in inspector.declaredTypeNames) return "MutableList<UByte>"
+    if (ownerSimple == "IoSlice" && ownerSimple !in inspector.declaredTypeNames) {
+        return if (headerContext.rawAbiMode) "List<UByte>" else "SliceRef<UByte>"
+    }
+    if (ownerSimple == "IoSliceMut" && ownerSimple !in inspector.declaredTypeNames) {
+        return if (headerContext.rawAbiMode) "MutableList<UByte>" else "SliceMut<UByte>"
+    }
     for (item in file.items) {
         val impl = item as? Item.Impl ?: continue
         if (itemHasDocOnlyCfg(impl)) continue
@@ -6011,10 +6095,10 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
             return "CStr"
         }
         if (ownerSimple == "IoSlice" && ownerSimple !in inspector.declaredTypeNames) {
-            return "List<UByte>"
+            return if (headerContext.rawAbiMode) "List<UByte>" else "SliceRef<UByte>"
         }
         if (ownerSimple == "IoSliceMut" && ownerSimple !in inspector.declaredTypeNames) {
-            return "MutableList<UByte>"
+            return if (headerContext.rawAbiMode) "MutableList<UByte>" else "SliceMut<UByte>"
         }
         stdlibDerefGuardTargetType(parsed.nonNullText)?.let { return it }
         return null
@@ -6263,19 +6347,51 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     if (matchesExpectedDerefTarget(curTy)) return renderedExpr
     val cleanCurTy = curTy.removePrefix("kotlin.").trim()
     val parsedCurForVec = cleanCurTy.asKotlinRenderedType()
+    val parsedExpForSlice = cleanExpected.asKotlinRenderedType()
+    if (!headerContext.rawAbiMode &&
+        parsedCurForVec?.simpleName in setOf("RustArray", "SliceMut", "SliceRef") &&
+        parsedExpForSlice?.simpleName in setOf("SliceRef", "SliceMut")
+    ) {
+        if (parsedCurForVec?.simpleName == "RustArray" ||
+            parsedCurForVec?.simpleName == parsedExpForSlice?.simpleName ||
+            (parsedCurForVec?.simpleName == "SliceMut" && parsedExpForSlice?.simpleName == "SliceRef")
+        ) {
+            return renderedExpr
+        }
+    }
     if (parsedCurForVec?.simpleName == "Vec" &&
         "Vec" !in inspector.declaredTypeNames &&
         !trimmedExpr.endsWith(".asSlice()") &&
-        !trimmedExpr.endsWith(".asMutSlice()")
+        !trimmedExpr.endsWith(".asMutSlice()") &&
+        !trimmedExpr.endsWith(".asSliceRef()") &&
+        !trimmedExpr.endsWith(".asSliceMut()")
     ) {
-        val parsedExpForVec = cleanExpected.asKotlinRenderedType()
-        when (parsedExpForVec?.simpleName) {
+        when (parsedExpForSlice?.simpleName) {
+            "SliceRef" -> return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asSliceRef()"
+            "SliceMut" -> return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asSliceMut()"
             "List" -> return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asSlice()"
             "MutableList" -> {
-                val expectedElem = parsedExpForVec.typeArgs.first()
+                val expectedElem = parsedExpForSlice.typeArgs.first()
                 val elem = expectedElem.takeIf { resolveNumericKind(it) != null } ?: inferredVecElement(sourceExpr, selfTypeName) ?: parsedCurForVec.typeArgs.first()
                 return renderVecView(renderedExpr, if (elem == "*") expectedElem else elem)
             }
+        }
+    }
+    if (!headerContext.rawAbiMode &&
+        parsedCurForVec?.simpleName == "IoSlice" &&
+        parsedExpForSlice?.simpleName == "SliceRef" &&
+        !trimmedExpr.endsWith(".asSliceRef()")
+    ) {
+        return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asSliceRef()"
+    }
+    if (!headerContext.rawAbiMode &&
+        parsedCurForVec?.simpleName == "IoSliceMut" &&
+        parsedExpForSlice?.simpleName in setOf("SliceRef", "SliceMut")
+    ) {
+        return if (parsedExpForSlice?.simpleName == "SliceMut") {
+            "${atomicRecvExpr(sourceExpr, renderedExpr)}.asSliceMut()"
+        } else {
+            "${atomicRecvExpr(sourceExpr, renderedExpr)}.asSliceRef()"
         }
     }
     val alreadyRenderedAsList =
@@ -6835,6 +6951,7 @@ internal fun KotlinJ2KEmitter.inferUntypedArrayLocalTargetTypeFromRemainingStmts
 }
 
 internal fun KotlinJ2KEmitter.calleeExpectsMutableListSliceParam(calleeBase: String, argIdx: Int): Boolean {
+    if (!headerContext.rawAbiMode) return false
     val simpleFn = calleeBase.substringAfterLast('.').trim()
     val ownerPrefix = calleeBase.substringBeforeLast('.', missingDelimiterValue = "").substringAfterLast('.').trim()
     if (ownerPrefix.isEmpty()) {
@@ -6858,6 +6975,7 @@ internal fun KotlinJ2KEmitter.methodExpectsMutableListSliceParam(
     argIdx: Int,
     includeStaticOnly: Boolean = false,
 ): Boolean {
+    if (!headerContext.rawAbiMode) return false
     fun matchesSig(sig: Signature): Boolean {
         if (rustFunctionIdentToKotlin(sig.ident.toString()) != methodKt) return false
         if (includeStaticOnly && sig.hasSelfReceiver()) return false

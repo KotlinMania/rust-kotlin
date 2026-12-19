@@ -30,10 +30,10 @@ class SliceToArrayConversionTest {
             )
         assertContains(
             kt,
-            "run { val slice = value; if (slice.size == 32) Result.Ok<UByteArray, TryFromSliceError>(slice.toUByteArray()) " +
-                "else Result.Err<UByteArray, TryFromSliceError>(TryFromSliceError(Unit)) }",
+            "run { val slice = value; if (slice.len.toInt() == 32) Result.Ok<RustArray<UByte>, TryFromSliceError>(RustArray.fromSliceCopy(slice)) " +
+                "else Result.Err<RustArray<UByte>, TryFromSliceError>(TryFromSliceError(Unit)) }",
         )
-        assertContains(kt, "run { val slice = value; check(slice.size == BLOCK_LEN.toIndex()); slice.toUByteArray() }")
+        assertContains(kt, "run { val slice = value; check(slice.len.toInt() == BLOCK_LEN.toIndex()); slice }")
     }
 
     @Test
@@ -53,9 +53,9 @@ class SliceToArrayConversionTest {
                 }
                 """,
             )
-        assertContains(kt, "takes(run { val slice = value; check(slice.size == 16); slice.toUByteArray() })")
-        assertContains(kt, "prefix = run { val slice = h; check(slice.size == 16); slice.toUByteArray() }")
-        assertContains(kt, "run { val slice = seed; if (slice.size == 32) Result.Ok<UByteArray, TryFromSliceError>(slice.toUByteArray())")
+        assertContains(kt, "takes(run { val slice = value; check(slice.len.toInt() == 16); slice })")
+        assertContains(kt, "prefix = run { val slice = h; check(slice.len.toInt() == 16); RustArray.fromSliceCopy(slice) }")
+        assertContains(kt, "run { val slice = seed; if (slice.len.toInt() == 32) Result.Ok<SliceRef<UByte>, TryFromSliceError>(slice)")
     }
 
     @Test
@@ -71,12 +71,8 @@ class SliceToArrayConversionTest {
                 }
                 """,
             )
-        assertContains(kt, "if (slice.size == 32) Result.Ok<MutableList<UByte>, TryFromSliceError>(slice)")
-        assertContains(
-            kt,
-            "run { val subSlice0 = out1.toUByteArray(); try { fill(subSlice0) } " +
-                "finally { for (subIdx0 in subSlice0.indices) out1[subIdx0] = subSlice0[subIdx0] } }",
-        )
+        assertContains(kt, "if (slice.len.toInt() == 32) Result.Ok<SliceMut<UByte>, TryFromSliceError>(slice)")
+        assertContains(kt, "fill(out1)")
     }
 
     @Test
@@ -94,7 +90,7 @@ class SliceToArrayConversionTest {
                 """,
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.splitAtMut")
-        assertContains(kt, "val (a, b) = block.chunksExactMut((block.size + 1).toUsize()).intoRemainder().splitAtMut(8u.toUsize())")
+        assertContains(kt, "val (a, b) = block.splitAtMut(8u.toUsize())")
     }
 
     private companion object {

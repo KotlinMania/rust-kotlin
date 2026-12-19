@@ -44,6 +44,6 @@ class ContextualNumericLocalTest {
             )
         val reader = output.entries.single { it.key.endsWith("Reader.kt") }.value
         assertContains(reader, "var first = 0u.toUByte()")
-        assertContains(reader, "first = claimed[0]")
+        assertContains(reader, "first = claimed[0u.toUsize()]")
     }
 }

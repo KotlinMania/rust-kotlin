@@ -263,17 +263,19 @@ class JvmGeneratedCodeCompileProbeTest {
                         package $namespace.verify
 
                         import $namespace.caller.readTwice
+                        import io.github.kotlinmania.rustlang.core.array.RustArray
+                        import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
                         import io.github.kotlinmania.rustlang.core.toUsize
 
                         fun verify() {
-                            val bytes = listOf<UByte>(4u, 7u, 11u, 16u)
-                            val first = mutableListOf<UByte>(0u)
-                            val second = mutableListOf<UByte>(0u, 0u)
+                            val bytes = RustArray.of(PrimitiveLayouts.U8, 4u.toUByte(), 7u.toUByte(), 11u.toUByte(), 16u.toUByte())
+                            val first = RustArray.of(PrimitiveLayouts.U8, 0u.toUByte())
+                            val second = RustArray.of(PrimitiveLayouts.U8, 0u.toUByte(), 0u.toUByte())
                             val result = readTwice(bytes, first, second)
                             check(result.okValue() == Triple(1.toUsize(), 2.toUsize(), 1.toUsize()))
-                            check(first == listOf<UByte>(4u))
-                            check(second == listOf<UByte>(7u, 11u))
-                            check(bytes == listOf<UByte>(4u, 7u, 11u, 16u))
+                            check(first == RustArray.of(PrimitiveLayouts.U8, 4u.toUByte()))
+                            check(second == RustArray.of(PrimitiveLayouts.U8, 7u.toUByte(), 11u.toUByte()))
+                            check(bytes == RustArray.of(PrimitiveLayouts.U8, 4u.toUByte(), 7u.toUByte(), 11u.toUByte(), 16u.toUByte()))
                         }
                         """.trimIndent(),
                     )
@@ -388,13 +390,15 @@ class JvmGeneratedCodeCompileProbeTest {
 
                         fun verify() {
                             val layout = DescriptorSet.typeLayout()
-                            val raw = allocateNativeCell(DescriptorSet(0.toUsize(), intArrayOf(-1, -1, -1, -1)), layout)
+                            val arr = io.github.kotlinmania.rustlang.core.array.RustArray.of(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.I32, -1, -1, -1, -1)
+                            val raw = allocateNativeCell(DescriptorSet(0.toUsize(), arr), layout)
                             try {
                                 check(insert(raw, 12) == 2.toUsize())
                                 check(insert(raw, 21) == 4.toUsize())
                                 val stored = layout.readNative(raw.rawAddress)
                                 check(stored.count == 4.toUsize())
-                                check(stored.descriptors.contentEquals(intArrayOf(12, -1, 21, -1)))
+                                val expected = io.github.kotlinmania.rustlang.core.array.RustArray.of(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.I32, 12, -1, 21, -1)
+                                check(stored.descriptors == expected)
                             } finally {
                                 kmDealloc(raw.rawAddress, layout.sizeBytes, layout.alignBytes)
                             }
@@ -913,7 +917,7 @@ class JvmGeneratedCodeCompileProbeTest {
                         """.trimIndent()
                     writeText(renderSingleKotlinFile(asciiByteEnumSource() + "\n\n" + asciiSliceView, header.copy(packageName = asciiPackage)).text)
                 }
-            assertContains(asciiSource.readText(), "return fromUtf8Unchecked(this.map { it.toU8() })")
+            assertContains(asciiSource.readText(), "return fromUtf8Unchecked(")
             val escapeSource =
                 File(root, "EscapeUnicode.kt").apply {
                     writeText(
@@ -982,15 +986,18 @@ class JvmGeneratedCodeCompileProbeTest {
 
                         import $asciiPackage.AsciiChar
                         import $asciiPackage.asStr
+                        import io.github.kotlinmania.rustlang.core.array.RustArray
                         import io.github.kotlinmania.rustlang.core.char.RustChar
                         import io.github.kotlinmania.rustlang.core.fmt.Error
+                        import io.github.kotlinmania.rustlang.core.mem.NativeHandleTypeLayout
+                        import io.github.kotlinmania.rustlang.core.ptr.SliceRef
                         import io.github.kotlinmania.rustlang.core.result.Result
                         import io.github.kotlinmania.rustlang.core.toUsize
 
                         fun main() {
-                            val allAscii = (0..127).map { checkNotNull(AsciiChar.fromU8(it.toUByte())) }
+                            val allAscii = RustArray.allocate(128, NativeHandleTypeLayout<AsciiChar>()) { checkNotNull(AsciiChar.fromU8(it.toUByte())) }
                             check(allAscii.asStr() == CharArray(128) { it.toChar() }.concatToString())
-                            check(emptyList<AsciiChar>().asStr().isEmpty())
+                            check(SliceRef.empty(NativeHandleTypeLayout<AsciiChar>()).asStr().isEmpty())
 
                             val expectedEscapes = mapOf(
                                 0u to "\\u{0}",
@@ -1001,7 +1008,7 @@ class JvmGeneratedCodeCompileProbeTest {
                             )
                             for ((point, expected) in expectedEscapes) {
                                 val (chars, range) = escapeUnicode(RustChar(point), 10.toUsize())
-                                check(chars.subList(range.start.toInt(), range.end.toInt()).asStr() == expected)
+                                check(chars.subslice(range.start.toUsize(), range.end.toUsize()).asStr() == expected)
                             }
 
                             val printable = StringBuilder()
@@ -1227,17 +1234,19 @@ class JvmGeneratedCodeCompileProbeTest {
                         import io.github.kotlinmania.readprobe.buffered.readExact
                         import io.github.kotlinmania.readprobe.buffered.specialByte
                         import io.github.kotlinmania.readprobe.io.Device
+                        import io.github.kotlinmania.rustlang.core.array.RustArray
+                        import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
                         import io.github.kotlinmania.rustlang.core.toUsize
 
                         fun verify() {
                             val reader = Buffered(buffered = 3u.toUByte(), inner = Device(byte = 7u.toUByte()))
-                            val destination = mutableListOf(0u.toUByte())
+                            val destination = RustArray.of(PrimitiveLayouts.U8, 0u.toUByte())
                             check(reader.readExact(destination).okValue() == 1.toUsize())
-                            check(destination.single() == 3u.toUByte())
+                            check(destination[0] == 3u.toUByte())
                             check(reader.buffered == 0u.toUByte())
                             check(reader.inner.byte == 7u.toUByte())
                             check(reader.readExact(destination).okValue() == 1.toUsize())
-                            check(destination.single() == 7u.toUByte())
+                            check(destination[0] == 7u.toUByte())
                             check(reader.inner.byte == 0u.toUByte())
                             check(reader.readExact(destination).errValue() == 9u.toUByte())
                             reader.inner.byte = 5u.toUByte()
@@ -1718,8 +1727,8 @@ class JvmGeneratedCodeCompileProbeTest {
                         sourceFilePath = rustPath.toString(),
                     ),
                 ).text
-            assertContains(generatedKt, "public val PAYLOAD: List<UByte> =")
-            assertContains(generatedKt, ".map { it.toUByte() }")
+            assertContains(generatedKt, "public val PAYLOAD: SliceRef<UByte> =")
+            assertContains(generatedKt, "RustArray.fromBytes(Base64.decode(")
 
             val ktFile = srcDir.resolve("IncludeBytesProbe.kt")
             SystemFileSystem.writeString(ktFile, generatedKt)
@@ -1905,22 +1914,25 @@ class JvmGeneratedCodeCompileProbeTest {
             probeBody =
                 """
                 import io.github.kotlinmania.rustlang.core.Usize
+                import io.github.kotlinmania.rustlang.core.array.RustArray
+                import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
                 import io.github.kotlinmania.rustlang.core.ops.range.Range
                 import io.github.kotlinmania.rustlang.core.ops.range.RangeFrom
                 import io.github.kotlinmania.rustlang.core.ops.range.RangeTo
+                import io.github.kotlinmania.rustlang.core.ptr.SliceRef
                 import io.github.kotlinmania.rustlang.core.toUsize
 
                 fun verify() {
-                    val data = listOf<UByte>(10u, 20u, 30u, 40u)
-                    check(between(data, Range(1.toUsize(), 3.toUsize())) == listOf<UByte>(20u, 30u))
-                    check(between(data, Range(4.toUsize(), 4.toUsize())) == emptyList<UByte>())
+                    val data = RustArray.of(PrimitiveLayouts.U8, 10u.toUByte(), 20u.toUByte(), 30u.toUByte(), 40u.toUByte())
+                    check(between(data, Range(1.toUsize(), 3.toUsize())) == RustArray.of(PrimitiveLayouts.U8, 20u.toUByte(), 30u.toUByte()))
+                    check(between(data, Range(4.toUsize(), 4.toUsize())) == SliceRef.empty(PrimitiveLayouts.U8))
                     check(between(data, Range(0.toUsize(), 5.toUsize())) == null)
                     check(between(data, Range(3.toUsize(), 1.toUsize())) == null)
                     check(between(data, Range(5.toUsize(), 5.toUsize())) == null)
-                    check(from(data, RangeFrom(3.toUsize())) == listOf<UByte>(40u))
-                    check(from(data, RangeFrom(4.toUsize())) == emptyList<UByte>())
+                    check(from(data, RangeFrom(3.toUsize())) == RustArray.of(PrimitiveLayouts.U8, 40u.toUByte()))
+                    check(from(data, RangeFrom(4.toUsize())) == SliceRef.empty(PrimitiveLayouts.U8))
                     check(from(data, RangeFrom(5.toUsize())) == null)
-                    check(upTo(data, RangeTo(2.toUsize())) == listOf<UByte>(10u, 20u))
+                    check(upTo(data, RangeTo(2.toUsize())) == RustArray.of(PrimitiveLayouts.U8, 10u.toUByte(), 20u.toUByte()))
                     check(upTo(data, RangeTo(5.toUsize())) == null)
                     check(tailLen(data, RangeFrom(1.toUsize())).okValue() == 3.toUsize())
                     check(tailLen(data, RangeFrom(5.toUsize())).isErr())
@@ -2193,12 +2205,12 @@ class JvmGeneratedCodeCompileProbeTest {
                     """
                     fun verify() {
                         check(sumOfLiteral() == 294u)
-                        check(literalEquals("abc".encodeToByteArray().map { it.toUByte() }))
-                        check(!literalEquals(listOf(1u.toUByte())))
+                        check(literalEquals(io.github.kotlinmania.rustlang.core.ptr.SliceRef.staticBytes("abc")))
+                        check(!literalEquals(io.github.kotlinmania.rustlang.core.array.RustArray.of(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.U8, 1u.toUByte())))
                     }
                     """,
             )
-        kotlin.test.assertContains(generated, "val bytes = \"abc\".encodeToByteArray().map { it.toUByte() }")
+        kotlin.test.assertContains(generated, "val bytes = SliceRef.staticBytes(\"abc\")")
     }
 
     @Test
@@ -2342,9 +2354,9 @@ class JvmGeneratedCodeCompileProbeTest {
                             @JvmStatic
                             fun verify() {
                                 check(checkLenOverflow())
-                                val limbs = listOf(0x0102030405060708uL, 0x0000000000000009uL)
+                                val limbs = io.github.kotlinmania.rustlang.core.array.RustArray.of(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.U64, 0x0102030405060708uL, 0x0000000000000009uL)
                                 val stripped = beBytes(limbs)
-                                val expected = listOf(9u.toUByte(), 1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte(), 5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte())
+                                val expected = io.github.kotlinmania.rustlang.core.array.RustArray.of(io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts.U8, 9u.toUByte(), 1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte(), 5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte())
                                 assertIterator(stripped, expected) { it -> it.clone() }
                                 val unstripped = unstrippedBeBytes(limbs)
                                 check(unstripped.len().toULong() == 16uL)
@@ -2584,11 +2596,11 @@ class JvmGeneratedCodeCompileProbeTest {
                                 check(swapPair(7u, 9u) == Pair(9u, 7u))
 
                                 // 3. Casted as_mut_ptr() and struct-element slice readback
-                                val buf = mutableListOf(0u.toUByte(), 0u.toUByte(), 0u.toUByte())
+                                val buf = io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 0u.toUByte(), 0u.toUByte(), 0u.toUByte())
                                 fillCastedBytes(buf)
-                                check(buf == listOf(0xA0u.toUByte(), 0xA1u.toUByte(), 0xA2u.toUByte()))
+                                check(buf == io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 0xA0u.toUByte(), 0xA1u.toUByte(), 0xA2u.toUByte()))
 
-                                val pairs = mutableListOf(PairItem(0u, 0u), PairItem(0u, 0u))
+                                val pairs = io.github.kotlinmania.rustlang.core.array.RustArray.of(PairItem.TYPE_LAYOUT, PairItem(0u, 0u), PairItem(0u, 0u))
                                 fillPairs(pairs)
                                 check(pairs[0] == PairItem(10u, 20u) && pairs[1] == PairItem(11u, 21u))
 
@@ -2609,24 +2621,24 @@ class JvmGeneratedCodeCompileProbeTest {
                                 check(alignedAlign == 64u.toUsize())
 
                                 // 6. copy_from_slice length equality checks
-                                val dst = mutableListOf(1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte())
-                                copyExactSlice(dst, listOf(5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte()))
-                                check(dst == listOf(5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte()))
-                                copySubsliceRange(dst, 1u.toUsize(), 3u.toUsize(), listOf(9u.toUByte(), 10u.toUByte()))
-                                check(dst == listOf(5u.toUByte(), 9u.toUByte(), 10u.toUByte(), 8u.toUByte()))
+                                val dst = io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte())
+                                copyExactSlice(dst, io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte()))
+                                check(dst == io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 5u.toUByte(), 6u.toUByte(), 7u.toUByte(), 8u.toUByte()))
+                                copySubsliceRange(dst, 1u.toUsize(), 3u.toUsize(), io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 9u.toUByte(), 10u.toUByte()))
+                                check(dst == io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 5u.toUByte(), 9u.toUByte(), 10u.toUByte(), 8u.toUByte()))
 
                                 var threwExact = false
                                 try {
-                                    copyExactSlice(dst, listOf(1u.toUByte()))
-                                } catch (_: IllegalStateException) {
+                                    copyExactSlice(dst, io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 1u.toUByte()))
+                                } catch (_: IllegalArgumentException) {
                                     threwExact = true
                                 }
                                 check(threwExact)
 
                                 var threwRange = false
                                 try {
-                                    copySubsliceRange(dst, 1u.toUsize(), 3u.toUsize(), listOf(1u.toUByte(), 2u.toUByte(), 3u.toUByte()))
-                                } catch (_: IllegalStateException) {
+                                    copySubsliceRange(dst, 1u.toUsize(), 3u.toUsize(), io.github.kotlinmania.rustlang.core.array.RustArray.of(PrimitiveLayouts.U8, 1u.toUByte(), 2u.toUByte(), 3u.toUByte()))
+                                } catch (_: IllegalArgumentException) {
                                     threwRange = true
                                 }
                                 check(threwRange)
@@ -2656,6 +2668,213 @@ class JvmGeneratedCodeCompileProbeTest {
                 cls.getDeclaredMethod("verify").invoke(null)
             }
             check(hostActuals.exists())
+        } finally {
+            deleteRecursively(KmPath(root.absolutePath))
+        }
+    }
+
+    @Test
+    fun nativeArraysSlicesAndBytesCompileAndRunOnJvm() {
+        val ns = "io.github.kotlinmania.probe.nativearrays"
+        val suffix = randomLong().toULong().toString()
+        val root = File(scratchBase.toString(), "native-arrays-runtime-$suffix").absoluteFile
+        val repo = File(root, "demo-kotlin")
+        val sources =
+            listOf(
+                "lib.rs" to "pub mod arrays;\npub mod buf;\npub mod holder;",
+                "arrays.rs" to
+                    """
+                    use core::num::Wrapping;
+                    use std::io::IoSlice;
+
+                    #[repr(C)]
+                    pub struct KeyBlock {
+                        pub key: [u8; 32],
+                        pub tag: u32,
+                    }
+
+                    pub fn make_key(seed: u8) -> KeyBlock {
+                        KeyBlock { key: [seed; 32], tag: 7 }
+                    }
+
+                    pub fn xor_first(buf: &mut [u8; 4], mask: u8) {
+                        buf[0] ^= mask;
+                        buf[3] ^= mask;
+                    }
+
+                    pub fn mutate_via_try_into(bytes: &mut [u8], mask: u8) -> bool {
+                        if let Ok(arr) = (&mut bytes[1..5]).try_into() {
+                            xor_first(arr, mask);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+
+                    pub fn copy_via_try_into(bytes: &[u8]) -> Option<[u8; 4]> {
+                        bytes[0..4].try_into().ok()
+                    }
+
+                    pub fn sum_hello_and_vec(extra: &[u8]) -> u32 {
+                        let hello: &[u8] = b"hello";
+                        let mut v: Vec<u8> = Vec::new();
+                        v.extend_from_slice(hello);
+                        v.extend_from_slice(extra);
+                        let ios = IoSlice::new(v.as_slice());
+                        let mut sum = 0u32;
+                        for b in ios.iter() {
+                            sum += *b as u32;
+                        }
+                        sum
+                    }
+
+                    pub fn wrapping_words() -> [Wrapping<u32>; 8] {
+                        let mut w = [Wrapping(0u32); 8];
+                        w[0] = Wrapping(0xFFFF_FFFFu32) + Wrapping(2u32);
+                        w[7] = Wrapping(42u32);
+                        w
+                    }
+
+                    pub fn endian_roundtrip(x: u32, n: usize) -> (u32, usize) {
+                        let xb = x.to_be_bytes();
+                        let nb = n.to_be_bytes();
+                        (u32::from_be_bytes(xb), nb.len())
+                    }
+
+                    pub fn sum_fixed_16(arr: &[u8; 16]) -> u32 {
+                        let mut s = 0u32;
+                        for b in arr.iter() {
+                            s += *b as u32;
+                        }
+                        s
+                    }
+                    """.trimIndent(),
+                "buf.rs" to
+                    """
+                    pub trait MiniBuf {
+                        fn remaining(&self) -> usize;
+                        fn doubled_remaining(&self) -> usize {
+                            self.remaining() * 2
+                        }
+                    }
+                    """.trimIndent(),
+                "holder.rs" to
+                    """
+                    use core::ops::Deref;
+                    use crate::buf::MiniBuf;
+
+                    pub struct ByteHolder {
+                        pub inner: Vec<u8>,
+                    }
+
+                    impl Deref for ByteHolder {
+                        type Target = [u8];
+                        fn deref(&self) -> &[u8] {
+                            self.inner.as_slice()
+                        }
+                    }
+
+                    impl MiniBuf for ByteHolder {
+                        fn remaining(&self) -> usize {
+                            self.inner.len()
+                        }
+                    }
+
+                    pub fn holder_doubled(h: &ByteHolder) -> usize {
+                        h.doubled_remaining()
+                    }
+                    """.trimIndent(),
+            )
+        try {
+            File(repo, "gradle.properties").apply {
+                parentFile.mkdirs()
+                writeText("project.group=io.github.kotlinmania\nproject.name=demo-kotlin\nproject.namespace=$ns\nproject.features=\n")
+            }
+            for ((rel, body) in sources) {
+                File(repo, "tmp/demo/src/$rel").apply {
+                    parentFile.mkdirs()
+                    writeText(body + "\n")
+                }
+            }
+            runSingleFileCommand(args = arrayOf("-r", "--force", File(repo, "tmp/demo/src").absolutePath, "-o", repo.absolutePath), report = {})
+
+            val holderKt =
+                File(repo, "src/common/commonMain")
+                    .walkTopDown()
+                    .first { it.isFile && it.name == "Holder.kt" }
+                    .readText()
+            check(!holderKt.contains("h.deref().doubledRemaining()")) {
+                "Expected no spurious .deref() on trait default method call:\n$holderKt"
+            }
+
+            val probeFile =
+                File(repo, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package $ns.probe
+
+                        import $ns.arrays.KeyBlock
+                        import $ns.arrays.copyViaTryInto
+                        import $ns.arrays.endianRoundtrip
+                        import $ns.arrays.makeKey
+                        import $ns.arrays.mutateViaTryInto
+                        import $ns.arrays.sumFixed16
+                        import $ns.arrays.sumHelloAndVec
+                        import $ns.arrays.wrappingWords
+                        import $ns.holder.ByteHolder
+                        import $ns.holder.holderDoubled
+                        import io.github.kotlinmania.rustlang.alloc.vec.Vec
+                        import io.github.kotlinmania.rustlang.alloc.vec.withCapacity
+                        import io.github.kotlinmania.rustlang.core.array.RustArray
+                        import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
+                        import io.github.kotlinmania.rustlang.core.toUsize
+
+                        object Probe {
+                            @JvmStatic
+                            fun verify() {
+                                val k = makeKey(5u)
+                                check(k.key.len == 32.toUsize() && k.key[0] == 5u.toUByte() && k.key[31] == 5u.toUByte() && k.tag == 7u)
+                                check(KeyBlock.TYPE_LAYOUT.sizeBytes == 36L)
+
+                                val buf = RustArray.of(PrimitiveLayouts.U8, 1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte(), 5u.toUByte(), 6u.toUByte())
+                                check(mutateViaTryInto(buf, 0xFFu))
+                                check(buf[0] == 1u.toUByte() && buf[1] == (2u xor 0xFFu).toUByte() && buf[4] == (5u xor 0xFFu).toUByte() && buf[5] == 6u.toUByte())
+
+                                val copied = copyViaTryInto(buf)
+                                check(copied != null && copied.len == 4.toUsize() && copied[0] == 1u.toUByte())
+
+                                val fixed = RustArray.filled(16, 3u.toUByte(), PrimitiveLayouts.U8)
+                                check(sumFixed16(fixed) == 48u)
+
+                                val extra = RustArray.of(PrimitiveLayouts.U8, 1u.toUByte(), 2u.toUByte())
+                                check(sumHelloAndVec(extra) == 532u + 3u)
+
+                                val words = wrappingWords()
+                                check(words[0].value == 1u && words[7].value == 42u)
+
+                                val (rt, nLen) = endianRoundtrip(0x12345678u, 9.toUsize())
+                                check(rt == 0x12345678u && nLen == 8.toUsize())
+
+                                val v = Vec.withCapacity(3.toUsize(), PrimitiveLayouts.U8)
+                                v.push(1u.toUByte()); v.push(2u.toUByte()); v.push(3u.toUByte())
+                                check(holderDoubled(ByteHolder(v)) == 6.toUsize())
+                            }
+                        }
+                        """.trimIndent() + "\n",
+                    )
+                }
+
+            val commonKt =
+                File(repo, "src/common/commonMain")
+                    .walkTopDown()
+                    .filter { it.isFile && it.extension == "kt" }
+                    .toList()
+            val classesOut = File(root, "classes")
+            compileGeneratedKotlinFiles(commonKt + probeFile, classesOut, commonSources = commonKt)
+            URLClassLoader(arrayOf(classesOut.toURI().toURL()), this::class.java.classLoader).use { loader ->
+                val cls = loader.loadClass("$ns.probe.Probe")
+                cls.getDeclaredMethod("verify").invoke(null)
+            }
         } finally {
             deleteRecursively(KmPath(root.absolutePath))
         }

@@ -26,10 +26,10 @@ class MutableArrayBorrowTest {
                 pub fn lent(k: &mut [u8; 32]) { fill(k); }
                 """,
             )
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.chunksExactMut")
-        assertContains(kt, "val k = UByteArray(32) { 0u.toUByte() }\n    fill(k.chunksExactMut((k.size + 1).toUsize()).intoRemainder())\n    return k")
-        assertContains(kt, "val k = UByteArray(4) { 0u.toUByte() }\n    fill(k.chunksExactMut((k.size + 1).toUsize()).intoRemainder())\n    return k")
-        assertContains(kt, "fun lent(k: UByteArray) {\n    fill(k.chunksExactMut((k.size + 1).toUsize()).intoRemainder())")
+        assertFalse("chunksExactMut" in kt, kt)
+        assertContains(kt, "val k = RustArray.zeroed(32, PrimitiveLayouts.U8)\n    fill(k)\n    return k")
+        assertContains(kt, "val k = RustArray.zeroed(4, PrimitiveLayouts.U8)\n    fill(k.asMutSlice())\n    return k")
+        assertContains(kt, "fun lent(k: SliceMut<UByte>) {\n    fill(k)")
         assertFalse("toMutableList()" in kt, kt)
     }
 
@@ -45,8 +45,8 @@ class MutableArrayBorrowTest {
                 pub fn head(b: &mut [u8; 64], n: usize) -> &mut [u8] { let c = &mut b[..n]; c }
                 """,
             )
-        assertContains(kt, "fun asMutBytes(): MutableList<UByte> = this.bytes.chunksExactMut((this.bytes.size + 1).toUsize()).intoRemainder()")
-        assertContains(kt, "val c = b.chunksExactMut((b.size + 1).toUsize()).intoRemainder().subList(0, n.toIndex())")
+        assertContains(kt, "public open fun asMutBytes(): SliceMut<UByte> = this.bytes.asMutSlice()")
+        assertContains(kt, "val c = b.sliceMut(RangeTo(end = n))")
     }
 
     @Test
@@ -58,10 +58,7 @@ class MutableArrayBorrowTest {
                 pub fn local() -> [u64; 4] { let mut r = [0; 4]; fill(&mut r); r }
                 """,
             )
-        assertContains(
-            kt,
-            "run { val subSlice0 = r.toMutableList(); try { fill(subSlice0) } finally { for (subIdx0 in subSlice0.indices) r[subIdx0] = subSlice0[subIdx0] } }",
-        )
+        assertContains(kt, "fill(r)")
     }
 
     @Test
@@ -74,8 +71,8 @@ class MutableArrayBorrowTest {
                 pub fn mix(w: &mut [W; 16]) { w[0] = W(1); }
                 """,
             )
-        assertContains(kt, "fun read(w: List<W>)")
-        assertContains(kt, "fun mix(w: MutableList<W>)")
+        assertContains(kt, "fun read(w: SliceRef<W>)")
+        assertContains(kt, "fun mix(w: SliceMut<W>)")
     }
 
     private companion object {

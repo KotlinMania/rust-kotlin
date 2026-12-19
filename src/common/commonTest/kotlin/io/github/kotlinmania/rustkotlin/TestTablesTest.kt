@@ -20,38 +20,37 @@ class TestTablesTest {
     @Test
     fun thePartsOfALongTupleAreCast() {
         assertContains(text, "for ((i, part2) in TEST_CASES.mapIndexed { index, item -> Pair(index.toUsize(), item) }) {")
-        assertContains(text, "val rInput = part2[0] as List<UInt>")
+        assertContains(text, "val rInput = part2[0] as SliceRef<UInt>")
         assertContains(text, "val w = part2[2] as UInt")
     }
 
     @Test
     fun chainedIteratorsAreASum() {
-        assertContains(text, "in (listOf(zero) + ArrayDeque(GOOD_SMALL))) {")
+        assertContains(text, "in (listOf(zero) + GOOD_SMALL.iter())) {")
     }
 
     @Test
     fun sequencesAreComparedByTheirElements() {
-        assertContains(text, "k.asSlice() == ubyteArrayOf(1u.toUByte(), 2u.toUByte(), 123u.toUByte(), 123u.toUByte()).asList()")
-        assertContains(text, "return v.asSlice() == tag.asList() && expected == tag.asList()")
+        assertContains(text, "k == RustArray.of(PrimitiveLayouts.U8, 1u.toUByte(), 2u.toUByte(), 123u.toUByte(), 123u.toUByte())")
+        assertContains(text, "return v == tag && expected == tag")
     }
 
     @Test
     fun aRangeIsCollectedInTheTypeOfItsElements() {
         assertContains(text, "Vec.from((0u.toUByte() until 32u.toUByte()).map { it.toUByte() }, PrimitiveLayouts.U8)")
         assertContains(text, "more.resize(4u.toUsize(), 123u.toUByte())")
-        assertContains(text, "tag[0] = (tag[0] - 1u.toUByte()).toUByte()")
+        assertContains(text, "tag[0u.toUsize()] = (tag[0u.toUsize()] - 1u.toUByte()).toUByte()")
     }
 
     @Test
     fun anOpenRangeIsHeldAndUsedTwice() {
         assertContains(text, "val range: RangeFrom<Usize> = RangeFrom(1u.toUsize())")
-        assertContains(text, "return ((v).subList(r.start.toIndex(), (v).size)).size.toUsize()")
+        assertContains(text, "return v[RangeFrom(start = r.start)].len()")
     }
 
     @Test
     fun aPartOfAVectorIsWrittenInPlace() {
-        assertContains(text, "override fun set(index: Int, element: UByte): UByte = lentVec.set(index.toUsize(), element)")
-        assertContains(text, ".subList(range.start.toIndex(), ")
+        assertContains(text, "val part = v.asSliceMut().sliceMut(RangeFrom(start = range.start))")
     }
 
     private companion object {

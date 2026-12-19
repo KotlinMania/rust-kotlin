@@ -54,6 +54,7 @@ internal class CrateArrayTypes(
         val element: SynType,
         val length: Long,
         val isMutableBorrow: Boolean,
+        val isBorrow: Boolean = false,
     )
 
     private class Declared<T>(
@@ -120,7 +121,9 @@ internal class CrateArrayTypes(
             candidates
                 ?.mapNotNull { declared -> declared.value.getOrNull(index)?.let { resolve(it, declared.module) } }
                 .orEmpty()
-        return types.firstOrNull()?.takeIf { first -> types.all { it.length == first.length && it.isMutableBorrow == first.isMutableBorrow } }
+        return types.firstOrNull()?.takeIf { first ->
+            types.all { it.length == first.length && it.isBorrow == first.isBorrow && it.isMutableBorrow == first.isMutableBorrow }
+        }
     }
 
     fun resolve(type: SynType, module: List<String>?, depth: Int = 0): ArrayType? {
@@ -128,8 +131,10 @@ internal class CrateArrayTypes(
         if (depth > MAX_DEPTH) return null
         return when (val core = unwrapSynType(type)) {
             is SynType.Reference ->
-                resolve(core.elem, module, depth + 1)?.let { ArrayType(it.element, it.length, core.mutability != null) }
-            is SynType.Array -> lengthOf(core.len, module)?.let { ArrayType(core.elem, it, isMutableBorrow = false) }
+                resolve(core.elem, module, depth + 1)?.let {
+                    ArrayType(it.element, it.length, isMutableBorrow = core.mutability != null, isBorrow = true)
+                }
+            is SynType.Array -> lengthOf(core.len, module)?.let { ArrayType(core.elem, it, isMutableBorrow = false, isBorrow = false) }
             is SynType.Path -> {
                 val segments = core.unqualifiedPath()?.cleanIdentStrings() ?: return null
                 aliases.named(segments, module).singleOrNull()?.let { resolve(it.value, it.module, depth + 1) }
@@ -203,14 +208,19 @@ private fun KotlinJ2KEmitter.convertedArray(conversion: Expr.MethodCall): SynTyp
 
 /** What a slice becomes when it is converted to [type], or null where [type] is no array of a known length. */
 internal fun KotlinJ2KEmitter.sliceConversionTarget(type: SynType, selfTypeName: String?): SliceConversionTarget? {
-    val isMutableBorrow = (unwrapSynType(type) as? SynType.Reference)?.mutability != null
+    val ref = unwrapSynType(type) as? SynType.Reference
+    val isBorrow = ref != null
+    val isMutableBorrow = ref?.mutability != null
     val declared = declaredArray(type)
     if (declared != null) {
         val length = renderKotlinBound(declared.len, "", selfTypeName)
-        return SliceConversionTarget(arrayTypeOf(declared.elem, isMutableBorrow, selfTypeName), length)
+        return SliceConversionTarget(arrayTypeOf(declared.elem, isBorrow, isMutableBorrow, selfTypeName), length)
     }
     val array = crateArrayTypes()?.resolve(type, null) ?: return null
-    return SliceConversionTarget(arrayTypeOf(array.element, isMutableBorrow, selfTypeName), array.length.toString())
+    return SliceConversionTarget(
+        arrayTypeOf(array.element, array.isBorrow || isBorrow, array.isMutableBorrow || isMutableBorrow, selfTypeName),
+        array.length.toString(),
+    )
 }
 
 /** The array [type] is or borrows, through the aliases this file declares. */
@@ -234,8 +244,30 @@ internal fun KotlinJ2KEmitter.declaredArray(type: SynType, depth: Int = 0): SynT
 
 private const val MAX_ALIAS_DEPTH = 8
 
-private fun KotlinJ2KEmitter.arrayTypeOf(element: SynType, isMutableBorrow: Boolean, selfTypeName: String?): String {
+private fun KotlinJ2KEmitter.arrayTypeOf(
+    element: SynType,
+    isBorrow: Boolean,
+    isMutableBorrow: Boolean,
+    selfTypeName: String?,
+): String {
     val elementType = renderType(element, selfTypeName)
+    if (!headerContext.rawAbiMode) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        return when {
+            isMutableBorrow -> {
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceMut")
+                "SliceMut<$elementType>"
+            }
+            isBorrow -> {
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceRef")
+                "SliceRef<$elementType>"
+            }
+            else -> {
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+                "RustArray<$elementType>"
+            }
+        }
+    }
     val array = PrimitiveArrayTypeCatalog.arrayTypeForElem(elementType)
     return when {
         !isMutableBorrow -> array ?: "List<$elementType>"
@@ -316,7 +348,7 @@ private fun KotlinJ2KEmitter.calleeArrayParameter(call: Expr.Call, index: Int, s
     val path = (unwrapParenOrGroupExpr(call.func) as? Expr.Path)?.takeIf { it.qself == null }?.path ?: return null
     val callee = path.cleanIdentStrings().map { if (it == "Self") selfTypeName?.simpleKotlinTypeName() ?: it else it }
     val array = crateArrayTypes()?.parameter(callee, index) ?: return null
-    return SliceConversionTarget(arrayTypeOf(array.element, array.isMutableBorrow, selfTypeName), array.length.toString())
+    return SliceConversionTarget(arrayTypeOf(array.element, array.isBorrow, array.isMutableBorrow, selfTypeName), array.length.toString())
 }
 
 internal fun KotlinJ2KEmitter.structFieldArray(
@@ -345,8 +377,20 @@ internal fun KotlinJ2KEmitter.renderSliceConversion(conversion: Expr.MethodCall,
     val (slice, value) = renderConvertedSlice(conversion.receiver, target, indent, selfTypeName)
     val localName = allocateNonShadowingSliceLocal()
     val replacedValue = value.replaceSlicePlaceholder(localName)
+    val recvSimple =
+        inferExprRenderedType(conversion.receiver, selfTypeName)
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.asKotlinRenderedType()
+            ?.simpleName
+    val lenExpr =
+        if (!headerContext.rawAbiMode && (recvSimple == null || recvSimple in setOf("SliceRef", "SliceMut", "RustArray"))) {
+            "$localName.len.toInt()"
+        } else {
+            "$localName.size"
+        }
     return "run { val $localName = $slice; " +
-        "if ($localName.size == ${target.length}) $result.Ok$types($replacedValue) else $result.Err$types($error(Unit)) }"
+        "if ($lenExpr == ${target.length}) $result.Ok$types($replacedValue) else $result.Err$types($error(Unit)) }"
 }
 
 /** `slice.try_into().unwrap()` for an array type, which Rust panics on where the length differs. */
@@ -360,7 +404,19 @@ internal fun KotlinJ2KEmitter.renderUnwrappedSliceConversion(
     if (isRangeOfLength(conversion.receiver, target.length, selfTypeName)) return value.replaceFirst("slice", slice)
     val localName = allocateNonShadowingSliceLocal()
     val replacedValue = value.replaceSlicePlaceholder(localName)
-    return "run { val $localName = $slice; check($localName.size == ${target.length}); $replacedValue }"
+    val recvSimple =
+        inferExprRenderedType(conversion.receiver, selfTypeName)
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.asKotlinRenderedType()
+            ?.simpleName
+    val lenExpr =
+        if (!headerContext.rawAbiMode && (recvSimple == null || recvSimple in setOf("SliceRef", "SliceMut", "RustArray"))) {
+            "$localName.len.toInt()"
+        } else {
+            "$localName.size"
+        }
+    return "run { val $localName = $slice; check($lenExpr == ${target.length}); $replacedValue }"
 }
 
 private fun KotlinJ2KEmitter.allocateNonShadowingSliceLocal(): String {
@@ -406,6 +462,12 @@ private fun KotlinJ2KEmitter.renderConvertedSlice(
     val type = inferExprRenderedType(receiver, selfTypeName)?.removeSuffix("?")?.trim()
     val value =
         when {
+            !headerContext.rawAbiMode && target.renderedType.startsWith("RustArray<") -> {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+                "RustArray.fromSliceCopy(slice)"
+            }
+            !headerContext.rawAbiMode && (target.renderedType.startsWith("SliceRef<") || target.renderedType.startsWith("SliceMut<")) -> "slice"
             type == target.renderedType -> if (type in PRIMITIVE_ARRAY_TYPES) "slice.copyOf()" else "slice"
             target.renderedType in PRIMITIVE_ARRAY_TYPES -> "slice.${PrimitiveArrayTypeCatalog.toArrayMethodName(target.renderedType)}()"
             type in PRIMITIVE_ARRAY_TYPES -> renderLiveArrayView("slice", type) ?: "slice.toMutableList()"
@@ -438,6 +500,7 @@ internal fun KotlinJ2KEmitter.tryExtractMutableSliceAsArrayArg(
     indent: String,
     selfTypeName: String?,
 ): Triple<String, String, String>? {
+    if (!headerContext.rawAbiMode) return null
     val borrow = parameterType?.let(::unwrapSynType) as? SynType.Reference ?: return null
     if (borrow.mutability == null) return null
     val element = declaredArray(borrow)?.elem ?: crateArrayTypes()?.resolve(borrow, null)?.element ?: return null

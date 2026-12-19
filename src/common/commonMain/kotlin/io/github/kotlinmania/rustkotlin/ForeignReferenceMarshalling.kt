@@ -9,7 +9,7 @@ import io.github.kotlinmania.syn.SynType
  * of one of these keeps the conversion it had.
  */
 private val ADDRESS_CARRYING_RENDERED_TYPES =
-    setOf("ConstPtr", "MutPtr", "MutRef", "Ref", "SliceRef", "SliceMut", "RustMutableReference", "NonNull", "String", "Long", "List", "MutableList")
+    setOf("ConstPtr", "MutPtr", "MutRef", "Ref", "SliceRef", "SliceMut", "RustArray", "RustMutableReference", "NonNull", "String", "Long", "List", "MutableList")
 
 /** What a foreign parameter is when its Rust type is a reference and its Kotlin form is an object. */
 internal data class ForeignObjectReference(
@@ -116,6 +116,22 @@ private fun KotlinJ2KEmitter.objectCopyRecipe(
         val field = arrayNewtype.substringBefore(':')
         val arrayKt = arrayNewtype.substringAfter(':')
         val valueLocal = "${paramName}Value"
+        if (!headerContext.rawAbiMode) {
+            val layoutName =
+                if (arrayKt.startsWith("RUST_ARRAY:")) {
+                    arrayKt.removePrefix("RUST_ARRAY:")
+                } else {
+                    val elemKt = PrimitiveArrayTypeCatalog.elemType(arrayKt, "Float") ?: "UByte"
+                    PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[elemKt] ?: "U8"
+                }
+            return ByReferenceMarshalSpec(
+                valueLocal = valueLocal,
+                valueInit = "$paramName.$field",
+                layoutExpr = "RustArray.typeLayout(PrimitiveLayouts.$layoutName, $valueLocal.len.toInt())",
+                copyBack = if (isMut) listOf("$paramName.$field = $after") else emptyList(),
+                imports = listOf("$coreNs.array.RustArray", "$coreNs.mem.PrimitiveLayouts"),
+            )
+        }
         return ByReferenceMarshalSpec(
             valueLocal = valueLocal,
             valueInit = "$paramName.$field",

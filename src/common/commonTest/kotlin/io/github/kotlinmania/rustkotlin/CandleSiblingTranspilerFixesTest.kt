@@ -231,7 +231,7 @@ class CandleSiblingTranspilerFixesTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust))
-        assertContains(kt, "readU16TFn: (List<UByte>) -> UShort")
+        assertContains(kt, "readU16TFn: (SliceRef<UByte>) -> UShort")
         assertContains(kt, "zeroTFn: () -> T")
         assertContains(kt, "vecDotTFn: (ConstPtr, ConstPtr, T, Usize) -> Unit")
         assertFalse(kt.contains("(Any?) -> Any?"), "Must not fall back to unary (Any?) -> Any?:\n$kt")
@@ -269,13 +269,10 @@ class CandleSiblingTranspilerFixesTest {
                 recognizeRust(rust),
                 FileHeaderContext(finalClasses = true),
             )
-        assertContains(kt, "val utmp = UIntArray(4) { 0u }")
-        assertContains(kt, "utmp.slice(1 until 3).toMutableList()")
-        assertContains(kt, "utmp[(1) + subIdx0] = subSlice0[subIdx0]")
-        assertContains(kt, "v.asSlice().subList(1, 3).toMutableList()")
-        assertContains(kt, "v.set(((1) + subIdx0).toUsize(), subSlice0[subIdx0])")
-        assertContains(kt, "arr.sliceArray(0 until 2)")
-        assertContains(kt, ".copyInto(arr, destinationOffset = 0)")
+        assertContains(kt, "var utmp = RustArray.zeroed(4, PrimitiveLayouts.U32)")
+        assertContains(kt, "fillWindow(utmp.sliceMut(Range(start = 1u.toUsize(), end = 3u.toUsize())))")
+        assertContains(kt, "fillWindow(v.asSliceMut().sliceMut(Range(start = 1u.toUsize(), end = 3u.toUsize())))")
+        assertContains(kt, "arr.sliceMut(Range(start = 0u.toUsize(), end = 2u.toUsize()))")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "mutableSubsliceBorrow")
     }
 
@@ -491,8 +488,8 @@ class CandleSiblingTranspilerFixesTest {
         assertContains(productKt, "import io.github.kotlinmania.rustlang.core.mem.withStackFrame")
         assertContains(productKt, "localStorageL5C4.asMutPtr()")
         assertContains(productKt, "localStorageL5C4.asPtr()")
-        assertContains(productKt, "allocMutPtr(dst)")
-        assertContains(productKt, "allocPtr(dst)")
+        assertContains(productKt, "dst.asMutPtr()")
+        assertContains(productKt, "dst.asPtr()")
         assertContains(productKt, "toRawBits().toUInt()")
         assertFalse(productKt.contains("var scratch by "), "Unused delegated scratch local must be omitted:\n$productKt")
         assertFalse(productKt.contains("var bits by "), "Unused delegated bits local must be omitted:\n$productKt")
@@ -575,9 +572,9 @@ class CandleSiblingTranspilerFixesTest {
             )
         assertTrue(inlineTranslation != null, "Expected inline tests to be emitted")
         val inlineKt = inlineTranslation.text
-        assertContains(inlineKt, "UByteArray(32) { 0u.toUByte() }")
-        assertContains(inlineKt, "listOf(I128(0x0L, 0x0uL), I128(0x0L, 0x1uL))")
-        assertContains(inlineKt, "listOf(1u.toUByte(), 2u.toUByte())")
+        assertContains(inlineKt, "RustArray.zeroed(32, PrimitiveLayouts.U8)")
+        assertContains(inlineKt, "RustArray.of(PrimitiveLayouts.U8, 0u.toUByte(), 1u.toUByte())")
+        assertContains(inlineKt, "RustArray.of(PrimitiveLayouts.U8, 1u.toUByte(), 2u.toUByte())")
         assertContains(inlineKt, "0x0201u.toUShort()")
         assertContains(inlineKt, "public fun directOrderRoundtrip()")
         assertContains(inlineKt, "import io.github.kotlinmania.quickcheck.Arbitrary")

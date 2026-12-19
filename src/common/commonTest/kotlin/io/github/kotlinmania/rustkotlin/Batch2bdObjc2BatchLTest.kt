@@ -363,7 +363,7 @@ class Batch2bdObjc2BatchLTest {
         val traitsFunctionsKt = out.entries.firstOrNull { it.key.endsWith("Traits.kt") }?.value
         assertNotNull(traitsFunctionsKt, out.keys.toString())
         assertContains(traitsFunctionsKt, "r.downcast<AnyObject, FakeSubclass>({ FakeSubclass.cls() }).unwrap()")
-        assertContains(traitsFunctionsKt, "emptyList<Usize>()")
+        assertContains(traitsFunctionsKt, "RustArray.zeroed(0, PrimitiveLayouts.USIZE)")
         assertContains(traitsFunctionsKt, "= \"bitfield\"")
 
         val convertFunctionsKt = out.entries.firstOrNull { it.key.endsWith("Convert.kt") }?.value

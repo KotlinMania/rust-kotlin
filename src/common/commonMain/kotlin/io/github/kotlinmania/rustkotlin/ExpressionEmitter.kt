@@ -132,6 +132,234 @@ private fun KotlinJ2KEmitter.renderRepeatCollectionExpr(
     return "run { val $tmp = $elemText; $ctorName($lenText) { ${copyRepeatedValue(repExpr, tmp)} } }"
 }
 
+internal fun KotlinJ2KEmitter.isZeroLiteralExpr(expr: Expr): Boolean =
+    when (val u = unwrapParenOrGroupExpr(expr)) {
+        is Expr.Lit ->
+            when (val lit = u.lit) {
+                is Lit.Int -> lit.value.base10Digits().let { it.isNotEmpty() && it.all { ch -> ch == '0' || ch == '_' } }
+                is Lit.Float -> lit.value.base10Digits().let { it.isNotEmpty() && it.all { ch -> ch == '0' || ch == '.' || ch == '_' } }
+                is Lit.Bool -> !lit.value.value()
+                else -> false
+            }
+        else -> false
+    }
+
+private fun KotlinJ2KEmitter.unwrapNativeArrayOrSliceElem(renderedType: String?): String? {
+    val expanded = expandValueAlias(renderedType?.removeSuffix("?")?.trim()) ?: return null
+    val parsed = expanded.asKotlinRenderedType() ?: return null
+    if (parsed.simpleName in setOf("RustArray", "SliceRef", "SliceMut")) {
+        return parsed.typeArgs
+            .singleOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != "*" }
+    }
+    return null
+}
+
+private fun KotlinJ2KEmitter.renderNativeRustArrayOrRepeatExpr(
+    containerExpr: Expr,
+    elems: List<Expr>?,
+    repeatSpec: Pair<Expr, Expr>?,
+    indent: String,
+    selfTypeName: String?,
+): String {
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val rawTarget = currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+    val targetTy = expandValueAlias(rawTarget)
+    val effectiveContainerTy =
+        targetTy ?: currentEnclosingReturnRenderedType
+            ?.takeIf { callArgumentNestingDepth == 0 && !inLocalInitializerPosition }
+            ?.removeSuffix("?")
+            ?.trim()
+    val targetHead = effectiveContainerTy?.asKotlinRenderedType()?.simpleName
+    val synContainer = expressionTypes?.typeOf(containerExpr)?.let(::unwrapSynType)
+    val synElem =
+        when (synContainer) {
+            is SynType.Array -> synContainer.elem
+            is SynType.Slice -> synContainer.elem
+            is SynType.Reference -> {
+                when (val inner = unwrapSynType(synContainer.elem)) {
+                    is SynType.Array -> inner.elem
+                    is SynType.Slice -> inner.elem
+                    else -> null
+                }
+            }
+            else -> null
+        }
+    val repeatOrFirstVariantOwner =
+        (repeatSpec?.first ?: elems?.firstOrNull())?.let { sample ->
+            val rendered = withExpectedTargetAndKind(null, null) { renderExpr(sample, indent, selfTypeName) }
+            val prefix = rendered.substringBefore('(').trim()
+            if ('.' in prefix && '<' !in prefix) {
+                val ownerPart = prefix.substringBeforeLast('.').trim()
+                val variantPart = prefix.substringAfterLast('.').trim()
+                val ownerSimple = ownerPart.substringAfterLast('.')
+                val isEnumOrSealedVariant =
+                    ownerPart.isNotEmpty() &&
+                        variantPart.isNotEmpty() &&
+                        variantPart.first().isUpperCase() &&
+                        !isScreamingSnakeIdent(variantPart) &&
+                        ownerSimple.isNotEmpty() &&
+                        ownerSimple.first().isUpperCase() &&
+                        resolveNumericKind(ownerSimple) == null &&
+                        ownerSimple !in NON_SEALED_VARIANT_OWNER_BUILTINS &&
+                        (
+                            ownerSimple in inspector.enumTypeNames ||
+                                ownerSimple in headerContext.crateSymbolSubpackages ||
+                                inferExprRenderedType(sample, selfTypeName)?.removeSuffix("?")?.trim()?.substringAfterLast('.') == ownerSimple
+                        )
+                if (isEnumOrSealedVariant) ownerPart else null
+            } else {
+                null
+            }
+        }
+    val elemLitFallback =
+        (repeatSpec?.first ?: elems?.firstOrNull())?.let { sample ->
+            when (val lit = (unwrapParenOrGroupExpr(sample) as? Expr.Lit)?.lit) {
+                is Lit.Char -> if (lit.value.value() > 0xFFFF) "Int" else "Char"
+                is Lit.Float -> if (lit.value.suffix().isEmpty()) "Double" else null
+                is Lit.Bool -> "Boolean"
+                is Lit.Str -> "String"
+                else -> null
+            }
+        }
+    val baseElemRendered =
+        unwrapNativeArrayOrSliceElem(effectiveContainerTy)
+            ?: synElem?.let { renderType(it, selfTypeName).trim() }
+            ?: elems?.let { inferUnifiedResultSiblingElementType(it, selfTypeName) }
+            ?: elems?.let { inferTaggedOptionSiblingElementType(it, selfTypeName) }
+            ?: elems?.firstNotNullOfOrNull { inferExplicitArrayElementRenderedType(it, selfTypeName) }
+            ?: repeatSpec?.let { inferExplicitArrayElementRenderedType(it.first, selfTypeName) }
+            ?: inferredRenderedType(containerExpr, selfTypeName)?.let(::unwrapNativeArrayOrSliceElem)
+            ?: (elems?.firstOrNull()?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() })
+            ?: (repeatSpec?.first?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() })
+            ?: repeatOrFirstVariantOwner
+            ?: elemLitFallback
+            ?: "UByte"
+    val widenedToSliceRef =
+        elems != null &&
+            elems.size > 1 &&
+            baseElemRendered.startsWith("RustArray<") &&
+            baseElemRendered.endsWith(">") &&
+            elems.any { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim()?.startsWith("SliceRef<") == true }
+    val elemRendered =
+        if (widenedToSliceRef) {
+            "SliceRef<${baseElemRendered.removePrefix("RustArray<").removeSuffix(">").trim()}>"
+        } else {
+            baseElemRendered
+        }
+    val elemKind = resolveNumericKind(elemRendered)
+    val layoutExpr = resolveRustArrayElementLayoutExpr(if (widenedToSliceRef) null else synElem, elemRendered, selfTypeName)
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+    val prevParseTarget = currentExpectedParseTargetType
+    currentExpectedParseTargetType = elemRendered
+    try {
+        if (elems != null) {
+            if (elems.isEmpty()) {
+                return when (targetHead) {
+                    "SliceRef" -> {
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceRef")
+                        "SliceRef.empty($layoutExpr)"
+                    }
+                    "SliceMut" -> {
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceMut")
+                        "SliceMut.emptyMut($layoutExpr)"
+                    }
+                    else -> "RustArray.zeroed(0, $layoutExpr)"
+                }
+            }
+            if (elems.size >= 128 && (elemKind == NumericKind.U8 || elemKind == NumericKind.I8)) {
+                val isSigned = elemKind == NumericKind.I8
+                val hexAll = extractCompactByteHex(elems, isSigned = isSigned, isUnsigned = !isSigned)
+                if (hexAll != null) {
+                    val chunks = hexAll.chunked(128)
+                    val hexVar = "hex${closureLabelCounter++}"
+                    val innerIndent = "$indent    "
+                    val chunkIndent = "$indent        "
+                    val conv = if (isSigned) "toByte" else "toUByte"
+                    return buildString {
+                        appendLine("run {")
+                        appendLine("${innerIndent}val $hexVar =")
+                        appendLine("${chunkIndent}arrayOf(")
+                        for (chunk in chunks) {
+                            appendLine("$chunkIndent    \"$chunk\",")
+                        }
+                        appendLine("$chunkIndent).joinToString(\"\")")
+                        appendLine(
+                            "${innerIndent}RustArray.allocate($hexVar.length / 2, $layoutExpr) { i -> (($hexVar[i * 2].digitToInt(16) shl 4) or $hexVar[i * 2 + 1].digitToInt(16)).$conv() }",
+                        )
+                        append("$indent}")
+                    }
+                }
+            }
+            val elemItems = elems.map { elem -> renderNarrowCoercedNumericExpr(elem, elemKind, indent, selfTypeName) }
+            val renderedElems = elemItems.joinToString(", ")
+            return if (elemItems.size >= 4 && renderedElems.length >= 160 && '\n' !in renderedElems) {
+                val itemIndent = "$indent    "
+                "RustArray.of(\n$itemIndent$layoutExpr,\n$itemIndent${elemItems.joinToString(",\n$itemIndent")},\n$indent)"
+            } else {
+                "RustArray.of($layoutExpr, $renderedElems)"
+            }
+        }
+        val (repExpr, lenExpr) = repeatSpec!!
+        val renderedElem = renderNarrowCoercedNumericExpr(repExpr, elemKind, indent, selfTypeName)
+        val len = normalizeArrayLengthToIntExpr(renderTypedNumericInitializer(lenExpr, NumericKind.I32, indent, selfTypeName), lenExpr, selfTypeName)
+        if (isZeroLiteralExpr(repExpr) && (elemKind != null || elemRendered == "Boolean")) {
+            return "RustArray.zeroed($len, $layoutExpr)"
+        }
+        if (isSafeInlineRepeatOperand(repExpr)) {
+            return if (elemKind != null || elemRendered == "Boolean" || elemRendered == "Char") {
+                "RustArray.filled($len, $renderedElem, $layoutExpr)"
+            } else {
+                "RustArray.allocate($len, $layoutExpr) { $renderedElem }"
+            }
+        }
+        if (isDirectDivergingRenderedExpr(repExpr, renderedElem)) {
+            return renderedElem
+        }
+        val tmp = "repeatElem${closureLabelCounter++}"
+        return "run { val $tmp = $renderedElem; RustArray.allocate($len, $layoutExpr) { ${copyRepeatedValue(repExpr, tmp)} } }"
+    } finally {
+        currentExpectedParseTargetType = prevParseTarget
+    }
+}
+
+internal fun KotlinJ2KEmitter.renderUsizeRangeObject(
+    rangeExpr: Expr.Range,
+    indent: String,
+    selfTypeName: String?,
+): String {
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val startUsize = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.USIZE, indent, selfTypeName) }
+    val endUsize = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.USIZE, indent, selfTypeName) }
+    return when {
+        startUsize == null && endUsize == null -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeFull")
+            "RangeFull()"
+        }
+        startUsize != null && endUsize == null -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeFrom")
+            "RangeFrom(start = $startUsize)"
+        }
+        startUsize == null && endUsize != null && rangeExpr.limits is RangeLimits.HalfOpen -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeTo")
+            "RangeTo(end = $endUsize)"
+        }
+        startUsize == null && endUsize != null && rangeExpr.limits is RangeLimits.Closed -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeToInclusive")
+            "RangeToInclusive(end = $endUsize)"
+        }
+        startUsize != null && endUsize != null && rangeExpr.limits is RangeLimits.HalfOpen -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Range")
+            "Range(start = $startUsize, end = $endUsize)"
+        }
+        else -> {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeInclusive")
+            "RangeInclusive.new($startUsize, $endUsize)"
+        }
+    }
+}
+
 private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     containerExpr: Expr,
     elems: List<Expr>?,
@@ -139,6 +367,9 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     indent: String,
     selfTypeName: String?,
 ): String {
+    if (!headerContext.rawAbiMode) {
+        return renderNativeRustArrayOrRepeatExpr(containerExpr, elems, repeatSpec, indent, selfTypeName)
+    }
     val targetTy = expandValueAlias(currentExpectedParseTargetType?.removeSuffix("?")?.trim())
     val effectiveContainerTy =
         targetTy ?: currentEnclosingReturnRenderedType
@@ -310,13 +541,21 @@ private fun KotlinJ2KEmitter.renderGrowingVec(expr: Expr, indent: String, selfTy
     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.convert.AsMut")
     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.traits.collect.Extend")
     val iterators = "$coreNs.iter.traits"
+    val asMutTarget = if (headerContext.rawAbiMode) "MutableList<$elem>" else "SliceMut<$elem>"
+    val asMutBody =
+        if (headerContext.rawAbiMode) {
+            renderVecView("grownVec", elem)
+        } else {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceMut")
+            "grownVec.asSliceMut()"
+        }
     val members =
         listOf(
-            "override fun asMut(): MutableList<$elem> = ${renderVecView("grownVec", elem)}",
+            "override fun asMut(): $asMutTarget = $asMutBody",
             "override fun <IntoIter, I : $iterators.collect.IntoIterator<$elem, IntoIter>> extend(iter: I) where IntoIter : $iterators.iterator.Iterator<IntoIter, $elem> " +
                 "{ val items = iter.intoIter(); while (true) grownVec.push(items.next() ?: break) }",
         )
-    return "run { val grownVec = ${renderExprForm(lent, indent, selfTypeName)}; object : AsMut<MutableList<$elem>>, Extend<$elem> { ${members.joinToString("; ")} } }"
+    return "run { val grownVec = ${renderExprForm(lent, indent, selfTypeName)}; object : AsMut<$asMutTarget>, Extend<$elem> { ${members.joinToString("; ")} } }"
 }
 
 private val NON_SEALED_VARIANT_OWNER_BUILTINS: Set<String> =
@@ -557,36 +796,18 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                                             extractDirectOwnerTypeName(impl.selfType, impl.generics) == ownerBase
                                     }
                             )
-                    if (isCustomIndexImplType) {
-                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-                        val startUsize = indexExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.USIZE, indent, selfTypeName) }
-                        val endUsize = indexExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.USIZE, indent, selfTypeName) }
-                        when {
-                            startUsize == null && endUsize == null -> {
-                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeFull")
-                                "$base[RangeFull()]"
-                            }
-                            startUsize != null && endUsize == null -> {
-                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeFrom")
-                                "$base[RangeFrom(start = $startUsize)]"
-                            }
-                            startUsize == null && endUsize != null && indexExpr.limits is RangeLimits.HalfOpen -> {
-                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeTo")
-                                "$base[RangeTo(end = $endUsize)]"
-                            }
-                            startUsize == null && endUsize != null && indexExpr.limits is RangeLimits.Closed -> {
-                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeToInclusive")
-                                "$base[RangeToInclusive(end = $endUsize)]"
-                            }
-                            startUsize != null && endUsize != null && indexExpr.limits is RangeLimits.HalfOpen -> {
-                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Range")
-                                "$base[Range(start = $startUsize, end = $endUsize)]"
-                            }
-                            else -> {
-                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeInclusive")
-                                "$base[RangeInclusive.new($startUsize, $endUsize)]"
-                            }
-                        }
+                    val isNativeSliceOrArrayBase =
+                        !headerContext.rawAbiMode &&
+                            ownerBase in setOf("SliceRef", "SliceMut", "RustArray")
+                    if (isNativeSliceOrArrayBase) {
+                        val rangeObj = renderUsizeRangeObject(indexExpr, indent, selfTypeName)
+                        "$base[$rangeObj]"
+                    } else if (!headerContext.rawAbiMode && isVecBase) {
+                        val rangeObj = renderUsizeRangeObject(indexExpr, indent, selfTypeName)
+                        val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
+                        "$baseAtom.asSliceRef()[$rangeObj]"
+                    } else if (isCustomIndexImplType) {
+                        "$base[${renderUsizeRangeObject(indexExpr, indent, selfTypeName)}]"
                     } else {
                         val start = indexExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
                         val end = indexExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
@@ -668,7 +889,14 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                             baseTyForIdx?.startsWith("List<") == true ||
                             baseTyForIdx?.startsWith("MutableList<") == true
                     val isHeldRange = idxParsed?.singleArgOf("Range") == "Usize"
-                    if (isUsizeRustRange && isListLikeBase) {
+                    val isNativeSliceBase =
+                        !headerContext.rawAbiMode &&
+                            baseTyForIdx?.headKotlinTypePath()?.simpleKotlinTypeName() in setOf("SliceRef", "SliceMut", "RustArray")
+                    if (isNativeSliceBase && isUsizeRustRange) {
+                        val range = renderExpr(indexExpr, indent, selfTypeName)
+                        val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
+                        "$baseAtom[$range]"
+                    } else if (isUsizeRustRange && isListLikeBase) {
                         val range = renderExpr(indexExpr, indent, selfTypeName)
                         val rangeAtom = atomicRecvExpr(indexExpr, range)
                         val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
@@ -711,7 +939,7 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         val ownerBase = baseTyForIdx?.headKotlinTypePath()?.simpleKotlinTypeName()
                         val hasExplicitIndexMethod =
                             ownerBase != null &&
-                                ownerBase !in setOf("List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "String", "Vec") &&
+                                ownerBase !in setOf("List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "String", "Vec", "SliceRef", "SliceMut", "RustArray") &&
                                 "index" in inspector.instanceMethodsByType[ownerBase].orEmpty() &&
                                 "get" in inspector.instanceMethodsByType[ownerBase].orEmpty()
                         if (hasExplicitIndexMethod) {

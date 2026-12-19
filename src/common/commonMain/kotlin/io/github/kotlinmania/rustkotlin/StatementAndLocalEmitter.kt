@@ -953,7 +953,7 @@ private class BlockEmissionScope(
         if (localStmt.pat is Pat.TypeAscription) return null
         (emitter.unwrapTransparentPat(localStmt.pat) as? Pat.Ident)?.takeIf { it.subpat == null } ?: return null
         val init = localStmt.init?.expr?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Lit ?: return null
-        return "List<UByte>".takeIf { init.lit is Lit.ByteStr }
+        return (if (emitter.headerContext.rawAbiMode) "List<UByte>" else "SliceRef<UByte>").takeIf { init.lit is Lit.ByteStr }
     }
 
     /** The type a local that converts to its use must have, read from the statement that ends this block. */
@@ -2124,6 +2124,8 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
         // A byte-string literal is written for the type asked of it; the local has the type it was written as.
         val writtenAs =
             when {
+                rhs.startsWith("SliceRef.staticBytes(") || rhs.startsWith("SliceRef.staticUBytes(") -> "SliceRef<UByte>"
+                rhs.startsWith("RustArray.fromUtf8(") || rhs.startsWith("RustArray.of(PrimitiveLayouts.U8,") -> "RustArray<UByte>"
                 rhs.endsWith(".encodeToByteArray().map { it.toUByte() }") -> "List<UByte>"
                 rhs.endsWith(".asList()") -> "List<UByte>"
                 rhs.endsWith(".toMutableList()") -> "MutableList<UByte>"
@@ -3228,7 +3230,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     if (diverge == null) rhs = copyBoundValue(initExpr, rhs, isMutablePattern(pat), remainingStmts, selfTypeName)
     val arrayPointee = arrayBehindPointer(initExpr, indent, selfTypeName) ?: arrayBehindPointerLocal(initExpr)
     val enclosesRawPointerReturn = enclosingFunctionReturnsRawPointer(selfTypeName)
-    if (diverge == null && !enclosesRawPointerReturn && arrayPointee != null && rhs.endsWith(".asMutPtr()")) {
+    if (diverge == null && !enclosesRawPointerReturn && arrayPointee != null && !arrayPointee.isNativeSlice && rhs.endsWith(".asMutPtr()")) {
         if (arrayPointee.needsStackFrameAlloc && arrayPointee.layout != null) {
             currentBlockUsesStackFrame = true
             recordMemberResolvedCoreExt("asMutPtr")
@@ -3237,7 +3239,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             currentBlockUsesStackFrame = true
             rhs = "$currentBlockStackFrameVar.allocMutPtr(${arrayPointee.text})"
         }
-    } else if (diverge == null && arrayPointee != null && arrayPointee.needsStackFrameAlloc && arrayPointee.layout != null && rhs.endsWith(".asMutPtr()")) {
+    } else if (diverge == null && arrayPointee != null && !arrayPointee.isNativeSlice && arrayPointee.needsStackFrameAlloc && arrayPointee.layout != null && rhs.endsWith(".asMutPtr()")) {
         currentBlockUsesStackFrame = true
         recordMemberResolvedCoreExt("asMutPtr")
         rhs = "$currentBlockStackFrameVar.allocSlice(${arrayPointee.layout}, ${arrayPointee.text}.size) { ${arrayPointee.text}[it] }.asMutPtr()"
@@ -5110,8 +5112,17 @@ private object AddressableLocalLowering : LocalBindingLowering() {
                     arrayElementLayoutExpr
                         ?: emitter.sourcePointerLayout(sourceType.elem, selfTypeName)
                         ?: emitter.resolveRenderedTypeLayoutExpr(elemRendered)
+                val isNativeInit =
+                    !emitter.headerContext.rawAbiMode &&
+                        (
+                            type.asKotlinRenderedType()?.simpleName in setOf("RustArray", "SliceRef", "SliceMut") ||
+                                rhs.startsWith("RustArray.") ||
+                                rhs.startsWith("SliceRef.") ||
+                                rhs.startsWith("SliceMut.")
+                        )
+                val initSize = if (isNativeInit) "initSlice.len.toInt()" else "initSlice.size"
                 val storageInit =
-                    "($rhs).let { initSlice -> ${emitter.currentBlockStackFrameVar}.allocSlice($elemLayout, initSlice.size) { initSlice[it] } }"
+                    "($rhs).let { initSlice -> ${emitter.currentBlockStackFrameVar}.allocSlice($elemLayout, $initSize) { initSlice[it] } }"
                 "${indent}val $storage = $storageInit"
             } else {
                 emitter.currentStackMutRefLocals = emitter.currentStackMutRefLocals + (boundName to storage)

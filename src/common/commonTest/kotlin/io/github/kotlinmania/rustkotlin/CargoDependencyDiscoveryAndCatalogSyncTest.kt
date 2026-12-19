@@ -1537,8 +1537,8 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
                 ),
             )
         assertTrue(
-            result.text.contains("state.firstOrNull()?.let"),
-            "Expected slice.first() to lower to firstOrNull():\n${result.text}",
+            result.text.contains("state.first()?.let"),
+            "Expected slice.first() to lower to state.first():\n${result.text}",
         )
         assertFalse(
             result.text.contains("used.toInt()"),

@@ -136,11 +136,8 @@ class TranslatorSemanticsFixesTest {
                 }
                 """.trimIndent(),
             ).text
-        assertContains(kt, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocMutPtr(buf)")
-        assertContains(kt, "PrimitiveLayouts.U8.readNative(subSlice0.rawAddress + subIdx0 * PrimitiveLayouts.U8.strideBytes)")
-        assertContains(kt, "PairItem.typeLayout()")
-        assertContains(kt, "val subSlice0 = callFrame.allocSlice(PairItem.typeLayout(), items.size) { items[it] }.asMutPtr()")
-        assertContains(kt, "PairItem.typeLayout().readNative(subSlice0.rawAddress + subIdx0 * PairItem.typeLayout().strideBytes)")
+        assertContains(kt, "libcFillBytes(buf.asMutPtr(), buf.len()).toInt()")
+        assertContains(kt, "public fun callStructs(items: SliceMut<PairItem>)")
     }
 
     @Test
@@ -183,7 +180,7 @@ class TranslatorSemanticsFixesTest {
                 }
                 """.trimIndent(),
             ).text
-        assertContains(kt, "AlignedTypeLayout(TransparentTypeLayout(PrimitiveArrayLayouts.uLongArray(1)")
+        assertContains(kt, "AlignedTypeLayout(TransparentTypeLayout(RustArray.typeLayout(PrimitiveLayouts.U64, 1)")
         assertContains(kt, "MultiAligned.typeLayout(n = 2u.toUsize())")
         assertContains(kt, "public val ALIGN_CHECK: Unit = check(alignOf<AlignedStorage>(")
         assertContains(kt, "PrimitiveLayouts.USIZE.sizeBytes.toUsize()")
@@ -579,7 +576,7 @@ class TranslatorSemanticsFixesTest {
 
         assertContains(commonText, "toCUint()")
         assertContains(commonText, ".toUByte().toCUshort()")
-        assertContains(commonText, "public var words: MutableList<CUlong>")
+        assertContains(commonText, "public var words: RustArray<CUlong> = wordsCtorArg")
         assertContains(commonText, "(PrimitiveLayouts.C_ULONG).readNative")
         assertFalse("PrimitiveLayouts.U64.readNative" in commonText, commonText)
         assertFalse("pad.clone()" in commonText, commonText)
@@ -750,19 +747,19 @@ class TranslatorSemanticsFixesTest {
         assertContains(edgeKt, "(PrimitiveLayouts.C_UINT).readNative")
 
         // Padding::uninit, [0; 4], [0, 1, 2, 3] for MutableList<CChar>
-        assertContains(edgeKt, "pad = mutableListOf()")
-        assertContains(edgeKt, "MutableList(4)")
-        assertContains(edgeKt, "mutableListOf(0.toCChar()")
+        assertContains(edgeKt, "pad = RustArray.zeroed(0, PrimitiveLayouts.C_CHAR)")
+        assertContains(edgeKt, "RustArray.zeroed(4, PrimitiveLayouts.C_CHAR)")
+        assertContains(edgeKt, "RustArray.of(PrimitiveLayouts.C_CHAR, 0.toCChar()")
 
         // 2D list, alias list, union list readNative
-        assertContains(edgeKt, ".map { it.toMutableList() }")
-        assertContains(edgeKt, "toMutableList()")
+        assertContains(edgeKt, "RustArray.typeLayout(RustArray.typeLayout(PrimitiveLayouts.C_CHAR, 2), 2)")
+        assertContains(edgeKt, "(RustArray.typeLayout(PrimitiveLayouts.C_CHAR, 4)).readNative(addr)")
 
         // Transparent array wrapper wraps fixedListTypeLayout in TransparentTypeLayout
-        assertContains(edgeKt, "TransparentTypeLayout<MutableList<CUchar>, List<CUchar>>(fixedListTypeLayout(")
+        assertContains(edgeKt, "TransparentTypeLayout(AlignedTypeLayout(RustArray.typeLayout(PrimitiveLayouts.C_UCHAR, 16)")
 
         // syscall arg0 as CLong and MutableList<CLong> readback uses PrimitiveLayouts.C_LONG
-        assertContains(edgeKt, "PrimitiveLayouts.C_LONG.readNative")
+        assertContains(edgeKt, "syscall(SYS_CALL_NO.toInt().toCLong(), args[RangeFull()].asMutPtr().rawAddress)")
 
         // if/else branch joint CInt numeric kind
         assertContains(edgeKt, "0.toCInt()")
@@ -990,7 +987,7 @@ class TranslatorSemanticsFixesTest {
         assertFalse("import io.github.kotlinmania.rustlang.core.fmt.fmt" in kt, kt)
         assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in kt, kt)
         assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in kt, kt)
-        assertContains(kt, "xs.size.toUsize()")
+        assertContains(kt, "xs.len()")
     }
 
     @Test
@@ -1041,7 +1038,7 @@ class TranslatorSemanticsFixesTest {
         assertFalse(Regex("""\breturn if \(cond\)""").containsMatchIn(demo), demo)
         assertContains(demo, "val (head, _) =")
         assertContains(demo, "for (ignored in 0 until 3)")
-        assertContains(demo, "check(slice.size.toUsize() >= 2u)")
+        assertContains(demo, "check(slice.len() >= 2u)")
         assertFalse("_checked" in demo, demo)
         assertContains(demo, "val unchanged")
     }
@@ -1101,12 +1098,11 @@ class TranslatorSemanticsFixesTest {
                     """.trimIndent(),
             )
         val helper = file("common/commonMain:helper/Helper.kt")
-        assertContains(helper, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocMutPtr(dst); val subSlice1 = callFrame.allocPtr(a); val subSlice2 = callFrame.allocPtr(b)")
-        assertContains(helper, "callFrame1 -> val subSliceNested10 = callFrame1.allocMutPtr(dst)")
-        assertContains(helper, "withStackFrame { stackFrame2 ->")
-        assertContains(helper, "val inner = stackFrame2.allocPtr(nestedArg)")
-        assertContains(helper, "val localPtr = stackFrame1.allocPtr(x)")
-        assertContains(helper, "fun returningPtrKeepsHeapAlloc(s: List<UByte>): ConstPtr = s.asPtr()")
+        assertContains(helper, "cXor(dst.asMutPtr(), a.asPtr(), b.asPtr(), dst.len())")
+        assertContains(helper, "cXor(dst.asMutPtr(), b.asPtr(), run {")
+        assertContains(helper, "val inner = nestedArg.asPtr()")
+        assertContains(helper, "val localPtr = x.asPtr()")
+        assertContains(helper, "fun returningPtrKeepsHeapAlloc(s: SliceRef<UByte>): ConstPtr = s.asPtr()")
         assertContains(helper, "linearSliceView(s.asPtr()")
     }
 
@@ -1160,7 +1156,6 @@ class TranslatorSemanticsFixesTest {
         assertFalse("UNUSED_CONST" in user, user)
         assertFalse("import io.github.kotlinmania.rustlang.core.slice.asMutPtr" in user, user)
         assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in user, user)
-        assertFalse("import io.github.kotlinmania.rustlang.core.slice.len" in user, user)
         assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in user, user)
         assertFalse("import io.github.kotlinmania.rustlang.core.convert.num.from" in user, user)
         assertFalse("ops.T" in user, user)
@@ -1689,7 +1684,7 @@ class TranslatorSemanticsFixesTest {
         assertFalse("import io.github.kotlinmania.rustlang.core.iter.adapters.peekable.peekable" in iterWrapKt, iterWrapKt)
 
         val bigintKt = files("common/commonMain:bigint/Bigint.kt")
-        assertContains(bigintKt, "return a.limbs.deref().size.toUsize() + chunked.len()")
+        assertContains(bigintKt, "return a.limbs.deref().len() + chunked.len()")
         assertFalse("import io.github.kotlinmania.rustlang.core.str.len" in bigintKt, bigintKt)
         assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in bigintKt, bigintKt)
         assertFalse("import io.github.kotlinmania.rustlang.core.ptr.mutptr.len" in bigintKt, bigintKt)
@@ -1895,7 +1890,8 @@ class TranslatorSemanticsFixesTest {
         val kt = renderSingleKotlinFile(rust).text
         assertFalse("UByteArray.tryFrom(" in kt, kt)
         assertFalse("ByteBlock.tryFrom(" in kt, kt)
-        assertContains(kt, "wArg0.toUByteArray()")
+        assertContains(kt, "RustArray.tryFrom(wArg0)")
+        assertContains(kt, "RustArray.fromSliceCopy(wArg0)")
         assertContains(kt, "TryFromSliceError")
     }
 
@@ -2005,8 +2001,7 @@ class TranslatorSemanticsFixesTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(rust).text
-        assertContains(kt, ".contentEquals(GET)")
-        assertFalse("== GET" in kt, kt)
+        assertContains(kt, "GET -> true")
     }
 
     @Test
@@ -2085,12 +2080,11 @@ class TranslatorSemanticsFixesTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(rust).text
-        assertContains(kt, "@file:OptIn(ExperimentalUnsignedTypes::class)")
-        assertContains(kt, "val raw = \"foo.com\\n\".encodeToByteArray().map { it.toUByte() }")
-        assertContains(kt, "takeSlice(\"GET /\".encodeToByteArray().map { it.toUByte() })")
-        assertContains(kt, "Vec.from((\"GET /\".encodeToByteArray().toUByteArray()).toList(), PrimitiveLayouts.U8)")
-        assertContains(kt, "val utf8 = ubyteArrayOf(227u.toUByte(), 129u.toUByte(), 178u.toUByte()).asList()")
-        assertContains(kt, "value == \"baguette\".encodeToByteArray().map { it.toUByte() }")
+        assertContains(kt, "SliceRef.staticBytes(\"foo.com\\n\")")
+        assertContains(kt, "takeSlice(SliceRef.staticBytes(\"GET /\").asRef())")
+        assertContains(kt, "(SliceRef.staticBytes(\"GET /\")).toVec()")
+        assertContains(kt, "val utf8 = SliceRef.staticUBytes(227u.toUByte(), 129u.toUByte(), 178u.toUByte())")
+        assertContains(kt, "value == SliceRef.staticBytes(\"baguette\")")
     }
 
     @Test
@@ -2244,12 +2238,12 @@ class TranslatorSemanticsFixesTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(rust).text
-        assertContains(kt, "MutRef<MutableList<MaybeUninit<Header>>>")
+        assertContains(kt, "MutRef<SliceMut<MaybeUninit<Header>>>")
         assertContains(kt, "try {")
         assertContains(kt, "finally {")
         assertContains(kt, "guard.drop()")
-        assertContains(kt, ".listIterator()")
-        assertContains(kt, "iter.set(")
+        assertContains(kt, ".iterMut()")
+        assertContains(kt, "var slot = when (val matchVal = iter.next())")
     }
 
     @Test
@@ -2284,7 +2278,7 @@ class TranslatorSemanticsFixesTest {
             """.trimIndent()
         val kt = renderSingleKotlinFile(rust).text
         assertContains(kt, "var dstSlot = dst")
-        assertContains(kt, "object : TypeLayout<MutableList<Header>>")
+        assertContains(kt, "object : TypeLayout<SliceMut<Header>>")
         assertFalse("allocateNativeCell(" in kt, kt)
         assertFalse("NativeHandleTypeLayout" in kt, kt)
     }
@@ -2425,12 +2419,9 @@ class TranslatorSemanticsFixesTest {
         assertFalse("std.process.abort" in kt, kt)
         assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.collections.VecDeque")
         assertContains(kt, "MutRef(ref.pointer.rawAddress, ref.layout)")
-        assertContains(kt, "r.let { rangeVal -> xs.subList(rangeVal.start.toIndex(), rangeVal.end.toIndex()) }")
-        assertContains(kt, "ri.let { rangeVal -> xs.subList(rangeVal.start().toIndex(), rangeVal.end().toIndex() + 1) }")
-        assertContains(kt, "rt.let { rangeVal -> xs.subList(0, rangeVal.end.toIndex()) }")
-        assertContains(kt, "rti.let { rangeVal -> xs.subList(0, rangeVal.end.toIndex() + 1) }")
+        assertContains(kt, "return xs[rf].len() + xs[r].len() + xs[ri].len() + xs[rt].len() + xs[rti].len()")
         assertContains(kt, "n.checkedAdd(1u.toUsize())")
-        assertContains(kt, "Vec.from(data, PrimitiveLayouts.U8)")
+        assertContains(kt, "data.toVec()")
         assertContains(kt, "p.rawAddress.toUsize()")
         assertContains(kt, "Box.fromRaw<ULong>(p, PrimitiveLayouts.U64)")
         assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.boxed.new")
@@ -2474,7 +2465,7 @@ class TranslatorSemanticsFixesTest {
             """.trimIndent()
         val kt = renderSingleKotlinFile(rust).text
         assertContains(kt, "b.eq(other)")
-        assertContains(kt, "for (zipIdx in 0 until minOf(dst.size, src.size))")
+        assertContains(kt, "for (zipIdx in 0 until minOf(dst.len.toInt(), src.len.toInt()))")
         assertContains(kt, "dst[zipIdx] = s")
         assertContains(kt, "Vec.new<UByte>(PrimitiveLayouts.U8)")
         assertContains(kt, "Box.new(s, Shared.TYPE_LAYOUT)")
@@ -2555,7 +2546,7 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "MutPtr(0L).wrappingAdd(n, PrimitiveLayouts.U8)")
         assertContains(kt, "checkedAdd(1u.toUsize())")
         assertFalse("partialCmpPartialOrd" in kt, kt)
-        assertContains(kt, "eq(other: List<UByte>)")
+        assertContains(kt, "eq(other: SliceRef<UByte>)")
     }
 
     @Test
@@ -2634,8 +2625,7 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "(s1).deref().cap")
         assertFalse("(s1).deref().deref().cap" in kt, kt)
         assertContains(kt, "ManuallyDrop.new(Vec.withCapacity<UByte>(n, PrimitiveLayouts.U8))")
-        assertContains(kt, "rustDerefPtr<Owned<List<UByte>>>(owned).owner")
-        assertFalse("List<UByte>>>(owned).owner.asRef()" in kt, kt)
+        assertContains(kt, "rustDerefPtr<Owned<SliceRef<UByte>>>(owned).owner.asRef()")
         assertContains(kt, "selfMut.extendFromSlice(bytes.deref())")
         assertFalse("bytes.deref().deref()" in kt, kt)
         assertContains(kt, "this.putU8(b)")
@@ -2734,9 +2724,7 @@ class TranslatorSemanticsFixesTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(rust).text
-        assertContains(kt, "val rRecv = s.deref();")
-        assertContains(kt, "else null")
-        assertFalse(".get(0u.toUsize() until limit)" in kt, kt)
+        assertContains(kt, "return s.asSliceRef().getChecked(RangeTo(end = limit))")
     }
 
     @Test
@@ -2772,9 +2760,8 @@ class TranslatorSemanticsFixesTest {
                 }
                 """.trimIndent(),
             ).text
-        assertFalse(".iter().all(" in ioSliceKt, ioSliceKt)
-        assertContains(ioSliceKt, ".deref().isEmpty()")
-        assertFalse(".copied()" in ioSliceKt, ioSliceKt)
+        assertContains(ioSliceKt, "check(bufs.all({ b -> b.isEmpty() }))")
+        assertContains(ioSliceKt, "check(bufs[i].isEmpty())")
 
         val out =
             translateCrate(
@@ -2854,19 +2841,19 @@ class TranslatorSemanticsFixesTest {
                     """.trimIndent(),
             )
         val bufKt = out("common/commonMain:buf/bufimpl/BufImpl.kt")
-        assertContains(bufKt, "public class ListUByteBufAdapter internal constructor(")
-        assertContains(bufKt, "public fun List<UByte>.asBuf(): ListUByteBufAdapter")
-        assertContains(bufKt, "public fun List<UByte>.hasRemaining(): Boolean = this.asBuf().hasRemaining()")
-        assertContains(bufKt, "public fun kotlin.reflect.KMutableProperty0<List<UByte>>.getU8(): UByte {")
-        assertContains(bufKt, "public fun <U : Buf<*>> List<UByte>.chain(next: U): Pair<ListUByteBufAdapter, U>")
+        assertContains(bufKt, "public class SliceRefUByteBufAdapter internal constructor(")
+        assertContains(bufKt, "public fun SliceRef<UByte>.asBuf(): SliceRefUByteBufAdapter")
+        assertContains(bufKt, "public fun SliceRef<UByte>.hasRemaining(): Boolean = this.asBuf().hasRemaining()")
+        assertContains(bufKt, "public fun kotlin.reflect.KMutableProperty0<SliceRef<UByte>>.getU8(): UByte {")
+        assertContains(bufKt, "public fun <U : Buf<*>> SliceRef<UByte>.chain(next: U): Pair<SliceRefUByteBufAdapter, U>")
 
         val userKt = out("common/commonMain:user/User.kt")
         assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.hasRemaining")
         assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.advance")
         assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.getU8")
         assertContains(userKt, "advance(1u.toUsize())")
-        assertContains(userKt, "Vec.from((\"abc\".encodeToByteArray().toUByteArray()).asList()")
-        assertContains(userKt, "a.deref() == (\"abc\".encodeToByteArray().toUByteArray()).asList()")
+        assertContains(userKt, "Vec.from(SliceRef.staticBytes(\"abc\"), PrimitiveLayouts.U8)")
+        assertContains(userKt, "check(a == SliceRef.staticBytes(\"abc\"))")
         assertContains(userKt, "a.chain(b)")
     }
 }

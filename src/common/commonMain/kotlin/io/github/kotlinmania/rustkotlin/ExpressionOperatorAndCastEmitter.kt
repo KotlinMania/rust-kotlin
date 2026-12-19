@@ -1378,14 +1378,35 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
             if (rangeExpr != null) {
                 val indexedExpr = unwrapParenOrGroupExpr(place.expr)
                 if (indexedExpr is Expr.Array && indexedExpr.elems.isEmpty() && rangeExpr.start == null && rangeExpr.end == null) {
+                    if (!headerContext.rawAbiMode) {
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.SliceMut")
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+                        return "SliceMut.emptyMut(PrimitiveLayouts.U8)"
+                    }
                     return "mutableListOf()"
                 }
                 val base = renderExpr(place.expr, indent, selfTypeName)
                 val baseTy = inferExprRenderedType(place.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                val baseSimple = baseTy?.headKotlinTypePath()?.simpleKotlinTypeName()
+                if (!headerContext.rawAbiMode && baseSimple in setOf("SliceMut", "RustArray")) {
+                    val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
+                    return if (rangeExpr.start == null && rangeExpr.end == null) {
+                        "$baseAtom.asMutSlice()"
+                    } else {
+                        "$baseAtom.sliceMut(${renderUsizeRangeObject(rangeExpr, indent, selfTypeName)})"
+                    }
+                }
                 if (isMutableVecExpr(place.expr, base, selfTypeName)) {
+                    val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
+                    if (!headerContext.rawAbiMode) {
+                        return if (rangeExpr.start == null && rangeExpr.end == null) {
+                            "$baseAtom.asSliceMut()"
+                        } else {
+                            "$baseAtom.asSliceMut().sliceMut(${renderUsizeRangeObject(rangeExpr, indent, selfTypeName)})"
+                        }
+                    }
                     val start = rangeExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
                     val end = rangeExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
-                    val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
                     val elem =
                         baseTy
                             ?.asKotlinRenderedType()

@@ -69,9 +69,9 @@ class StdlibSemanticWaveCTest {
                         isBatchCrateOutput = true,
                     ),
             )
-        assertContains(output, "public var value: IntArray = IntArray(4)")
-        assertContains(output, "uintArrayOf(0u, 1u, 2u, 3u)")
-        assertContains(output, "output = UIntArray(4) { 0u }")
+        assertContains(output, "valueCtorArg = RustArray.zeroed(4, PrimitiveLayouts.I32),")
+        assertContains(output, "RustArray.of(PrimitiveLayouts.U32, 0u, 1u, 2u, 3u)")
+        assertContains(output, "output = RustArray.zeroed(4, PrimitiveLayouts.U32)")
     }
 
     @Test
@@ -254,7 +254,7 @@ class StdlibSemanticWaveCTest {
             )
         assertContains(output, "class Simd<T>")
         assertFalse(output.contains("Simd<T, Mask>"), "Unexpected SimdElement::Mask type param:\n$output")
-        assertContains(output, "uintArrayOf(0u, 1u, 2u, 3u)")
+        assertContains(output, "RustArray.of(PrimitiveLayouts.U32, 0u, 1u, 2u, 3u)")
     }
 
     @Test
@@ -588,7 +588,7 @@ class StdlibSemanticWaveCTest {
             )
         assertContains(out, "import io.github.kotlinmania.rustlang.corearch.simd.Simd")
         assertFalse(out.contains("UIntArray(len)"), "Erased struct const param leaked into default:\n$out")
-        assertContains(out, "UIntArray(0)")
+        assertContains(out, "RustArray.zeroed(0, PrimitiveLayouts.U32)")
         assertContains(out, "16u")
         assertContains(out, "Simd<Float>(List(4) { 0.0f })")
         assertContains(out, "Simd<Float>(List(4) { a })")
@@ -1358,7 +1358,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "public open class Libm<T>(public var value: PhantomData<T>)")
         assertContains(out, "public companion object")
         assertContains(out, "public fun Libm.Companion.acos(x: Float): Float")
-        assertContains(out, "public val n: Usize = data.size.toUsize()")
+        assertContains(out, "public open class Simd<T>(public var data: RustArray<T>, public val n: Usize)")
         assertContains(out, "public fun <T> splat(value: T, n: Usize): Simd<T>")
         assertContains(out, "s.nextChunk(4u.toUsize())")
         assertContains(out, "check(b != 0.toByte()) { \"non-zero\" }")
@@ -1535,14 +1535,13 @@ class StdlibSemanticWaveCTest {
         assertFalse("import io.github.kotlinmania.rustlang.core.clone.clone" in out, out)
         assertContains(out, "import io.github.kotlinmania.rustlang.core.ffi.primitives.CInt")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.slice.len")
-        assertContains(out, "import io.github.kotlinmania.rustlang.core.str.len")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.sync.atomic.Ordering")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.sync.atomic.load")
-        assertContains(out, "buf: MutableList<UByte>")
+        assertContains(out, "buf: SliceMut<UByte>")
         assertContains(out, "public fun ConstPtr.myClone(): ConstPtr {\n    return this\n}")
         assertFalse(out.contains("readNative((this).rawAddress)"), "Shared-borrow *self on raw ptr must not deref:\n$out")
         assertContains(out, "public fun readBytes(n: Usize)")
-        assertContains(out, "public override fun read(buf: MutableList<UByte>)")
+        assertContains(out, "public override fun read(buf: SliceMut<UByte>)")
         assertContains(out, "public open operator fun div(rhs: MyWrap): MyWrap")
         assertContains(out, "val empty = RustAllocString.new()")
         assertContains(out, "f.append(")

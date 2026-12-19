@@ -89,7 +89,7 @@ class ForeignReferenceMarshallingTest {
         assertContains(function(native, "probeUpdate"), "probePolyProbeUpdate(stateAddr.toCPointer<ByteVar>(), input.rawAddress.toCPointer<ByteVar>(), len.toULong())")
         for (file in callingActuals) {
             assertFalse("state.rawAddress" in file.content, file.relativePath)
-            assertFalse("mac.rawAddress" in file.content, file.relativePath)
+            assertTrue("mac.rawAddress" in file.content, file.relativePath)
             assertFalse("value.rawAddress" in file.content, file.relativePath)
         }
     }
@@ -98,16 +98,12 @@ class ForeignReferenceMarshallingTest {
     fun aFixedArrayTakenByMutableReferenceIsCopiedOutAndBackIntoTheSameArray() {
         for (file in callingActuals) {
             val body = function(file.content, "probeFinish")
-            assertContains(body, "val macLayout = PrimitiveArrayLayouts.uByteArray(mac.size)", message = file.relativePath)
-            assertContains(body, "macLayout.writeNative(macAddr, mac)", message = file.relativePath)
-            assertContains(body, "macAfter.copyInto(mac)", message = file.relativePath)
-            // Both copies are freed, the later one first.
-            val freeMac = body.indexOf("kmDealloc(macAddr, macSize, macAlign)")
-            val freeState = body.indexOf("kmDealloc(stateAddr, stateSize, stateAlign)")
-            assertTrue(freeMac in 0 until freeState, "${file.relativePath}\n$body")
+            assertContains(body, "mac.rawAddress", message = file.relativePath)
+            assertFalse("macLayout" in body, "${file.relativePath}\n$body")
+            assertFalse("macAfter.copyInto(mac)" in body, "${file.relativePath}\n$body")
+            assertContains(body, "kmDealloc(stateAddr, stateSize, stateAlign)", message = file.relativePath)
             assertContains(file.content, "import io.github.kotlinmania.rustlang.core.intrinsics.kmAlloc")
             assertContains(file.content, "import io.github.kotlinmania.rustlang.core.intrinsics.kmDealloc")
-            assertContains(file.content, "import io.github.kotlinmania.rustlang.core.mem.PrimitiveArrayLayouts")
         }
     }
 
@@ -160,7 +156,7 @@ class ForeignReferenceMarshallingTest {
         val jvm = output.entries.single { it.key.endsWith("ClmulJvmActuals.kt") }.value
         val body = function(jvm, "gcmGmultClmul")
         assertContains(body, "val xiValue = xi.")
-        assertContains(body, "val xiLayout = PrimitiveArrayLayouts.uByteArray(xiValue.size)")
+        assertContains(body, "val xiLayout = RustArray.typeLayout(PrimitiveLayouts.U8, xiValue.len.toInt())")
         assertContains(body, "xiLayout.writeNative(xiAddr, xiValue)")
         assertContains(body, " = xiAfter")
         assertFalse("xi.rawAddress" in jvm, jvm)
@@ -188,21 +184,18 @@ class ForeignReferenceMarshallingTest {
         val shared = renderSingleKotlinFile(sharedSource, header)
 
         // The caller passes the objects it holds, and the declaration takes them: no pointer type between the two.
-        assertContains(shared.text, "expect fun probeInit(out: UByteArray, key: Key, seed: UByteArray)")
+        assertContains(shared.text, "expect fun probeInit(out: SliceMut<UByte>, key: Key, seed: SliceRef<UByte>)")
         assertContains(shared.text, "probeInit(out, key, seed)")
 
         val jvm = shared.companionFiles.single { it.kind == CompanionInteropKind.JvmKotlinActuals }.content
         val body = function(jvm, "probeInit")
         assertContains(body, "val keyLayout = Key.TYPE_LAYOUT")
         assertContains(body, "keyLayout.writeNative(keyAddr, key)")
-        assertContains(body, "val seedLayout = PrimitiveArrayLayouts.uByteArray(seed.size)")
-        assertContains(body, "PolyJniBridge.probePolyProbeInit(outAddr, keyAddr, seedAddr)")
-        // C may write through `&mut` only: `out` is read back, `key` and `seed` are not.
-        assertContains(body, "outAfter.copyInto(out)")
+        assertContains(body, "PolyJniBridge.probePolyProbeInit(out.rawAddress, keyAddr, seed.rawAddress)")
         assertFalse("keyAfter" in body, body)
         assertFalse("seedAfter" in body, body)
         assertContains(body, "if (keyAddr != 0L) kmDealloc(keyAddr, keySize, keyAlign)")
-        assertContains(body, "if (seedAddr != 0L) kmDealloc(seedAddr, seedSize, seedAlign)")
+        assertFalse("seedAddr" in body, body)
     }
 
     @Test
@@ -283,7 +276,7 @@ class ForeignReferenceMarshallingTest {
         assertContains(output.entries.single { it.key.endsWith("/mont/Mont.kt") }.value, "expect fun bnMulMont(r: MutPtr, a: ConstPtr, n0: N0, num: Usize)")
         val body = function(output.entries.single { it.key.endsWith("MontJvmActuals.kt") }.value, "bnMulMont")
         assertContains(body, "val n0Value = n0.value")
-        assertContains(body, "val n0Layout = PrimitiveArrayLayouts.uLongArray(n0Value.size)")
+        assertContains(body, "val n0Layout = RustArray.typeLayout(PrimitiveLayouts.U64, n0Value.len.toInt())")
         assertContains(body, "MontJniBridge.sampleMontBnMulMont(r.rawAddress, a.rawAddress, n0Addr, num.toLong())")
         assertFalse("n0After" in body, body)
     }
