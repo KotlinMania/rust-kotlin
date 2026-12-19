@@ -2024,6 +2024,9 @@ internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: 
             currentStackMutRefLocals[localKt]?.let { storage ->
                 return "$storage.read()"
             }
+            if (localKt in currentBoxedResultLocals) {
+                return "$localKt[0]"
+            }
         }
     }
     renderIntegerConversion(exprPath)?.let { return it }

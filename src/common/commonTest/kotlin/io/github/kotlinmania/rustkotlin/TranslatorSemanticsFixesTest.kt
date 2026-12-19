@@ -1987,8 +1987,9 @@ class TranslatorSemanticsFixesTest {
                     """.trimIndent(),
             )
         val fnsKt = files("common/commonMain:DemoFunctions.kt")
-        assertContains(fnsKt, "var result: RustResult<Status<Usize>, Error> = RustResult.Err<Status<Usize>, Error>(Error.TooManyHeaders)")
-        assertContains(fnsKt, "result = RustResult.Ok<Status<Usize>, Error>(Status.Complete(n))")
+        assertContains(fnsKt, "val result = arrayOf<RustResult<Status<Usize>, Error>>(RustResult.Err<Status<Usize>, Error>(Error.TooManyHeaders))")
+        assertContains(fnsKt, "result[0] = RustResult.Ok<Status<Usize>, Error>(Status.Complete(n))")
+        assertContains(fnsKt, "return result[0]")
     }
 
     @Test

@@ -648,6 +648,7 @@ private class BlockEmissionScope(
         val prevSlicePointerAliases = emitter.currentSlicePointerAliases
         val prevMutListIterLocals = emitter.currentMutListIterLocals
         val prevMutIterElemToIter = emitter.currentMutIterElemToIter
+        val prevBoxedResultLocals = emitter.currentBoxedResultLocals
         val prevBlockUsesStackFrame = emitter.currentBlockUsesStackFrame
         val prevBlockStackFrameVar = emitter.currentBlockStackFrameVar
         val prevActiveBlockStackFrameVars = emitter.activeBlockStackFrameVars
@@ -753,6 +754,7 @@ private class BlockEmissionScope(
             emitter.currentSlicePointerAliases = prevSlicePointerAliases
             emitter.currentMutListIterLocals = prevMutListIterLocals
             emitter.currentMutIterElemToIter = prevMutIterElemToIter
+            emitter.currentBoxedResultLocals = prevBoxedResultLocals
             emitter.currentBlockUsesStackFrame = prevBlockUsesStackFrame
             emitter.currentBlockStackFrameVar = prevBlockStackFrameVar
             emitter.activeBlockStackFrameVars = prevActiveBlockStackFrameVars
@@ -3263,6 +3265,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     recordArrayPointerLocal(patText, arrayPointee)
     var typeAnnotation = rawTypeAnnotation?.let { writtenArrayType ?: it } ?: inferredTaggedOptionTarget ?: genericFactoryTarget(initExpr, localTarget)
+    var widenedResultLocal = false
     if (typeAnnotation == null &&
         localNumKind != null &&
         !patText.startsWith("(") &&
@@ -3482,6 +3485,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                     val args = KotlinTokenWalker.splitTopLevelCommaList(rhsTrim.substring(argsStart, pos - 1))
                     if (args.size == 2 && args.all { a -> a.trim().let { it.isNotEmpty() && it != "*" && it != "_" } }) {
                         typeAnnotation = "$resOwner<${args[0].trim()}, ${args[1].trim()}>"
+                        widenedResultLocal = true
                     }
                 }
             }
@@ -3569,6 +3573,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     currentSlicePointerAliases = currentSlicePointerAliases - patText
     currentMutListIterLocals = currentMutListIterLocals - patText
     currentMutIterElemToIter = currentMutIterElemToIter - patText
+    currentBoxedResultLocals = currentBoxedResultLocals - patText
     currentAddressableArrayElementTypes = currentAddressableArrayElementTypes - patText
     extractMutIterNextSourceIdent(initExpr)?.let { iterKt ->
         if (!patText.startsWith("(") && patText != "_") {
@@ -3704,8 +3709,20 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else {
             keyword
         }
+    val boxMutableResultLocal =
+        widenedResultLocal &&
+            emitKeyword == "var" &&
+            divergeBody == null &&
+            !patText.startsWith("(") &&
+            patText != "_" &&
+            typeAnnotation != null
+    if (boxMutableResultLocal) {
+        currentBoxedResultLocals = currentBoxedResultLocals + patText
+    }
     val typeSuffix = if (typeAnnotation != null && !patText.startsWith("(")) ": $typeAnnotation" else ""
     return when {
+        boxMutableResultLocal ->
+            "${indent}val $patText = arrayOf<$typeAnnotation>($rhs)"
         taggedOptionLetElseInfo != null && divergeBody != null -> {
             val optBase = sourceOptionName()
             val payloadTy = taggedOptionPayloadType(initRenderedForLetElse)

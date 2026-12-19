@@ -345,6 +345,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val prevSlicePointerAliases = emitter.currentSlicePointerAliases
     private val prevMutListIterLocals = emitter.currentMutListIterLocals
     private val prevMutIterElemToIter = emitter.currentMutIterElemToIter
+    private val prevBoxedResultLocals = emitter.currentBoxedResultLocals
 
     private fun activate(
         sig: Signature,
@@ -480,6 +481,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentSlicePointerAliases = prevSlicePointerAliases
         emitter.currentMutListIterLocals = prevMutListIterLocals
         emitter.currentMutIterElemToIter = prevMutIterElemToIter
+        emitter.currentBoxedResultLocals = prevBoxedResultLocals
     }
 
     companion object {

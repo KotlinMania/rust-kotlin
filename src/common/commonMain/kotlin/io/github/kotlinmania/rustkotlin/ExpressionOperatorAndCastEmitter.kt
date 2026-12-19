@@ -1704,6 +1704,10 @@ private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String,
         val rhs = renderExpr(expr.right, indent, selfTypeName)
         return "$storage.write($rhs)"
     }
+    extractSingleSegmentLocalKotlinName(leftExpr)?.takeIf { it in currentBoxedResultLocals }?.let { boxed ->
+        val rhs = renderExpr(expr.right, indent, selfTypeName)
+        return "$boxed[0] = $rhs"
+    }
     extractAddressBackedFieldPlace(leftExpr, indent, selfTypeName)?.let { chain ->
         val prevParseTarget = currentExpectedParseTargetType
         currentExpectedParseTargetType = chain.leafFieldTy
