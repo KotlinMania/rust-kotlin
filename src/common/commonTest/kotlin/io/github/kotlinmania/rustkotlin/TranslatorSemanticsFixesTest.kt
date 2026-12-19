@@ -2264,7 +2264,7 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "public class Partial<T>() : Status<T>() {")
         assertContains(kt, "override fun equals(other: Any?): Boolean = other is Partial<*>")
         assertContains(kt, "override fun hashCode(): Int = \"Status::Partial\".hashCode()")
-        assertContains(kt, "override fun toString(): String = \"Partial\"")
+        assertFalse("override fun toString()" in kt, kt)
     }
 
     @Test

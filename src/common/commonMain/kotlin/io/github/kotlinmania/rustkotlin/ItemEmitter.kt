@@ -3310,7 +3310,6 @@ internal fun KotlinJ2KEmitter.renderEnumVariantClass(
                 sb.append("${indent}public class $vName$enumTypeParams() : $enumName$enumTypeArgsUse($superCallArgs) {\n")
                 sb.append("$indent    override fun equals(other: Any?): Boolean = other is $typeCheck\n")
                 sb.append("$indent    override fun hashCode(): Int = \"$enumName::$vName\".hashCode()\n")
-                sb.append("$indent    override fun toString(): String = \"$vName\"\n")
                 sb.append("$indent}")
             }
             return sb.toString()
