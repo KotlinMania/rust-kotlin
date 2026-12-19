@@ -67,6 +67,7 @@ internal data class BorrowedSliceMethodSpec(
     val elementType: SynType,
     val subpackage: String,
     val replacesReceiver: Boolean,
+    val sig: Signature? = null,
 )
 
 internal fun borrowedSliceImplElement(impl: Item.Impl): SynType? {
@@ -84,7 +85,10 @@ internal fun borrowedSliceImplElement(impl: Item.Impl): SynType? {
     return element.takeIf { name in SCANNER_RUST_TO_SCALAR_KIND || name == "bool" || name == "char" }
 }
 
-internal fun borrowedSliceReceiverMethods(impl: Item.Impl): Map<String, Boolean> {
+internal fun borrowedSliceReceiverMethodSpecs(
+    impl: Item.Impl,
+    traitDecl: Item.Trait? = null,
+): Map<String, Pair<Boolean, Signature>> {
     if (borrowedSliceImplElement(impl) == null) return emptyMap()
     fun unwrapped(expr: Expr): Expr =
         when (expr) {
@@ -94,9 +98,31 @@ internal fun borrowedSliceReceiverMethods(impl: Item.Impl): Map<String, Boolean>
         }
     fun isSelf(expr: Expr): Boolean = unwrapped(expr).unqualifiedPath()?.isIdent("self") == true
 
-    val methods = impl.items.filterIsInstance<ImplItem.Fn>().filterNot(::implItemHasDocOnlyCfg)
+    val explicitMethods = impl.items.filterIsInstance<ImplItem.Fn>().filterNot(::implItemHasDocOnlyCfg)
+    val explicitNames = explicitMethods.mapTo(hashSetOf()) { it.sig.cleanFnName() }
+    val defaultMethods =
+        traitDecl
+            ?.items
+            ?.filterIsInstance<TraitItem.Fn>()
+            .orEmpty()
+            .filter { tItem ->
+                tItem.default != null &&
+                    !traitItemHasDocOnlyCfg(tItem) &&
+                    tItem.sig.hasSelfReceiver() &&
+                    tItem.sig.cleanFnName() !in explicitNames
+            }.map { tItem ->
+                ImplItem.Fn(
+                    attrs = tItem.attrs,
+                    vis = Visibility.Inherited,
+                    modifiers = tItem.modifiers,
+                    sig = tItem.sig,
+                    block = tItem.default!!,
+                )
+            }
+    val methods = explicitMethods + defaultMethods
     val mutatedReceiver = mutableSetOf<String>()
     val callsFromMutBorrow = linkedMapOf<String, Set<String>>()
+    val mutBorrowNames = mutableSetOf<String>()
     for (method in methods) {
         val receiver =
             method.sig.inputs
@@ -104,6 +130,7 @@ internal fun borrowedSliceReceiverMethods(impl: Item.Impl): Map<String, Boolean>
                 .firstOrNull() as? FnArg.Receiver ?: continue
         val name = method.sig.cleanFnName()
         if ((receiver.kind as? ReceiverKind.Reference)?.mutability == null) continue
+        mutBorrowNames += name
         val delegatedCalls = mutableSetOf<String>()
         object : Visit() {
             override fun visitItem(i: Item) = Unit
@@ -124,8 +151,21 @@ internal fun borrowedSliceReceiverMethods(impl: Item.Impl): Map<String, Boolean>
     while (mutatedReceiver.addAll(callsFromMutBorrow.filterValues { calls -> calls.any { it in mutatedReceiver } }.keys)) {
         // Keep calling methods on the same borrowed place as the method that replaces it.
     }
-    return methods.filter { it.sig.hasSelfReceiver() }.associate { it.sig.cleanFnName() to (it.sig.cleanFnName() in mutatedReceiver) }
+    // On an immutable slice `&[T]`, default `&mut self` methods (including macro-bodied ones like `Buf::get_u8`)
+    // can only mutate `*self`, so mark all `&mut self` methods as receiver-replacing when any method replaces `*self`.
+    if (mutatedReceiver.isNotEmpty()) {
+        mutatedReceiver += mutBorrowNames
+    }
+    return methods.filter { it.sig.hasSelfReceiver() }.associate { method ->
+        val name = method.sig.cleanFnName()
+        name to ((name in mutatedReceiver) to method.sig)
+    }
 }
+
+internal fun borrowedSliceReceiverMethods(
+    impl: Item.Impl,
+    traitDecl: Item.Trait? = null,
+): Map<String, Boolean> = borrowedSliceReceiverMethodSpecs(impl, traitDecl).mapValues { it.value.first }
 
 internal data class ProjectedTypeAliasSpec(
     val typeParameters: List<String>,
@@ -2845,10 +2885,16 @@ private class CrateAbiSessionScanner(
                         val fileLocalOwners = fileNominalNames[fileIdx].orEmpty()
                         val sliceElement = borrowedSliceImplElement(item)
                         if (sliceElement != null) {
-                            for ((method, replacesReceiver) in borrowedSliceReceiverMethods(item)) {
+                            val sliceTraitKt = item.traitPath?.path?.lastKotlinTypeName()
+                            val sliceTraitDecl =
+                                sliceTraitKt?.let { declaredTraitAsts["$curSubpkg.$it"] ?: declaredTraitAsts[it] }
+                            for ((method, specPair) in borrowedSliceReceiverMethodSpecs(item, sliceTraitDecl)) {
                                 borrowedSliceMethods
                                     .getOrPut(method, ::mutableListOf)
-                                    .add(BorrowedSliceMethodSpec(sliceElement, curSubpkg, replacesReceiver))
+                                    .add(BorrowedSliceMethodSpec(sliceElement, curSubpkg, specPair.first, specPair.second))
+                            }
+                            if (sliceTraitDecl != null && sliceTraitKt in selfParameterizedTraits) {
+                                recordCompanionExtensionSubpkg("List", "as$sliceTraitKt", curSubpkg, isInstanceMethod = true)
                             }
                         }
                         val rawTrait = item.traitPath?.path?.lastIdentText()
@@ -3158,14 +3204,16 @@ private class CrateAbiSessionScanner(
                                                             }
                                                     )
                                             )
-                                    if (isConditionalTraitAdapter &&
-                                        ownerInSameFile &&
-                                        unwrapSynType(item.selfType) !is SynType.Reference &&
-                                        item.generics.params
-                                            .toList()
-                                            .none { it is GenericParam.ConstParam }
+                                    if ((isConditionalTraitAdapter && ownerInSameFile) ||
+                                        (traitDecl != null && traitKt in selfParameterizedTraits && cOwnerKt !in fileLocalOwners)
                                     ) {
-                                        recordCompanionExtensionSubpkg(cOwnerKt, "as$traitKt", curSubpkg, isInstanceMethod = true)
+                                        if (unwrapSynType(item.selfType) !is SynType.Reference &&
+                                            item.generics.params
+                                                .toList()
+                                                .none { it is GenericParam.ConstParam }
+                                        ) {
+                                            recordCompanionExtensionSubpkg(cOwnerKt, "as$traitKt", curSubpkg, isInstanceMethod = true)
+                                        }
                                     }
                                     val registersDefaultForwardersForLocalOwner =
                                         traitDecl != null &&

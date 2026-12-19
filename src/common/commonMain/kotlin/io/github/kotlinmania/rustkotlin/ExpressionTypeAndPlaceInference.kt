@@ -1780,6 +1780,13 @@ private class ExprTypeInferenceEngine(
                     return "Box<$pointeeTy, Global>"
                 }
             }
+            if (rawSegs.size >= 2 &&
+                rawSegs[rawSegs.lastIndex - 1] in setOf("IoSlice", "IoSliceMut") &&
+                rawSegs.last() == "new" &&
+                rawSegs[rawSegs.lastIndex - 1] !in inspector.declaredTypeNames
+            ) {
+                return rawSegs[rawSegs.lastIndex - 1]
+            }
         }
         if (isInCoreOrRustLangScope()) {
             val fnPath = (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)?.takeIf { it.qself == null }
@@ -4011,6 +4018,12 @@ private class ExprTypeInferenceEngine(
             if (ownerKt != rawOwnerKt) {
                 resolveImplMethodReturnType(ownerKt, methodKt, fallbackSelfType = recvTy)?.let { resolvedImplRet ->
                     if (explicitMethodTypeArgs.isEmpty()) return resolvedImplRet
+                }
+            }
+            emitter.resolveBorrowedSliceMethod(rawMethod, recvTy)?.sig?.let { sliceSig ->
+                extractReturnSynType(sliceSig.output)?.let { retSyn ->
+                    val rendered = emitter.renderType(retSyn, selfTypeName = null).trim()
+                    if (rendered.isNotEmpty() && rendered != "Unit") return rendered
                 }
             }
         }

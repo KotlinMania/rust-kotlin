@@ -729,12 +729,17 @@ internal fun KotlinJ2KEmitter.renderSequenceEquality(
         val equality = "(${left.second}).contentEquals(${right.second})"
         return if (negate) "!$equality" else equality
     }
-    if (leftForm == rightForm) return null
+    if (leftForm == rightForm &&
+        (leftForm != SequenceForm.DEREF_LIST || leftType?.simpleKotlinTypeName() == rightType?.simpleKotlinTypeName())
+    ) {
+        return null
+    }
 
     fun asList(side: Pair<Expr, String>, form: SequenceForm): String =
         when {
             form == SequenceForm.ARRAY && !side.second.endsWith(".asList()") -> "${atom(side)}.asList()"
             form == SequenceForm.VEC && !side.second.endsWith(".asSlice()") -> "${atom(side)}.asSlice()"
+            form == SequenceForm.DEREF_LIST && !side.second.endsWith(".deref()") -> "${atom(side)}.deref()"
             else -> side.second
         }
     return "${asList(left, leftForm)} ${if (negate) "!=" else "=="} ${asList(right, rightForm)}"
@@ -758,16 +763,18 @@ internal fun madeArrayType(rendered: String): String? {
     return PRIMITIVE_ARRAY_TYPES.firstOrNull { it.equals(made, ignoreCase = true) }
 }
 
-private enum class SequenceForm { ARRAY, VEC, LIST }
+private enum class SequenceForm { ARRAY, VEC, LIST, DEREF_LIST }
 
 private fun KotlinJ2KEmitter.sequenceFormOf(type: String): SequenceForm? {
     if (type.trim().endsWith("?")) return null
     if (isPrimitiveArrayRenderedType(type)) return SequenceForm.ARRAY
-    return when (type.asKotlinRenderedType()?.simpleName) {
-        "Vec" -> SequenceForm.VEC.takeIf { "Vec" !in inspector.declaredTypeNames }
-        "List", "MutableList" -> SequenceForm.LIST
-        else -> null
+    when (type.asKotlinRenderedType()?.simpleName) {
+        "Vec" -> return SequenceForm.VEC.takeIf { "Vec" !in inspector.declaredTypeNames }
+        "List", "MutableList" -> return SequenceForm.LIST
+        else -> Unit
     }
+    val deref = resolveDirectDerefTarget(type)?.removeSuffix("?")?.trim()
+    return if (deref?.asKotlinRenderedType()?.simpleName in setOf("List", "MutableList")) SequenceForm.DEREF_LIST else null
 }
 
 /**

@@ -6071,7 +6071,15 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
             }
             owner == "Vec" && method == "from" && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
-                "Vec.from(${ctx.renderArg(0)}$optTrailingLayout)"
+                val rawArg = ctx.renderArg(0)
+                val argTy = emitter.comparedType(ctx.nonUnitArgs[0], rawArg, ctx.selfTypeName)
+                val coercedArg =
+                    if (argTy != null && argTy in PRIMITIVE_ARRAY_TYPES && !rawArg.endsWith(".asList()")) {
+                        "${emitter.atomicRecvExpr(ctx.nonUnitArgs[0], rawArg)}.asList()"
+                    } else {
+                        rawArg
+                    }
+                "Vec.from($coercedArg$optTrailingLayout)"
             }
             owner == "Vec" && method == "fromRawParts" && ctx.nonUnitArgs.size == 3 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")

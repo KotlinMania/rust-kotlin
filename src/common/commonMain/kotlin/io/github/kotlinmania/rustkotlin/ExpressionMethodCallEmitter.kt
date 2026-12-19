@@ -495,8 +495,13 @@ internal fun KotlinJ2KEmitter.resolveBorrowedSliceMethod(rawMethod: String, rece
         crateMethods.ifEmpty {
             file.items.filterIsInstance<Item.Impl>().mapNotNull { impl ->
                 val elementType = borrowedSliceImplElement(impl) ?: return@mapNotNull null
-                val replaces = borrowedSliceReceiverMethods(impl)[rawMethod] ?: return@mapNotNull null
-                BorrowedSliceMethodSpec(elementType, currentSubpackageString(), replaces)
+                val traitDecl =
+                    impl.traitPath
+                        ?.path
+                        ?.lastKotlinTypeName()
+                        ?.let { lookupDeclaredTraitAst(it, impl.traitPath?.path) }
+                val specPair = borrowedSliceReceiverMethodSpecs(impl, traitDecl)[rawMethod] ?: return@mapNotNull null
+                BorrowedSliceMethodSpec(elementType, currentSubpackageString(), specPair.first, specPair.second)
             }
         }
     return candidates.singleOrNull { renderType(it.elementType, selfTypeName = null) == element }
@@ -505,13 +510,14 @@ internal fun KotlinJ2KEmitter.resolveBorrowedSliceMethod(rawMethod: String, rece
 private fun MethodCallLoweringContext.renderWritableSliceMethodCall(): String? {
     val sourceReceiver = emitter.unwrapParenOrGroupExpr(effectiveReceiverExpr)
     val valueType = localOrInferredRecvTy ?: return null
-    val spec = emitter.resolveBorrowedSliceMethod(rawMethod, valueType)?.takeIf { it.replacesReceiver } ?: return null
-    val property = emitter.renderWritableSlicePlace(sourceReceiver, receiver, valueType, indent, selfTypeName) ?: return null
+    val spec = emitter.resolveBorrowedSliceMethod(rawMethod, valueType) ?: return null
     val namespace = emitter.currentNamespacePrefix()
     if (namespace != null) {
         val methodPackage = if (spec.subpackage.isEmpty()) namespace else "$namespace.${spec.subpackage}"
         CoreIntrinsicLowering.registerCoreImport(emitter, "$methodPackage.$method")
     }
+    if (!spec.replacesReceiver) return null
+    val property = emitter.renderWritableSlicePlace(sourceReceiver, receiver, valueType, indent, selfTypeName) ?: return null
     return "($property).$method$typeArgs(${renderedValueArgs.joinToString(", ")})"
 }
 
@@ -1028,6 +1034,7 @@ private class MethodCallLoweringContext(
                     ?.firstOrNull { !traitItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawMethod }
                     ?.sig
                 ?: emitter.sameFileUniqueMethodSignature(rawMethod, allMethodArgs.size)
+                ?: emitter.resolveBorrowedSliceMethod(rawMethod, inferredRecvTy)?.sig
         val methodTypedInputs: List<FnArg.Typed>? =
             methodSig
                 ?.inputs
@@ -4348,7 +4355,7 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     "${ctx.recvAtom}.toList()"
                 }
             }
-            if (recvHead in setOf("List", "MutableList") &&
+            if (recvHead in setOf("List", "MutableList", "ArrayDeque") &&
                 ctx.inferredRecvTy?.endsWith("?") != true &&
                 rawMethod !in emitter.inspector.instanceMethodsByType[recvHead].orEmpty()
             ) {

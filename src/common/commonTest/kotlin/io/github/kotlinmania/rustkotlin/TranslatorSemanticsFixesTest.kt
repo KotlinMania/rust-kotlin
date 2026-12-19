@@ -2738,4 +2738,135 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "else null")
         assertFalse(".get(0u.toUsize() until limit)" in kt, kt)
     }
+
+    @Test
+    fun bytesWave9FromBitsIoSliceVecFromEqAndBorrowedSliceBufDefaults() {
+        val bitsKt =
+            renderSingleKotlinFile(
+                """
+                pub fn decode() -> f32 {
+                    f32::from_bits(0xff46_7172)
+                }
+                pub fn decode64() -> f64 {
+                    f64::from_bits(0x4009_21fb_5444_2d18)
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(bitsKt, "Float.fromBits(0xff467172u.toInt())")
+        assertFalse(".toIndex()" in bitsKt, bitsKt)
+        assertContains(bitsKt, "Double.fromBits(0x400921fb54442d18uL.toLong())")
+
+        val ioSliceKt =
+            renderSingleKotlinFile(
+                """
+                use std::io::IoSlice;
+
+                pub fn check_vectored(n: usize) -> Vec<u8> {
+                    let bufs = [IoSlice::new(&[]); 16];
+                    assert!(bufs.iter().all(|b| b.is_empty()));
+                    let out = Vec::from(bufs[..n].iter().flat_map(|b| b.iter().copied()).collect::<Vec<u8>>());
+                    for i in n..16 {
+                        assert!(bufs[i].is_empty());
+                    }
+                    out
+                }
+                """.trimIndent(),
+            ).text
+        assertFalse(".iter().all(" in ioSliceKt, ioSliceKt)
+        assertContains(ioSliceKt, ".deref().isEmpty()")
+        assertFalse(".copied()" in ioSliceKt, ioSliceKt)
+
+        val out =
+            translateCrate(
+                "byteswave9",
+                "lib.rs" to
+                    """
+                    pub mod buf;
+                    pub mod bytes;
+                    pub mod user;
+                    """.trimIndent(),
+                "buf/mod.rs" to
+                    """
+                    mod buf_impl;
+                    pub use self::buf_impl::Buf;
+                    """.trimIndent(),
+                "buf/buf_impl.rs" to
+                    """
+                    pub trait Buf {
+                        fn remaining(&self) -> usize;
+                        fn chunk(&self) -> &[u8];
+                        fn advance(&mut self, cnt: usize);
+                        fn has_remaining(&self) -> bool {
+                            self.remaining() > 0
+                        }
+                        fn get_u8(&mut self) -> u8 {
+                            let b = self.chunk()[0];
+                            self.advance(1);
+                            b
+                        }
+                        fn chain<U: Buf>(self, next: U) -> (Self, U)
+                        where
+                            Self: Sized,
+                        {
+                            (self, next)
+                        }
+                    }
+
+                    impl Buf for &[u8] {
+                        fn remaining(&self) -> usize { self.len() }
+                        fn chunk(&self) -> &[u8] { self }
+                        fn advance(&mut self, cnt: usize) { *self = &self[cnt..]; }
+                    }
+                    """.trimIndent(),
+                "bytes.rs" to
+                    """
+                    use crate::buf::Buf;
+                    use core::ops::Deref;
+
+                    pub struct Bytes(pub Vec<u8>);
+
+                    impl Deref for Bytes {
+                        type Target = [u8];
+                        fn deref(&self) -> &[u8] { &self.0 }
+                    }
+
+                    impl Buf for Bytes {
+                        fn remaining(&self) -> usize { self.0.len() }
+                        fn chunk(&self) -> &[u8] { &self.0 }
+                        fn advance(&mut self, _cnt: usize) {}
+                    }
+                    """.trimIndent(),
+                "user.rs" to
+                    """
+                    use crate::buf::Buf;
+                    use crate::bytes::Bytes;
+
+                    pub fn test_all(input: &[u8], a: Bytes, b: Bytes) -> u8 {
+                        let mut s = input;
+                        assert!(s.has_remaining());
+                        s.advance(1);
+                        let v = Vec::from(b"abc");
+                        assert!(a == b"abc");
+                        assert!(v.len() == 3);
+                        let _chained = a.chain(b);
+                        s.get_u8()
+                    }
+                    """.trimIndent(),
+            )
+        val bufKt = out("common/commonMain:buf/bufimpl/BufImpl.kt")
+        assertContains(bufKt, "public class ListUByteBufAdapter internal constructor(")
+        assertContains(bufKt, "public fun List<UByte>.asBuf(): ListUByteBufAdapter")
+        assertContains(bufKt, "public fun List<UByte>.hasRemaining(): Boolean = this.asBuf().hasRemaining()")
+        assertContains(bufKt, "public fun kotlin.reflect.KMutableProperty0<List<UByte>>.getU8(): UByte {")
+        assertContains(bufKt, "public fun <U : Buf<*>> List<UByte>.chain(next: U): Pair<ListUByteBufAdapter, U>")
+
+        val userKt = out("common/commonMain:user/User.kt")
+        assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.hasRemaining")
+        assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.advance")
+        assertContains(userKt, "import io.github.kotlinmania.demo.buf.bufimpl.getU8")
+        assertContains(userKt, "advance(1u.toUsize())")
+        assertContains(userKt, "Vec.from((\"abc\".encodeToByteArray().toUByteArray()).asList()")
+        assertContains(userKt, "a.deref() == (\"abc\".encodeToByteArray().toUByteArray()).asList()")
+        assertContains(userKt, "a.chain(b)")
+    }
 }
