@@ -1802,7 +1802,36 @@ internal class CallLoweringContext(
 
     fun resolveStandaloneStaticTraitCall(): ResolvedStaticTraitCall? =
         declaredStandaloneStaticTraitCall()
-            ?: emitter.implementedFunction(emitter.unwrapParenOrGroupExpr(expr.func))?.let { ResolvedStaticTraitCall(it, nominalReturnType = null) }
+            ?: emitter.implementedFunction(emitter.unwrapParenOrGroupExpr(expr.func))?.let { fnFq ->
+                val rawPath = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path
+                val isFromSingleArg = rawPath?.path?.lastCleanIdent() == "from" && rawArgs.size == 1
+                if (isFromSingleArg) {
+                    val fnSimple = fnFq.substringAfterLast('.')
+                    val arg0Ty = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                    val arg0Head = arg0Ty?.headKotlinTypePath()?.simpleKotlinTypeName()
+                    val candSpec = CrateFnAstRegistry.lookupStandaloneTraitFn(emitter.headerContext.crateFnAstRegistryKey, fnSimple)
+                    val candParamHead =
+                        candSpec
+                            ?.sig
+                            ?.typedParamSynTypeAt(0)
+                            ?.let {
+                                emitter
+                                    .renderType(it, selfTypeName = null)
+                                    .removeSuffix("?")
+                                    .trim()
+                                    .headKotlinTypePath()
+                                    .simpleKotlinTypeName()
+                            }
+                    if (!arg0Head.isNullOrEmpty() &&
+                        !candParamHead.isNullOrEmpty() &&
+                        arg0Head != candParamHead &&
+                        candParamHead !in setOf("Any", "T", "U")
+                    ) {
+                        return@let null
+                    }
+                }
+                ResolvedStaticTraitCall(fnFq, nominalReturnType = null)
+            }
 
     private fun declaredStandaloneStaticTraitCall(): ResolvedStaticTraitCall? {
         val path = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path ?: return null

@@ -365,9 +365,20 @@ internal class InferredCalls(
     /** The slice that [value] is. */
     private fun sliceOf(value: Expr, isWritten: Boolean): Expr = callOfMethod(value, if (isWritten) "deref_mut" else "deref")
 
+    private fun isDerefCall(e: Expr): Boolean =
+        e is Expr.MethodCall && e.method.cleanIdent() in setOf("deref", "deref_mut") && e.args.isEmpty()
+
     private fun withReadSlices(arguments: List<Expr>, folded: ExprList): ExprList {
         var at = 0
-        return folded.copy({ argument -> if (isSlice(arguments[at++])) sliceOf((argument as? Expr.Reference)?.expr ?: argument, false) else argument }, { it })
+        return folded.copy({ argument ->
+            val original = arguments[at++]
+            val alreadyWrapped = isDerefCall(argument) && !isDerefCall(original)
+            if (isSlice(original) && !alreadyWrapped) {
+                sliceOf((argument as? Expr.Reference)?.expr ?: argument, false)
+            } else {
+                argument
+            }
+        }, { it })
     }
 
     private fun callOfMethod(receiver: Expr, name: String): Expr = (parseRustExpr("x.$name()") as Expr.MethodCall).copy(receiver = receiver)
@@ -391,6 +402,9 @@ internal class InferredCalls(
             is Expr.Reference, is Expr.Path, is Expr.Field -> {
                 val expected = types!!.expectedOf(e) as? RustType.Named ?: return folded
                 if (expected.name !in setOf(RustType.SLICE, RustType.MUT_SLICE) || !isSlice(e)) return folded
+                if (e is Expr.Reference && folded is Expr.Reference && isDerefCall(folded.expr) && !isDerefCall(e.expr)) {
+                    return folded.expr
+                }
                 sliceOf((folded as? Expr.Reference)?.expr ?: folded, expected.name == RustType.MUT_SLICE)
             }
             else -> folded

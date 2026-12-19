@@ -4006,14 +4006,20 @@ private class EmptyListLocalElemTypeInferrer(
 
     override fun visitExprMethodCall(e: Expr.MethodCall) {
         if (inferred == null &&
-            e.method.toString().removePrefix("r#") == "push" &&
             e.args.size == 1 &&
             emitter.singlePlainPathCleanIdent(e.receiver) == rawLocalName
         ) {
-            val arg = e.args[0]
-            val argIdent = emitter.singlePlainPathCleanIdent(arg)
-            val candidate = argIdent?.let { ifLetBoundTypes[it] } ?: emitter.inferExprRenderedType(arg, selfTypeName)
-            if (isConcreteElemType(candidate)) inferred = candidate
+            val mRaw = e.method.toString().removePrefix("r#")
+            if (mRaw == "push") {
+                val arg = e.args[0]
+                val argIdent = emitter.singlePlainPathCleanIdent(arg)
+                val candidate = argIdent?.let { ifLetBoundTypes[it] } ?: emitter.inferExprRenderedType(arg, selfTypeName)
+                if (isConcreteElemType(candidate)) inferred = candidate
+            } else if (mRaw == "extend_from_slice") {
+                val argTy = emitter.inferExprRenderedType(e.args[0], selfTypeName)?.removeSuffix("?")?.trim()
+                val elem = argTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                if (isConcreteElemType(elem)) inferred = elem
+            }
         }
         super.visitExprMethodCall(e)
     }

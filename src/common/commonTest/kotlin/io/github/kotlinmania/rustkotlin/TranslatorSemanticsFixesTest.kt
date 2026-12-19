@@ -2557,4 +2557,88 @@ class TranslatorSemanticsFixesTest {
         assertFalse("partialCmpPartialOrd" in kt, kt)
         assertContains(kt, "eq(other: List<UByte>)")
     }
+
+    @Test
+    fun bytesWave5ManuallyDropVecBoxFromRawIntoRawAndTraitSelfTake() {
+        val rust =
+            """
+            use alloc::boxed::Box;
+            use alloc::vec::Vec;
+            use core::mem::ManuallyDrop;
+            use core::ops::Deref;
+
+            pub struct Shared { pub buf: *mut u8, pub cap: usize }
+            pub struct Owned<T> { pub owner: T }
+
+            pub struct MyBytes;
+            impl Deref for MyBytes {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] { &[] }
+            }
+
+            pub trait MyBufMut {
+                fn put_u8(&mut self, _n: u8) {}
+            }
+
+            pub struct MyMut;
+            impl Deref for MyMut {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] { &[] }
+            }
+            impl MyBufMut for MyMut {}
+            impl MyMut {
+                pub fn extend_from_slice(&mut self, _s: &[u8]) {}
+                pub fn put_res(&mut self, r: Result<MyMut, MyBytes>) {
+                    match r {
+                        Ok(m) => { *self = m; }
+                        Err(bytes) => self.extend_from_slice(&bytes),
+                    }
+                }
+                pub fn put_iter(&mut self, it: impl Iterator<Item = u8>) {
+                    for b in it {
+                        self.put_u8(b);
+                    }
+                }
+            }
+
+            pub fn md_vec_ptr(v: Vec<u8>) -> *mut u8 {
+                let mut md = ManuallyDrop::new(v);
+                md.as_mut_ptr()
+            }
+
+            pub fn box_from_raw_md_field(shared: *mut Shared) -> usize {
+                let s = unsafe { *Box::from_raw(shared) };
+                let s = ManuallyDrop::new(s);
+                s.cap
+            }
+
+            pub fn md_vec_with_cap_extend(n: usize, data: &[u8]) -> usize {
+                let mut v = ManuallyDrop::new(Vec::with_capacity(n));
+                v.extend_from_slice(data);
+                v.capacity()
+            }
+
+            pub fn box_into_raw_deref_field<T: AsRef<[u8]>>(owner: T) -> *mut Owned<T> {
+                let owned = Box::into_raw(Box::new(Owned { owner }));
+                let _o = unsafe { &*owned }.owner.as_ref();
+                owned
+            }
+
+            pub fn box_into_raw_deref_slice_as_ref(owner: &[u8]) -> &[u8] {
+                let owned = Box::into_raw(Box::new(Owned { owner }));
+                unsafe { &*owned }.owner.as_ref()
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "md.deref().asMutPtr()")
+        assertContains(kt, "(s1).deref().cap")
+        assertFalse("(s1).deref().deref().cap" in kt, kt)
+        assertContains(kt, "ManuallyDrop.new(Vec.withCapacity<UByte>(n, PrimitiveLayouts.U8))")
+        assertContains(kt, "rustDerefPtr<Owned<List<UByte>>>(owned).owner")
+        assertFalse("List<UByte>>>(owned).owner.asRef()" in kt, kt)
+        assertContains(kt, "selfMut.extendFromSlice(bytes.deref())")
+        assertFalse("bytes.deref().deref()" in kt, kt)
+        assertContains(kt, "this.putU8(b)")
+        assertFalse("this.deref().putU8" in kt, kt)
+    }
 }

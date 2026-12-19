@@ -4227,7 +4227,12 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             emitter.renderLiveArrayView(ctx.receiver, type)?.let { return it }
         }
         if (noTypeArgs && rawMethod == "as_ref" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("AsRef")) {
-            if (ctx.inferredRecvTy?.trim() in PRIMITIVE_ARRAY_TYPES) return ctx.receiver
+            val type =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    .orEmpty()
+            if (type in PRIMITIVE_ARRAY_TYPES || type.startsWith("List<") || type.startsWith("MutableList<")) return ctx.receiver
         }
         if (noTypeArgs && rawMethod == "to_vec" && args.isEmpty() && "Vec" !in emitter.inspector.declaredTypeNames) {
             val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
@@ -5938,7 +5943,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 (resolvedTargetSimple != targetSimple && "$resolvedTargetSimple.$method" in emitter.headerContext.externalCrateFnParamSimpleTypes) ||
                                 (inferredRecvOwnerSimple == "Box" && "Box" !in emitter.inspector.declaredTypeNames && rawMethod !in setOf("deref", "deref_mut", "clone", "drop")) ||
                                 (
-                                    inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+                                    (manuallyDropped || inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS) &&
                                         inferredRecvOwnerSimple !in emitter.inspector.declaredTypeNames &&
                                         rawMethod !in
                                         setOf(
@@ -6059,7 +6064,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     !derefConcreteHasMethod &&
                     derefSliceOrStringProp == null &&
                     derefTarget != null &&
-                    inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+                    (manuallyDropped || inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS) &&
                     typeArgs.isEmpty()
                 ) {
                     val targetHead = derefTarget.headKotlinTypePath()
@@ -7028,7 +7033,17 @@ private fun KotlinJ2KEmitter.ownerImplementsTraitDeclaringMethod(
     while (queue.isNotEmpty()) {
         val (curTr, curPath) = queue.removeFirst()
         if (!visitedTraits.add(curTr)) continue
-        val decl = lookupDeclaredTraitAst(curTr, curPath) ?: continue
+        val ktMethod = rustMethodIdentToKotlin(rawMethod)
+        if ("$curTr.$ktMethod" in headerContext.crateInstanceMethodKeys ||
+            "$curTr.$ktMethod" in headerContext.crateFnReturnTypes ||
+            scopedAbiKeysForRenderedType(curTr).any { key ->
+                "$key.$ktMethod" in headerContext.crateInstanceMethodKeys ||
+                    "$key.$ktMethod" in headerContext.crateFnReturnTypes
+            }
+        ) {
+            return true
+        }
+        val decl = lookupDeclaredTraitAst(curTr, curPath) ?: lookupDeclaredTraitAst(curTr, null) ?: continue
         if (decl.items.any { tItem ->
                 tItem is TraitItem.Fn && tItem.sig.cleanFnName() == rawMethod && tItem.sig.hasSelfReceiver()
             }

@@ -430,7 +430,16 @@ internal class CrateIndex(
         }
 
     /** Whether the crate gives [type] a method [name], of its own or of a trait. */
-    fun hasMethod(type: CrateItem, name: String): Boolean = implsOf(type).any { impl -> impl.item.fns().any { it.sig.cleanFnName() == name } }
+    fun hasMethod(type: CrateItem, name: String): Boolean =
+        implsOf(type).any { impl ->
+            impl.item.fns().any { it.sig.cleanFnName() == name } ||
+                impl.item.traitPath
+                    ?.path
+                    ?.let { resolve(it.cleanIdentStrings(), impl.module)?.item as? Item.Trait }
+                    ?.items
+                    ?.filterIsInstance<TraitItem.Fn>()
+                    ?.any { it.sig.cleanFnName() == name } == true
+        }
 
     /** Whether [type] has a method [name] of its own, which Rust prefers to one of a trait. */
     fun hasOwnMethod(type: CrateItem, name: String): Boolean =

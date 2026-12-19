@@ -1362,7 +1362,24 @@ private class ExprTypeInferenceEngine(
         when (expr.op) {
             is UnOp.Deref -> {
                 val innerTy = emitter.inferExprRenderedType(expr.expr, selfTypeName)
-                rawPointerPointeeType(innerTy)
+                val cleanInner = innerTy?.removeSuffix("?")?.trim()
+                val boxInner =
+                    if (cleanInner != null &&
+                        "Box" !in inspector.declaredTypeNames &&
+                        cleanInner.headKotlinTypePath().simpleKotlinTypeName() == "Box"
+                    ) {
+                        cleanInner
+                            .asKotlinRenderedType()
+                            ?.takeIf { it.simpleName == "Box" }
+                            ?.typeArgs
+                            ?.firstOrNull()
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != "*" }
+                    } else {
+                        null
+                    }
+                boxInner
+                    ?: rawPointerPointeeType(innerTy)
                     ?: mutableReferencePointeeType(innerTy)
                     ?: mutablePlaceValueType(innerTy)
                     ?: refCellGuardPointeeType(innerTy)
@@ -1707,6 +1724,19 @@ private class ExprTypeInferenceEngine(
                 rawSegs.last() == "into_raw" &&
                 "Box" !in inspector.declaredTypeNames
             ) {
+                val arg0 = expr.args.toList().firstOrNull()
+                val arg0Ty = arg0?.let { emitter.inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
+                val boxInner =
+                    arg0Ty
+                        ?.asKotlinRenderedType()
+                        ?.takeIf { it.simpleName == "Box" }
+                        ?.typeArgs
+                        ?.firstOrNull()
+                        ?.trim()
+                        ?: arg0Ty
+                if (!boxInner.isNullOrEmpty() && boxInner != "*") {
+                    return registerCorePtrType(isMut = true, pointee = boxInner)
+                }
                 return "MutPtr"
             }
             if (rawSegs.size >= 2 &&
@@ -3083,7 +3113,11 @@ private class ExprTypeInferenceEngine(
         val recvIsSelf = (emitter.unwrapParenOrGroupExpr(expr.receiver) as? Expr.Path)?.path?.isIdent("self") == true
         if (recvIsSelf && !selfTypeName.isNullOrEmpty()) {
             val selfBase = selfTypeName.headKotlinTypePath().simpleKotlinTypeName()
-            val traitDecl = emitter.lookupDeclaredTraitAst(selfBase)
+            val traitDecl =
+                emitter.currentEnclosingTraitDecl
+                    ?: emitter.lookupDeclaredTraitAst(selfBase)
+                    ?: emitter.currentTypeParamTraitBounds[selfBase]
+                        ?.firstNotNullOfOrNull { emitter.lookupDeclaredTraitAst(it) }
             val traitFn =
                 traitDecl
                     ?.items
