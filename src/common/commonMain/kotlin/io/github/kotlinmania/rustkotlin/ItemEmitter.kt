@@ -950,9 +950,10 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         sb.append(renderLeadingTrivia(item, indent))
         sb.append(renderKDocFromAttributes(item.attrs, indent))
         if (isTest) {
-            sb.append(indent).append("@kotlin.test.Test\n")
             if (hasIgnoreTestAttribute(item.attrs, headerContext.cfgTargetProfile?.enabledCfgFlags.orEmpty())) {
-                sb.append(indent).append("@kotlin.test.Ignore\n")
+                sb.append(indent).append("// Rust #[ignore]: omitted from default test execution\n")
+            } else {
+                sb.append(indent).append("@kotlin.test.Test\n")
             }
         }
         val returnedByTest = currentEnclosingReturnRenderedType.takeIf { isTest && usesTaggedCoreResult() && it !in setOf(null, "Unit", "Nothing") }

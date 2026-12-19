@@ -2289,7 +2289,7 @@ class TranslatorSemanticsFixesTest {
     }
 
     @Test
-    fun ignoreAndCfgAttrIgnoreAttributesEmitKotlinTestIgnore() {
+    fun ignoreAndCfgAttrIgnoreAttributesOmitKotlinTestAnnotation() {
         val rust =
             """
             #[test]
@@ -2301,15 +2301,19 @@ class TranslatorSemanticsFixesTest {
             fn miri_ignored() {}
             """.trimIndent()
         val defaultKt = renderSingleKotlinFile(rust).text
-        assertContains(defaultKt, "@kotlin.test.Test\n    @kotlin.test.Ignore\n    public fun alwaysIgnored()")
-        assertFalse("@kotlin.test.Ignore\n    public fun miriIgnored()" in defaultKt, defaultKt)
+        assertContains(defaultKt, "// Rust #[ignore]: omitted from default test execution\n    public fun alwaysIgnored()")
+        assertFalse("@kotlin.test.Test\n    public fun alwaysIgnored()" in defaultKt, defaultKt)
+        assertContains(defaultKt, "@kotlin.test.Test\n    public fun miriIgnored()")
+        assertFalse("@kotlin.test.Ignore" in defaultKt, defaultKt)
 
         val miriKt =
             renderSingleKotlinFile(
                 rust,
                 FileHeaderContext(cfgTargetProfile = CfgTargetProfile(enabledCfgFlags = setOf("miri"))),
             ).text
-        assertContains(miriKt, "@kotlin.test.Test\n    @kotlin.test.Ignore\n    public fun alwaysIgnored()")
-        assertContains(miriKt, "@kotlin.test.Test\n    @kotlin.test.Ignore\n    public fun miriIgnored()")
+        assertContains(miriKt, "// Rust #[ignore]: omitted from default test execution\n    public fun alwaysIgnored()")
+        assertContains(miriKt, "// Rust #[ignore]: omitted from default test execution\n    public fun miriIgnored()")
+        assertFalse("@kotlin.test.Test" in miriKt, miriKt)
+        assertFalse("@kotlin.test.Ignore" in miriKt, miriKt)
     }
 }

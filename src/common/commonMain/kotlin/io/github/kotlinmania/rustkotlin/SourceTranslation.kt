@@ -788,7 +788,7 @@ internal class KotlinJ2KEmitter(
             val rendered = TranslationSession.partialEmission?.takeIf { emitTestSuite }?.render(item, write) ?: write()
             if (rendered.isNotBlank()) {
                 val trimmed = rendered.trimEnd()
-                if (isTopLevelTestFn && trimmed.lines().any { it.trimStart() == "@kotlin.test.Test" }) {
+                if (isTopLevelTestFn && trimmed.lines().any { it.trimStart() == "@kotlin.test.Test" || it.trimStart() == "// Rust #[ignore]: omitted from default test execution" }) {
                     pendingTopLevelTestFns += trimmed
                 } else {
                     renderedItems += trimmed

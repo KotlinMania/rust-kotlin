@@ -5507,9 +5507,10 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
         sb.append(renderKDocFromAttributes(item.attrs, indent))
         val isTest = !isLocalItem && hasTestAttribute(item.attrs)
         if (isTest) {
-            sb.append(indent).append("@kotlin.test.Test\n")
             if (hasIgnoreTestAttribute(item.attrs, headerContext.cfgTargetProfile?.enabledCfgFlags.orEmpty())) {
-                sb.append(indent).append("@kotlin.test.Ignore\n")
+                sb.append(indent).append("// Rust #[ignore]: omitted from default test execution\n")
+            } else {
+                sb.append(indent).append("@kotlin.test.Test\n")
             }
         }
         val retType = extractReturnSynType(item.sig.output)
