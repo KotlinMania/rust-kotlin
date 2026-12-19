@@ -4100,6 +4100,7 @@ internal fun KotlinJ2KEmitter.lookupEnumVariantTypeArity(variantType: String): I
             headerContext.crateEnumVariantTypeArity[scoped]?.takeIf { it >= 0 }?.let { return it }
         }
         headerContext.externalEnumVariantTypeArity[lastTwo]?.takeIf { it >= 0 }?.let { return it }
+        if (lastTwo == "Bound.Unbounded") return 1
         if (enumSimple in inspector.enumTypeNames) {
             return inspector.enumTypeParamsByVariant[lastTwo]?.size ?: 0
         }
@@ -4122,6 +4123,7 @@ internal fun KotlinJ2KEmitter.isGenericUnitEnumVariant(variantType: String): Boo
         return lastTwo in inspector.genericUnitEnumVariants ||
             lastTwo in headerContext.crateUnitEnumVariants ||
             lastTwo in headerContext.externalUnitEnumVariants ||
+            lastTwo == "Bound.Unbounded" ||
             scopedAbiKeysForRenderedType(lastTwo).any { it in headerContext.crateUnitEnumVariants }
     }
     if (variantType in activeTypeParamNames) return false

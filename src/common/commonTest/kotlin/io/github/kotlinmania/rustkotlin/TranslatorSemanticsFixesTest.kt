@@ -2317,4 +2317,44 @@ class TranslatorSemanticsFixesTest {
         assertFalse("@kotlin.test.Test" in miriKt, miriKt)
         assertFalse("@kotlin.test.Ignore" in miriKt, miriKt)
     }
+
+    @Test
+    fun bytesWave1PointerCastAbortTryFromDanglingAndBoundMatchLowerCleanly() {
+        val rust =
+            """
+            use core::ops::Bound;
+            use core::ptr::NonNull;
+            pub fn ptr_mask(p: *mut u8, mask: usize) -> usize {
+                (p as usize) & mask
+            }
+            pub fn die() -> ! {
+                std::process::abort()
+            }
+            pub fn cast_u64(b: u64) -> usize {
+                match usize::try_from(b) {
+                    Ok(v) => v,
+                    Err(_) => 0,
+                }
+            }
+            pub fn make_dangling() -> NonNull<u8> {
+                NonNull::dangling()
+            }
+            pub fn start_of(b: Bound<&usize>) -> usize {
+                match b {
+                    Bound::Included(&n) => n,
+                    Bound::Excluded(&n) => n,
+                    Bound::Unbounded => 0,
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "p.rawAddress.toUsize()")
+        assertContains(kt, "error(\"process aborted\")")
+        assertFalse("std.process.abort" in kt, kt)
+        assertContains(kt, "Usize.tryFrom(b)")
+        assertFalse("b.toByte()" in kt, kt)
+        assertContains(kt, "NonNull.dangling()")
+        assertFalse("NonNull.dangling<" in kt, kt)
+        assertContains(kt, "is Bound.Unbounded")
+    }
 }

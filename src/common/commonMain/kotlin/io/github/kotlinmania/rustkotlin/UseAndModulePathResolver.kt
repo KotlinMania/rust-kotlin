@@ -1993,7 +1993,7 @@ private class CrossModulePathTargetResolver(
         private val TIER2_ERASED_OR_BUILTIN_STDLIB_CROSS_LEAVES =
             wordSet(
                 "Option Some None Result Ok Err Box Cow NoDrop String " +
-                    "HashMap HashSet VecDeque Formatter Write DebugStruct DebugTuple DebugList DebugSet DebugMap",
+                    "HashMap HashSet Formatter Write DebugStruct DebugTuple DebugList DebugSet DebugMap",
             )
         private val NAV_KEYWORDS = setOf("crate", "super", "self")
     }

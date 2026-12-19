@@ -9162,8 +9162,8 @@ class BTreeBatchTranslationTest {
         assertContains(errorKt, "public inline fun <reified E> Error.downcast()")
         assertContains(errorKt, "(e is E)")
         assertContains(errorKt, "if (downcastVal")
-        assertContains(errorKt, "Box.intoNonNull(Box.new(error))")
-        assertContains(errorKt, "Box.intoNonNull(Box.new(custom))")
+        assertContains(errorKt, "Box.intoNonNull(Box.new(error, NativeHandleTypeLayout<io.github.kotlinmania.rustlang.core.error.Error>()))")
+        assertContains(errorKt, "Box.intoNonNull(Box.new(custom, NativeHandleTypeLayout<Custom>()))")
     }
 
     @Test
@@ -9235,7 +9235,7 @@ class BTreeBatchTranslationTest {
 
         val errorCtx = spliceCtx.copy(packageName = "$allocNs.io.error")
         val errorKt = renderSingleKotlinFile(errorSrc, errorCtx).text
-        assertContains(errorKt, "Box.intoNonNull(Box.new(custom))")
+        assertContains(errorKt, "Box.intoNonNull(Box.new(custom, Custom.TYPE_LAYOUT))")
 
         // 2. unicode-ident: Align8<UByteArray>, TRIE_START.value, LEAF.value[offset], CHUNK not PascalCased, wrappingShr import
         val tablesSrc =

@@ -153,8 +153,15 @@ internal class CastExpressionLowering(
                 else -> emitter.numericKindToPureTypeName(targetNumericKind)
             }
         val sourceInferredForNum = emitter.inferExprRenderedType(sourceExpr, selfTypeName)
+        val sourceHeadForNum =
+            sourceInferredForNum
+                ?.trim()
+                ?.removeSuffix("?")
+                ?.headKotlinTypePath()
+                ?.substringAfterLast('.')
         val isSourceRawPtrOrAlias =
             rawPointerPointeeType(sourceInferredForNum) != null ||
+                sourceHeadForNum in setOf("ConstPtr", "MutPtr", "NonNull") ||
                 (
                     sourceInferredForNum != null &&
                         (
@@ -1917,10 +1924,33 @@ private object StdlibResultTypePathRule : TypePathLoweringRule() {
                     resolvedModImp?.endsWith(".rustlang.core.$expected") == true ||
                     resolvedModImp?.endsWith(".rustlang.std.$expected") == true
             }
+            val hasUnqualifiedFmtResultUse =
+                rawSegNames == listOf("Result") &&
+                    (
+                        emitter.importedSimpleNameToPkg["Result"]?.endsWith(".fmt") == true ||
+                            emitter.inspector.allUseItems.any { useItem ->
+                                val leaves = mutableListOf<UseLeaf>()
+                                collectUseLeaves(useItem.tree, emptyList(), leaves)
+                                leaves.any { leaf ->
+                                    leaf.alias == null &&
+                                        !leaf.isSelfImport &&
+                                        leaf.segments.lastOrNull()?.removePrefix("r#") == "Result" &&
+                                        leaf.segments
+                                            .dropLast(1)
+                                            .lastOrNull()
+                                            ?.removePrefix("r#") == "fmt"
+                                }
+                            }
+                    )
             if (ctx.lastSeg.arguments is PathArguments.None &&
-                rawSegNames.size >= 2 &&
-                matchesCoreOrStdMod("fmt") &&
-                ("Result" !in emitter.inspector.declaredTypeNames || rawSegNames.dropLast(1).lastOrNull() == "fmt" || resolvedModImp != null)
+                (
+                    (
+                        rawSegNames.size >= 2 &&
+                            matchesCoreOrStdMod("fmt") &&
+                            ("Result" !in emitter.inspector.declaredTypeNames || rawSegNames.dropLast(1).lastOrNull() == "fmt" || resolvedModImp != null)
+                    ) ||
+                        (hasUnqualifiedFmtResultUse && "Result" !in emitter.inspector.declaredTypeNames)
+                )
             ) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                 val errRef = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")

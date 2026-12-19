@@ -588,13 +588,23 @@ internal class CallLoweringContext(
                         ?.path
                         ?.cleanIdentStrings()
                         ?.takeLast(2) == listOf("Box", "new")
-            val arg0Ty = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+            val innerArgForType =
+                if (arg0IsUnboxedBoxNew && arg0Unwrapped.args.size == 1) {
+                    arg0Unwrapped.args[0]
+                } else {
+                    nonUnitArgs[0]
+                }
+            val arg0Ty = emitter.inferExprRenderedType(innerArgForType, selfTypeName)?.removeSuffix("?")?.trim()
             val arg0IsBox = !arg0IsUnboxedBoxNew && arg0Ty?.asKotlinRenderedType()?.simpleName == "Box"
             if (!arg0IsBox) {
                 val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.Box")
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.new")
-                val boxNewArg = "Box.new(${renderedArgList[0]})"
+                val arg0Layout =
+                    arg0Ty
+                        ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") }
+                        ?.let { emitter.resolveRenderedTypeLayoutExpr(it) }
+                val boxNewArg = if (arg0Layout != null) "Box.new(${renderedArgList[0]}, $arg0Layout)" else "Box.new(${renderedArgList[0]})"
                 return "$plainCalleeBase$turbofishSuffix($boxNewArg)"
             }
         }
@@ -1320,6 +1330,11 @@ internal class CallLoweringContext(
     }
 
     private fun resolveCalleeParamNumericKinds(plainCalleeBase: String): List<NumericKind?>? {
+        val cbParts = plainCalleeBase.split('.')
+        if (cbParts.size == 2 && cbParts[1] == "tryFrom" && cbParts[0] in COMPANION_CONVERT_PRIMITIVES) {
+            // `tryFrom` is overloaded across every numeric width; a single-key map lookup picks an arbitrary overload (e.g. Byte).
+            return null
+        }
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
         if (!isExternalCalleePkg) {
             calleeLookupKeys
@@ -5023,6 +5038,19 @@ private object DefaultHasherAndCatchUnwindPreCallRule : PreCalleeCallRule() {
                     "} }"
             }
         }
+        val isProcessAbort =
+            ctx.nonUnitArgs.isEmpty() &&
+                !emitter.headerContext.rawAbiMode &&
+                (
+                    segs.takeLast(2) == listOf("process", "abort") ||
+                        (segs == listOf("abort") && emitter.importedSimpleNameToPkg["abort"]?.endsWith(".process") == true)
+                ) &&
+                "abort" !in emitter.inspector.declaredTopLevelFnRawNames &&
+                emitter.headerContext.externalCrateSymbolPackages.values
+                    .none { "abort" in it }
+        if (isProcessAbort) {
+            return "error(\"process aborted\")"
+        }
         val isCatchUnwind =
             (segs == listOf("catch_unwind") || segs.takeLast(2) == listOf("panic", "catch_unwind")) &&
                 "catch_unwind" !in emitter.inspector.declaredTopLevelFnRawNames &&
@@ -5788,7 +5816,7 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
         val owner = base.substringBefore('.')
         val method = base.substringAfter('.', "")
         if (owner !in setOf("Vec", "RawVec", "VecDeque") || owner in emitter.inspector.declaredTypeNames) return null
-        if (method !in setOf("new", "withCapacity", "tryWithCapacity", "from", "default")) return null
+        if (method !in setOf("new", "withCapacity", "tryWithCapacity", "from", "default", "fromRawParts")) return null
         val customYamlOverride =
             activeRules().calleeRules.any { rule ->
                 if (base !in rule.exactCallees) return@any false
@@ -5850,6 +5878,7 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
                 val expectedBaseArity =
                     when (method) {
                         "new", "default" -> 0
+                        "fromRawParts" -> 3
                         else -> 1
                     }
                 val matchingKey =
@@ -5881,6 +5910,14 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
             owner == "Vec" && method == "from" && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
                 "Vec.from(${ctx.renderArg(0)}$optTrailingLayout)"
+            }
+            owner == "Vec" && method == "fromRawParts" && ctx.nonUnitArgs.size == 3 -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.fromRawParts")
+                val ptrArg = ctx.renderArg(0)
+                val lenArg = emitter.renderUsizeArgument(ctx.nonUnitArgs[1], ctx.renderArg(1), "Usize", ctx.indent, ctx.selfTypeName)
+                val capArg = emitter.renderUsizeArgument(ctx.nonUnitArgs[2], ctx.renderArg(2), "Usize", ctx.indent, ctx.selfTypeName)
+                "Vec.fromRawParts<$elemTy>($ptrArg, $lenArg, $capArg$optTrailingLayout)"
             }
             owner == "RawVec" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.rawvec.RawVec")
@@ -6495,7 +6532,7 @@ private object PhantomPointerDanglingCallRule : CalleeDispatchRule() {
         val emitter = ctx.emitter
         if (emitter.headerContext.rawAbiMode || ctx.rawArgs.isNotEmpty()) return null
         val base = ctx.calleeBase
-        if (base !in setOf("NonNull.dangling", "Unique.dangling")) return null
+        if (base != "Unique.dangling") return null
         if ('<' in ctx.callee) return null
         val inferredT =
             emitter.currentExpectedParseTargetType
