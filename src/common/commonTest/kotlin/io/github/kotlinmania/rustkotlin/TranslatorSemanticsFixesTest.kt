@@ -2250,4 +2250,66 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, ".listIterator()")
         assertContains(kt, "iter.set(")
     }
+
+    @Test
+    fun genericEnumUnitVariantEmitsStructuralEquality() {
+        val rust =
+            """
+            pub enum Status<T> {
+                Complete(T),
+                Partial,
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "public class Partial<T>() : Status<T>() {")
+        assertContains(kt, "override fun equals(other: Any?): Boolean = other is Partial<*>")
+        assertContains(kt, "override fun hashCode(): Int = \"Status::Partial\".hashCode()")
+        assertContains(kt, "override fun toString(): String = \"Partial\"")
+    }
+
+    @Test
+    fun mutRefSliceParamPromotionUsesLocalSlotWithoutNativeHandleRegistry() {
+        val rust =
+            """
+            pub struct Header { pub code: u8 }
+            fn inner(s: &mut &mut [Header]) -> usize {
+                let hs = core::mem::take(s);
+                *s = &mut hs[..1];
+                s.len()
+            }
+            pub fn outer(mut dst: &mut [Header]) -> usize {
+                inner(&mut dst)
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "var dstSlot = dst")
+        assertContains(kt, "object : TypeLayout<MutableList<Header>>")
+        assertFalse("allocateNativeCell(" in kt, kt)
+        assertFalse("NativeHandleTypeLayout" in kt, kt)
+    }
+
+    @Test
+    fun ignoreAndCfgAttrIgnoreAttributesEmitKotlinTestIgnore() {
+        val rust =
+            """
+            #[test]
+            #[ignore]
+            fn always_ignored() {}
+
+            #[test]
+            #[cfg_attr(miri, ignore)]
+            fn miri_ignored() {}
+            """.trimIndent()
+        val defaultKt = renderSingleKotlinFile(rust).text
+        assertContains(defaultKt, "@kotlin.test.Test\n    @kotlin.test.Ignore\n    public fun alwaysIgnored()")
+        assertFalse("@kotlin.test.Ignore\n    public fun miriIgnored()" in defaultKt, defaultKt)
+
+        val miriKt =
+            renderSingleKotlinFile(
+                rust,
+                FileHeaderContext(cfgTargetProfile = CfgTargetProfile(enabledCfgFlags = setOf("miri"))),
+            ).text
+        assertContains(miriKt, "@kotlin.test.Test\n    @kotlin.test.Ignore\n    public fun alwaysIgnored()")
+        assertContains(miriKt, "@kotlin.test.Test\n    @kotlin.test.Ignore\n    public fun miriIgnored()")
+    }
 }

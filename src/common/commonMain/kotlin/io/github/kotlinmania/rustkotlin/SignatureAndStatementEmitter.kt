@@ -7375,13 +7375,30 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
                         val ktName = scopeBuilder.resolveLocalKotlinName(rawParam) ?: rustValueIdentToKotlin(rawParam)
                         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
                         val paramTy = renderType(arg.patType.ty, selfTypeName)
+                        val hadNativeHandleImport = extraTypePathImports.any { it.endsWith(".NativeHandleTypeLayout") }
                         val layoutExpr = resolveRenderedTypeLayoutExpr(paramTy)
                         val storage = "${ktName}Storage"
                         currentAddressableLocals = currentAddressableLocals + (ktName to storage)
                         currentStackMutRefLocals = currentStackMutRefLocals + (ktName to storage)
-                        shadows += "${innerIndent}val $storage = MutRef(allocateNativeCell($ktName, $layoutExpr).rawAddress, $layoutExpr)"
+                        if (layoutExpr.startsWith("NativeHandleTypeLayout")) {
+                            if (!hadNativeHandleImport) {
+                                extraTypePathImports.removeAll { it.endsWith(".NativeHandleTypeLayout") }
+                            }
+                            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.TypeLayout")
+                            val slotName = "${ktName}Slot"
+                            shadows += "${innerIndent}var $slotName = $ktName"
+                            shadows +=
+                                "${innerIndent}val $storage = MutRef(0L, object : TypeLayout<$paramTy> {\n" +
+                                "$innerIndent    override val sizeBytes: Long get() = 8L\n" +
+                                "$innerIndent    override val alignBytes: Long get() = 8L\n" +
+                                "$innerIndent    override fun readNative(addr: Long): $paramTy = $slotName\n" +
+                                "$innerIndent    override fun writeNative(addr: Long, value: $paramTy) { $slotName = value }\n" +
+                                "$innerIndent})"
+                        } else {
+                            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
+                            shadows += "${innerIndent}val $storage = MutRef(allocateNativeCell($ktName, $layoutExpr).rawAddress, $layoutExpr)"
+                        }
                         true
                     } else {
                         false

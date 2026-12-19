@@ -5506,7 +5506,12 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
         sb.append(renderLeadingTrivia(item, indent))
         sb.append(renderKDocFromAttributes(item.attrs, indent))
         val isTest = !isLocalItem && hasTestAttribute(item.attrs)
-        if (isTest) sb.append(indent).append("@kotlin.test.Test\n")
+        if (isTest) {
+            sb.append(indent).append("@kotlin.test.Test\n")
+            if (hasIgnoreTestAttribute(item.attrs, headerContext.cfgTargetProfile?.enabledCfgFlags.orEmpty())) {
+                sb.append(indent).append("@kotlin.test.Ignore\n")
+            }
+        }
         val retType = extractReturnSynType(item.sig.output)
         val panicExpectation = if (isTest) extractRustPanicExpectation(item.attrs) else null
         val bodyIndent = if (panicExpectation == null) indent else "$indent    "
