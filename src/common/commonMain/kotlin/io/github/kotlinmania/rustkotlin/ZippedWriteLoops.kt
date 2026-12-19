@@ -27,6 +27,47 @@ private class ZippedSequence(
  */
 internal fun KotlinJ2KEmitter.renderZippedWriteLoop(expr: Expr.ForLoop, indent: String, selfTypeName: String?): String? {
     if (expr.label != null) return null
+    val unwrappedIter = unwrapParenOrGroupExpr(expr.expr)
+    if (unwrappedIter is Expr.MethodCall &&
+        unwrappedIter.method.cleanIdent() == "enumerate" &&
+        unwrappedIter.args.isEmpty() &&
+        unwrappedIter.turbofish == null
+    ) {
+        val tupleElems = (unwrapReferencePattern(expr.pat) as? Pat.Tuple)?.elems?.toList()
+        if (tupleElems?.size == 2) {
+            val idxUnwrapped = unwrapReferencePattern(tupleElems[0])
+            val idxIdent = (idxUnwrapped as? Pat.Ident)?.takeIf { it.subpat == null }?.ident
+            if (idxUnwrapped is Pat.Wild || idxIdent != null) {
+                val secondPat = tupleElems[1]
+                val partIdent = (unwrapReferencePattern(secondPat) as? Pat.Ident)?.takeIf { it.subpat == null }?.ident?.cleanIdent()
+                val stmts = expr.body.stmts.toList()
+                val firstLocal = stmts.firstOrNull() as? Stmt.Local
+                val steppedInitExpr =
+                    firstLocal
+                        ?.init
+                        ?.takeIf { it.diverge == null }
+                        ?.expr
+                        ?.let(::unwrapParenOrGroupExpr)
+                val unwrapsStepped =
+                    partIdent != null &&
+                        firstLocal != null &&
+                        steppedInitExpr is Expr.Path &&
+                        steppedInitExpr.qself == null &&
+                        steppedInitExpr.path.isIdent(partIdent)
+                val effectivePat = if (unwrapsStepped) firstLocal.pat else secondPat
+                val effectiveBody = if (unwrapsStepped) expr.body.copy(stmts = stmts.drop(1)) else expr.body
+                renderZippedWrites(
+                    unwrappedIter.receiver,
+                    effectivePat,
+                    effectiveBody,
+                    atLeast = 2,
+                    indent = indent,
+                    selfTypeName = selfTypeName,
+                    enumerateIdent = idxIdent,
+                )?.let { return it }
+            }
+        }
+    }
     return renderZippedWrites(expr.expr, expr.pat, expr.body, atLeast = 2, indent, selfTypeName)
 }
 
@@ -61,6 +102,7 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
     atLeast: Int,
     indent: String,
     selfTypeName: String?,
+    enumerateIdent: Ident? = null,
 ): String? {
     val sequences = mutableListOf<ZippedSequence>()
     if (!collectZippedSequences(chain, pattern, sequences) || sequences.size < atLeast) return null
@@ -94,7 +136,7 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
                     }
             }
         }
-    val names = sequences.mapNotNullTo(hashSetOf()) { it.rawName }
+    val names = (sequences.mapNotNull { it.rawName } + listOfNotNull(enumerateIdent?.cleanIdent())).toSet()
     val index = listOf("i", "zipIdx", "zipIndex").firstOrNull { it !in names && scopeBuilder.resolveLocalKotlinName(it) == null } ?: "zipIdx0"
     val loopIndent = if (preparation.isEmpty()) indent else bodyIndent
     val previousSubstitutions = activeGuardBindingSubstitutions
@@ -103,6 +145,17 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
             try {
                 val firstLines = mutableListOf<String>()
                 if (iterators.isNotEmpty()) firstLines += "if (${iterators.joinToString(" || ") { "!$it.hasNext()" }}) break"
+                if (enumerateIdent != null) {
+                    val enumRaw = enumerateIdent.cleanIdent()
+                    val enumLocal =
+                        scopeBuilder
+                            .bindLocal(enumRaw, rustValueIdentToKotlin(enumRaw), enumerateIdent.span(), assignCount = AssignCount.AtMostOnce)
+                            .kotlinName
+                    currentTypedLocals = currentTypedLocals + (enumLocal to "Usize")
+                    currentNullableLocals = currentNullableLocals - enumLocal
+                    CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.toUsize")
+                    firstLines += "val $enumLocal = $index.toUsize()"
+                }
                 val slots = linkedMapOf<String, String>()
                 for ((position, sequence) in sequences.withIndex()) {
                     val reference = references[position]

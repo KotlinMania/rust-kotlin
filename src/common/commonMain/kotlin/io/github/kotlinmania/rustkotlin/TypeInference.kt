@@ -203,6 +203,7 @@ internal class TypeInference(
     fun pointeeOf(type: RustType): Pair<List<String>, RustType>? {
         val holder = known(type) as? RustType.Named ?: return null
         if (holder.name in SEQUENCES && holder.item == null) return emptyList<String>() to holder.arguments.first()
+        if (holder.name in POINTERS && holder.item == null) return emptyList<String>() to holder.arguments.first()
         val struct = holder.item?.item as? Item.Struct ?: return null
         val method =
             crate
@@ -1069,6 +1070,32 @@ internal class TypeInference(
                 val element = unknown()
                 arguments.singleOrNull()?.let { unify(it, named(RustType.FN, named("usize"), element)) }
                 return named(RustType.ARRAY, element, unknown())
+            }
+            val boxTail = callee.path.cleanIdentStrings().takeLast(2)
+            if (boxTail.firstOrNull() == "Box" && !crate.declaresType("Box")) {
+                when (boxTail[1]) {
+                    "new" -> if (arguments.size == 1) return named("Box", arguments[0])
+                    "into_raw" ->
+                        if (arguments.size == 1) {
+                            val elem = unknown()
+                            unify(arguments[0], named("Box", elem))
+                            return named(RustType.MUT_POINTER, elem)
+                        }
+                    "from_raw" ->
+                        if (arguments.size == 1) {
+                            val ownerTypeArg =
+                                callee.path.segments
+                                    .toList()
+                                    .dropLast(1)
+                                    .lastOrNull()
+                                    ?.arguments
+                                    ?.firstAngleTypeArg()
+                                    ?.let { typeOf(it, scope) }
+                            val elem = ownerTypeArg ?: unknown()
+                            unify(arguments[0], named(RustType.MUT_POINTER, elem))
+                            return named("Box", elem)
+                        }
+                }
             }
             val owned = associatedFunction(callee, arguments)
             if (owned != null) {

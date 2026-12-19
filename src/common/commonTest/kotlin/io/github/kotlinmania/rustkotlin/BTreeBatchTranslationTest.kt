@@ -8447,7 +8447,7 @@ class BTreeBatchTranslationTest {
         assertContains(waveKt, "Pair(Usize.ZERO, null)")
         assertContains(waveKt, "I : TrustedLen, I : Iterator<T>")
         assertFalse("TrustedLen<T>" in waveKt, waveKt)
-        assertContains(waveKt, "fromFakeDequeTA(fromIteratorFromIterVecT(Iterable { iterator }))")
+        assertContains(waveKt, "fromFakeDequeTA(fromIteratorFromIterVecT(Iterable { iterator }, NativeHandleTypeLayout<T>()))")
         assertContains(waveKt, "checkedAdd(")
     }
 
@@ -8631,7 +8631,7 @@ class BTreeBatchTranslationTest {
         assertContains(waveKt, "tupleVal[3] as A")
         assertContains(waveKt, "List(n) { value.clone() }")
         assertContains(waveKt, "List(n.toIndex()) { gen() }")
-        assertContains(waveKt, "copyNonoverlapping(src, dst, count)")
+        assertContains(waveKt, "copyNonoverlapping(src, dst, count, typeLayoutT = NativeHandleTypeLayout<T>())")
         assertContains(waveKt, "): Iterator<T>")
     }
 

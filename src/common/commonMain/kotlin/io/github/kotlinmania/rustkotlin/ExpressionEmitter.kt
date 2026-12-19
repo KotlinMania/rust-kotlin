@@ -462,7 +462,19 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                     mutableReferencePointeeType(baseRenderedTy) != null -> "($base).read()"
                     mutablePlaceValueType(baseRenderedTy) != null -> "($base).get()"
                     refCellGuardPointeeType(baseRenderedTy) != null && !isDeclaredGuardOwnField(baseRenderedTy, expr.member) -> "($base).value"
-                    manuallyDroppedPayload != null -> "($base).deref()"
+                    manuallyDroppedPayload != null -> {
+                        val mdSimple =
+                            manuallyDroppedPayload
+                                .removeSuffix("?")
+                                .trim()
+                                .asKotlinRenderedType()
+                                ?.simpleName
+                        if (mdSimple == "Box" && "Box" !in inspector.declaredTypeNames) {
+                            "($base).deref().deref()"
+                        } else {
+                            "($base).deref()"
+                        }
+                    }
                     baseRenderedTy
                         ?.removeSuffix("?")
                         ?.trim()
@@ -2021,7 +2033,13 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     currentClosureLabel = assignedLabel
     val explicitClosureRet = extractReturnSynType(expr.output)?.let { renderType(it, selfTypeName) }
     val inferredClosureRet = if (hasDirectReturn) expressionTypes?.resultOf(expr)?.let { renderType(it, selfTypeName) } else null
-    val effectiveClosureRet = explicitClosureRet ?: prevClosureExpectedReturnType ?: inferredClosureRet
+    val fallbackClosureResultRet =
+        if (explicitClosureRet == null && prevClosureExpectedReturnType == null && inferredClosureRet == null && hasDirectReturn) {
+            inferFallbackClosureResultReturnType(expr.body, selfTypeName)
+        } else {
+            null
+        }
+    val effectiveClosureRet = explicitClosureRet ?: prevClosureExpectedReturnType ?: inferredClosureRet ?: fallbackClosureResultRet
     val closureRetKind = effectiveClosureRet?.let(this::resolveNumericKind)
     val prevOuterEnclosingRet = outerEnclosingReturnRenderedType
     outerEnclosingReturnRenderedType = prevEnclosingRet ?: prevOuterEnclosingRet
@@ -2346,6 +2364,69 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         currentClosureExpectedReturnType = prevClosureExpectedReturnType
         inLocalInitializerPosition = prevInLocalInit
     }
+}
+
+private fun KotlinJ2KEmitter.inferFallbackClosureResultReturnType(
+    body: Expr,
+    selfTypeName: String?,
+): String? {
+    var okTy: String? = null
+    var errTy: String? = null
+
+    fun validTy(raw: String?): String? =
+        raw?.trim()?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*", "Nothing") }
+
+    val visitor =
+        object : ScopedBlockAstVisitor(skipNestedClosures = true) {
+            override fun visitExprReturn(e: Expr.Return) {
+                val retExpr = e.expr?.let(::unwrapParenOrGroupExpr) ?: return
+                if (retExpr is Expr.Call && retExpr.args.len() == 1) {
+                    val lastIdent = (unwrapParenOrGroupExpr(retExpr.func) as? Expr.Path)?.path?.lastIdentText()
+                    val arg0 = retExpr.args.toList().first()
+                    if (lastIdent == "Ok" && okTy == null) {
+                        okTy =
+                            validTy(inferExprRenderedType(arg0, selfTypeName))
+                                ?: validTy((unwrapParenOrGroupExpr(arg0) as? Expr.Call)?.let { resolvePrimitiveFromBytesSpec(it)?.second })
+                                ?: inferExprNumericKind(arg0, selfTypeName)?.let(::numericKindToPureTypeName)
+                    } else if (lastIdent == "Err" && errTy == null) {
+                        errTy = validTy(inferExprRenderedType(arg0, selfTypeName))
+                    }
+                }
+                super.visitExprReturn(e)
+            }
+
+            override fun visitExprTry(e: Expr.Try) {
+                if (errTy == null) {
+                    val op = unwrapParenOrGroupExpr(e.expr)
+                    val opTy =
+                        inferExprRenderedType(op, selfTypeName)
+                            ?: if (op is Expr.MethodCall && inTraitDefaultMethodBody && selfTypeName != null) {
+                                val recvIsSelf = (unwrapParenOrGroupExpr(op.receiver) as? Expr.Path)?.path?.isIdent("self") == true
+                                if (recvIsSelf) {
+                                    val methodRaw = op.method.cleanIdent()
+                                    lookupDeclaredTraitAst(selfTypeName)
+                                        ?.items
+                                        ?.filterIsInstance<TraitItem.Fn>()
+                                        ?.firstOrNull { it.sig.cleanFnName() == methodRaw }
+                                        ?.sig
+                                        ?.output
+                                        ?.let(::extractReturnSynType)
+                                        ?.let { renderType(it, selfTypeName) }
+                                } else {
+                                    null
+                                }
+                            } else {
+                                null
+                            }
+                    errTy = validTy(resolveEnclosingResultTypeArguments(opTy)?.second)
+                }
+                super.visitExprTry(e)
+            }
+        }
+    visitor.visitExpr(body)
+    val resolvedOk = okTy ?: return null
+    val resolvedErr = errTy ?: return null
+    return "${sourceResultName()}<$resolvedOk, $resolvedErr>"
 }
 
 internal fun KotlinJ2KEmitter.exprContainsDirectClosureReturn(body: Expr): Boolean {

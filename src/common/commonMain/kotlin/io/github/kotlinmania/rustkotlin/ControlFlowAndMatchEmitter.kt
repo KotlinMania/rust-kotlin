@@ -1734,6 +1734,30 @@ internal class MatchArmBindingExtractor(
             } else {
                 emptyList()
             }
+        if (directDestructure.isNotEmpty() && bindToScope && names.size == 1 && names[0] != "_") {
+            val vLastTwo = variantType.split('.').takeLast(2).joinToString(".")
+            if (vLastTwo == "Bound.Included" || vLastTwo == "Bound.Excluded") {
+                val boundTy =
+                    (knownSubjectType ?: emitter.resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false))
+                        ?.removeSuffix("?")
+                        ?.trim()
+                val boundElem =
+                    boundTy
+                        ?.asKotlinRenderedType()
+                        ?.takeIf { it.simpleName == "Bound" && it.typeArgs.size == 1 }
+                        ?.typeArgs
+                        ?.first()
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() && it != "*" && it != "Any" && it != "Any?" }
+                if (boundElem != null) {
+                    emitter.currentTypedLocals = emitter.currentTypedLocals + (names[0] to boundElem)
+                    val rawSub = elems.firstOrNull()?.let(emitter::extractRawParamIdent)
+                    if (rawSub != null && rawSub != "_") {
+                        emitter.currentTypedLocals = emitter.currentTypedLocals + (rawSub to boundElem)
+                    }
+                }
+            }
+        }
         if (mutableVariantWriteback && nonWild.isNotEmpty()) {
             val writebackArgs =
                 names.mapIndexed { idx, bound ->

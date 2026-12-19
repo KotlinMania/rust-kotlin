@@ -219,7 +219,7 @@ class StdlibSemanticWaveCTest {
         assertContains(output, "selfMut = next")
         assertContains(output, "sealed class Cow<B, Owned>")
         assertContains(output, "is Cow.Owned")
-        assertContains(output, "Vec.new()")
+        assertContains(output, "Vec.new<UInt>(PrimitiveLayouts.U32)")
         assertFalse(output.contains("Default.default()"), "Unexpected unresolved Default.default():\n$output")
     }
 

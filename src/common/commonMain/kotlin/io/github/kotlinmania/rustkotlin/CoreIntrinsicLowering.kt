@@ -840,6 +840,7 @@ public object CoreIntrinsicLowering {
         explicitTypes: List<SynType>,
         callArgsList: List<Expr>,
         emitter: KotlinJ2KEmitter,
+        selfTypeName: String? = null,
     ): SynType? =
         explicitTypes.nonInferAt(0)
             ?: callArgsList.firstOrNull()?.let { firstArg ->
@@ -848,6 +849,25 @@ public object CoreIntrinsicLowering {
                     is SynType.Reference -> argTy.elem
                     else -> argTy
                 } ?: emitter.expressionTypes?.pointeeOf(firstArg)?.element
+                    ?: (emitter.unwrapParenOrGroupExpr(firstArg) as? Expr.MethodCall)
+                        ?.takeIf { mc -> mc.args.isEmpty() && mc.method.cleanIdent() in setOf("as_mut_ptr", "as_ptr") }
+                        ?.let { mc ->
+                            val recvOwner =
+                                emitter
+                                    .inferExprRenderedType(mc.receiver, selfTypeName)
+                                    ?.removeSuffix("?")
+                                    ?.trim()
+                                    ?.simpleKotlinTypeName()
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?: return@let null
+                            val methodRaw = mc.method.cleanIdent()
+                            val methodSig =
+                                CrateFnAstRegistry
+                                    .lookupMethod(emitter.headerContext.crateFnAstRegistryKey, recvOwner, methodRaw)
+                                    ?.first
+                                    ?: return@let null
+                            (extractReturnSynType(methodSig.output)?.let(::unwrapSynType) as? SynType.Ptr)?.elem
+                        }
             }
 
     internal fun coreIntrinsicSignatureParameters(
@@ -934,7 +954,7 @@ public object CoreIntrinsicLowering {
             ) {
                 registerCoreImport(emitter, "${resolveCoreNamespace(emitter.headerContext)}.mem.${rustFunctionIdentToKotlin(rawName)}")
             }
-            val targetSynType = unwrapTargetOrPointeeType(explicitTypes, callArgsList, emitter)
+            val targetSynType = unwrapTargetOrPointeeType(explicitTypes, callArgsList, emitter, selfTypeName)
             if (targetSynType != null) {
                 return listOf("typeLayoutT = ${resolveTypeLayoutExpression(targetSynType, selfTypeName, emitter)}")
             }
@@ -951,7 +971,7 @@ public object CoreIntrinsicLowering {
                 }
             val indices = layoutConsumingTypeArgIndices(rawName, minTypeArgs)
             if (indices.isNotEmpty()) {
-                val argSynType = unwrapTargetOrPointeeType(emptyList(), callArgsList, emitter)
+                val argSynType = unwrapTargetOrPointeeType(emptyList(), callArgsList, emitter, selfTypeName)
                 return indices.mapNotNull { idx ->
                     val synTy = explicitTypes.nonInferAt(idx) ?: (if (idx == 0) argSynType else null) ?: return@mapNotNull null
                     val layoutExpr = resolveTypeLayoutExpression(synTy, selfTypeName, emitter)

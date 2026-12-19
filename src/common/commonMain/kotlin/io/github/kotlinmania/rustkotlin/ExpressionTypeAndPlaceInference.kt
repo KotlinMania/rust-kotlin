@@ -1629,6 +1629,14 @@ private class ExprTypeInferenceEngine(
             }
             if (rawSegs.size >= 2 &&
                 rawSegs[rawSegs.lastIndex - 1] == "Box" &&
+                rawSegs.last() == "new" &&
+                expr.args.size == 1 &&
+                "Box" !in inspector.declaredTypeNames
+            ) {
+                emitter.inferExprRenderedType(expr.args[0], selfTypeName)?.let { return it }
+            }
+            if (rawSegs.size >= 2 &&
+                rawSegs[rawSegs.lastIndex - 1] == "Box" &&
                 rawSegs.last() == "into_raw" &&
                 "Box" !in inspector.declaredTypeNames
             ) {
@@ -1640,6 +1648,40 @@ private class ExprTypeInferenceEngine(
                 "Box" !in inspector.declaredTypeNames
             ) {
                 return "NonNull"
+            }
+            if (rawSegs.size >= 2 &&
+                rawSegs[rawSegs.lastIndex - 1] == "Box" &&
+                rawSegs.last() in setOf("from_raw", "from_non_null") &&
+                "Box" !in inspector.declaredTypeNames
+            ) {
+                val penultExplicit =
+                    fnPath
+                        ?.path
+                        ?.segments
+                        ?.toList()
+                        ?.dropLast(1)
+                        ?.lastOrNull()
+                        ?.arguments
+                        ?.let { it as? PathArguments.AngleBracketed }
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        ?.firstOrNull()
+                        ?.type
+                        ?.takeUnless { it is SynType.Infer }
+                        ?.let { emitter.renderType(it, selfTypeName).removeSuffix("?").trim() }
+                val arg0 = expr.args.toList().firstOrNull()
+                val pointeeTy =
+                    penultExplicit
+                        ?: arg0
+                            ?.let { emitter.expressionTypes?.pointeeOf(it)?.element }
+                            ?.let { emitter.renderType(it, selfTypeName).removeSuffix("?").trim() }
+                        ?: arg0
+                            ?.let { (emitter.sourceInitializerType(it) as? SynType.Ptr)?.elem }
+                            ?.let { emitter.renderType(it, selfTypeName).removeSuffix("?").trim() }
+                if (!pointeeTy.isNullOrEmpty() && pointeeTy !in setOf("Any", "Any?", "*", "Nothing")) {
+                    return "Box<$pointeeTy, Global>"
+                }
             }
         }
         if (isInCoreOrRustLangScope()) {
@@ -5676,6 +5718,8 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
     val parsed = curTy.asKotlinRenderedType() ?: return null
     val ownerSimple = parsed.simpleName
     if (ownerSimple.isEmpty()) return null
+    if (ownerSimple == "IoSlice" && ownerSimple !in inspector.declaredTypeNames) return "List<UByte>"
+    if (ownerSimple == "IoSliceMut" && ownerSimple !in inspector.declaredTypeNames) return "MutableList<UByte>"
     for (item in file.items) {
         val impl = item as? Item.Impl ?: continue
         if (itemHasDocOnlyCfg(impl)) continue

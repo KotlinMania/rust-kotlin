@@ -2268,7 +2268,34 @@ private class StructDeclarationEmitter(
                     "$mIndent        }\n" +
                     "$mIndent    }"
             } else {
-                "${mIndent}override fun iterator(): $kotlinIteratorTy<$intoIterElemTy> = this.intoIter().iterator()"
+                val intoIterRetSimple =
+                    effectiveAttachedImpls
+                        .filter { !isDocOnlyCfgAttribute(it.attrs) }
+                        .firstNotNullOfOrNull { impl ->
+                            impl.items
+                                .filterIsInstance<ImplItem.Fn>()
+                                .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == "into_iter" }
+                                ?.sig
+                                ?.output
+                                ?.let(::extractReturnSynType)
+                                ?.let { emitter.renderType(it, typeName).simpleKotlinTypeName() }
+                                ?.takeIf { it.isNotEmpty() }
+                        }
+                if (intoIterRetSimple != null && "$intoIterRetSimple.next" in emitter.headerContext.crateCompanionExtensionSubpackages) {
+                    emitter.registerCompanionExtensionImportIfNeeded("$intoIterRetSimple.next", overloadable = true)
+                    "${mIndent}override fun iterator(): $kotlinIteratorTy<$intoIterElemTy> =\n" +
+                        "$mIndent    object : AbstractIterator<$intoIterElemTy>() {\n" +
+                        "$mIndent        private val iter = this@$typeName.intoIter()\n" +
+                        "$mIndent        override fun computeNext() {\n" +
+                        "$mIndent            when (val v = iter.next()) {\n" +
+                        "$mIndent                null -> done()\n" +
+                        "$mIndent                else -> setNext(v)\n" +
+                        "$mIndent            }\n" +
+                        "$mIndent        }\n" +
+                        "$mIndent    }"
+                } else {
+                    "${mIndent}override fun iterator(): $kotlinIteratorTy<$intoIterElemTy> = this.intoIter().iterator()"
+                }
             }
         if (iterElemTy != null &&
             !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "sizeHint") &&

@@ -4356,9 +4356,18 @@ internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(
             return adapterMethodName
         }
     }
+    val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
+    val hasLocalImplForOwner =
+        scopeItems.filterIsInstance<Item.Impl>().any { impl ->
+            impl.traitPath?.path?.lastKotlinTypeName() == traitKt &&
+                extractDirectOwnerTypeName(impl.selfType, impl.generics) == ownerBase
+        }
+    if (!hasLocalImplForOwner && "$ownerBase.as$traitKt" in headerContext.crateCompanionExtensionSubpackages) {
+        registerCompanionExtensionImportIfNeeded("$ownerBase.as$traitKt", overloadable = true)
+        return "as$traitKt"
+    }
     val selfParameterized = isSelfParameterizedTraitName(traitKt)
     if (selfParameterized && borrowedMethods == null) return null
-    val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
     val expectedTrait = lookupDeclaredTraitAst(traitKt, expectedTraitPath)
     val matching =
         expectedTrait != null &&
@@ -4374,17 +4383,7 @@ internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(
                             }
                     )
             }
-    if (matching) return "as$traitKt"
-    val hasLocalImplForOwner =
-        scopeItems.filterIsInstance<Item.Impl>().any { impl ->
-            impl.traitPath?.path?.lastKotlinTypeName() == traitKt &&
-                extractDirectOwnerTypeName(impl.selfType, impl.generics) == ownerBase
-        }
-    if (!hasLocalImplForOwner && "$ownerBase.as$traitKt" in headerContext.crateCompanionExtensionSubpackages) {
-        registerCompanionExtensionImportIfNeeded("$ownerBase.as$traitKt", overloadable = true)
-        return "as$traitKt"
-    }
-    return null
+    return if (matching) "as$traitKt" else null
 }
 
 internal fun KotlinJ2KEmitter.resolveSingleNullableWrapperField(wrapperSimple: String): String? {

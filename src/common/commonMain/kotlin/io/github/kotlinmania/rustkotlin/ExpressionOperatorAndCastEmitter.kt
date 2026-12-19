@@ -3,8 +3,10 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Member
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
@@ -330,6 +332,42 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             val rhs = if (rightOwnedStr) "${atomicRecvExpr(expr.right, rRendered)}.asStr()" else rRendered
             val opStr = if (expr.op is BinOp.Eq) "==" else "!="
             return "$lhs $opStr $rhs"
+        }
+        val leftSimple = leftTy?.headKotlinTypePath()?.simpleKotlinTypeName()
+        val rightSimple = rightTy?.headKotlinTypePath()?.simpleKotlinTypeName()
+        if (!leftSimple.isNullOrEmpty() &&
+            !rightSimple.isNullOrEmpty() &&
+            leftSimple != rightSimple &&
+            leftSimple !in setOf("Any", "Unit", "Nothing", "List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "Set", "MutableSet") &&
+            rightSimple !in setOf("Any", "Unit", "Nothing", "List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "Set", "MutableSet") &&
+            resolveNumericKind(leftTy) == null &&
+            resolveNumericKind(rightTy) == null &&
+            !leftOwnedStr &&
+            !rightOwnedStr &&
+            file.items.filterIsInstance<Item.Impl>().any { impl ->
+                !itemHasDocOnlyCfg(impl) &&
+                    impl.traitPath?.path?.lastIdentText() == "PartialEq" &&
+                    extractDirectOwnerTypeName(impl.selfType, impl.generics) == leftSimple &&
+                    (
+                        (
+                            impl.traitPath
+                                ?.path
+                                ?.segments
+                                ?.toList()
+                                ?.lastOrNull()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        )?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.singleOrNull()
+                            ?.let { renderType(it.type, selfTypeName).headKotlinTypePath().simpleKotlinTypeName() == rightSimple } == true
+                    )
+            }
+        ) {
+            val lRendered = renderExpr(expr.left, indent, selfTypeName)
+            val rRendered = renderExpr(expr.right, indent, selfTypeName)
+            val lAtom = atomicRecvExpr(expr.left, lRendered)
+            return if (expr.op is BinOp.Eq) "$lAtom.eq($rRendered)" else "!$lAtom.eq($rRendered)"
         }
     }
     if (expr.op is BinOp.Sub) {

@@ -1578,8 +1578,11 @@ private class MethodCallLoweringContext(
                                     argHead == "Iterator" ||
                                         (
                                             argHead in emitter.activeTypeParamNames &&
-                                                emitter.currentTypeParamTraitBounds[argHead].orEmpty().any {
-                                                    it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                                emitter.currentTypeParamTraitBounds[argHead].orEmpty().let { bounds ->
+                                                    bounds.none { it == "Iterable" || it == "IntoIterator" } &&
+                                                        bounds.any {
+                                                            it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                                        }
                                                 }
                                         )
                                 when {
@@ -5832,7 +5835,11 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             val manuallyDropped = emitter.rustManuallyDropPayload(recvFullTy) != null
             val manuallyDropOwnMethod = manuallyDropped && rawMethod in setOf("deref", "deref_mut", "clone")
             val derefTarget =
-                if (ownedStringGuardPointee == null && !directReceiverMethod && !manuallyDropOwnMethod && inferredRecvOwnerSimple != null) {
+                if (ownedStringGuardPointee == null &&
+                    (!directReceiverMethod || (manuallyDropped && !manuallyDropOwnMethod)) &&
+                    !manuallyDropOwnMethod &&
+                    inferredRecvOwnerSimple != null
+                ) {
                     recvFullTy?.let { emitter.resolveDirectDerefTarget(it) }?.removeSuffix("?")?.trim()
                 } else {
                     null

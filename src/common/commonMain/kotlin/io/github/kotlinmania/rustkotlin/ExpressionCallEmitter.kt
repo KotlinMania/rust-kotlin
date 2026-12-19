@@ -711,6 +711,20 @@ internal class CallLoweringContext(
                                     ?.singleOrNull()
                                     ?.trim()
                             }
+                                ?: emitter.currentTypeParamBoundTraitPaths[tp].orEmpty().firstNotNullOfOrNull { bp ->
+                                    (
+                                        bp.segments
+                                            .toList()
+                                            .lastOrNull()
+                                            ?.arguments as? PathArguments.AngleBracketed
+                                    )?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                                        ?.firstOrNull { it.assoc.ident.cleanIdent() == "Item" }
+                                        ?.assoc
+                                        ?.ty
+                                        ?.let { emitter.renderType(it, selfTypeName).trim() }
+                                }
                         }
                 val layout =
                     inferredElem
@@ -5502,7 +5516,16 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
         val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
         CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.Vec")
         CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.new")
-        return "Vec.new()"
+        val elemTy =
+            parsedTarget.typeArgs
+                .firstOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !hasOutOfScopeTypeNames(it) }
+        return if (elemTy != null) {
+            "Vec.new<$elemTy>(${resolveRenderedTypeLayoutExpr(elemTy)})"
+        } else {
+            "Vec.new()"
+        }
     }
     if (targetBase in DEFAULT_TFN_WRAPPER_TYPES && targetBase !in inspector.declaredTypeNames) {
         val innerTy = parsedTarget?.singleArgOf(targetBase)

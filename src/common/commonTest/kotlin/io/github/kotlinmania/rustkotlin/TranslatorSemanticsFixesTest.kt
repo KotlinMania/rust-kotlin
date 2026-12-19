@@ -2436,4 +2436,49 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.boxed.new")
         assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.vec.fromRawParts")
     }
+
+    @Test
+    fun bytesWave3ZipMutEnumeratePartialEqManuallyDropBoxAndMemTake() {
+        val rust =
+            """
+            use alloc::boxed::Box;
+            use alloc::vec::Vec;
+            use core::mem::{self, ManuallyDrop};
+
+            pub struct MyBytes;
+            impl PartialEq<str> for MyBytes {
+                fn eq(&self, _other: &str) -> bool { true }
+            }
+            pub fn eq_str(other: &str, b: &MyBytes) -> bool {
+                b == other
+            }
+
+            pub fn zip_assign(dst: &mut [u8], src: &[u8]) {
+                for (i, (d, s)) in dst.iter_mut().zip(src.iter()).enumerate() {
+                    let _ = i;
+                    *d = *s;
+                }
+            }
+
+            pub struct Shared { pub cap: usize }
+            pub fn take_vec_field(v: &mut Vec<u8>) -> Vec<u8> {
+                mem::take(v)
+            }
+            pub fn box_shared_roundtrip(cap: usize) -> usize {
+                let s = Box::new(Shared { cap });
+                let p = Box::into_raw(s);
+                let b = unsafe { Box::from_raw(p) };
+                let md = ManuallyDrop::new(b);
+                md.cap
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "b.eq(other)")
+        assertContains(kt, "for (zipIdx in 0 until minOf(dst.size, src.size))")
+        assertContains(kt, "dst[zipIdx] = s")
+        assertContains(kt, "Vec.new<UByte>(PrimitiveLayouts.U8)")
+        assertContains(kt, "Box.new(s, Shared.TYPE_LAYOUT)")
+        assertContains(kt, "Box.fromRaw<Shared>(p, Shared.TYPE_LAYOUT)")
+        assertContains(kt, "(md).deref().deref().cap")
+    }
 }
