@@ -2357,4 +2357,83 @@ class TranslatorSemanticsFixesTest {
         assertFalse("NonNull.dangling<" in kt, kt)
         assertContains(kt, "is Bound.Unbounded")
     }
+
+    @Test
+    fun bytesWave2AbortVecDequeMutRefTryClosureRangesCheckedAddToVecBoxAndAllocImports() {
+        val rust =
+            """
+            use alloc::boxed::Box;
+            use alloc::collections::VecDeque;
+            use alloc::vec::Vec;
+            use core::ops::{Range, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
+            use core::sync::atomic::AtomicPtr;
+            use core::sync::atomic::AtomicUsize;
+
+            pub fn abort() -> ! {
+                std::process::abort()
+            }
+
+            pub fn deque_len(d: &VecDeque<u8>) -> usize {
+                d.len()
+            }
+
+            pub fn with_mut_ptr<R>(p: &mut AtomicPtr<u8>, f: impl FnOnce(&mut *mut u8) -> R) -> R {
+                f(p.get_mut())
+            }
+
+            pub fn try_closure_ok(x: Result<u64, ()>) -> u64 {
+                (|| -> Result<u64, ()> {
+                    let v = x?;
+                    return Ok(v);
+                })().unwrap_or(0)
+            }
+
+            pub fn slice_with_ranges(
+                xs: &mut [u8],
+                rf: RangeFull,
+                r: Range<usize>,
+                ri: RangeInclusive<usize>,
+                rt: RangeTo<usize>,
+                rti: RangeToInclusive<usize>,
+            ) -> usize {
+                xs[rf].len() + xs[r].len() + xs[ri].len() + xs[rt].len() + xs[rti].len()
+            }
+
+            pub fn inc_checked(n: usize) -> Option<usize> {
+                n.checked_add(1)
+            }
+
+            pub fn copy_bytes(data: &[u8]) -> Vec<u8> {
+                data.to_vec()
+            }
+
+            pub fn box_roundtrip(x: u64, c: &mut AtomicUsize) -> usize {
+                let _ = c;
+                let p = Box::into_raw(Box::new(x));
+                let addr = p as usize;
+                let _b = unsafe { Box::<u64>::from_raw(p) };
+                addr
+            }
+
+            pub fn vec_raw(ptr: *mut u8, len: usize, cap: usize) -> Vec<u8> {
+                let _s = unsafe { core::slice::from_raw_parts(ptr, len) };
+                unsafe { Vec::from_raw_parts(ptr, len, cap) }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "error(\"process aborted\")")
+        assertFalse("std.process.abort" in kt, kt)
+        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.collections.VecDeque")
+        assertContains(kt, "MutRef(ref.pointer.rawAddress, ref.layout)")
+        assertContains(kt, "r.let { rangeVal -> xs.subList(rangeVal.start.toIndex(), rangeVal.end.toIndex()) }")
+        assertContains(kt, "ri.let { rangeVal -> xs.subList(rangeVal.start().toIndex(), rangeVal.end().toIndex() + 1) }")
+        assertContains(kt, "rt.let { rangeVal -> xs.subList(0, rangeVal.end.toIndex()) }")
+        assertContains(kt, "rti.let { rangeVal -> xs.subList(0, rangeVal.end.toIndex() + 1) }")
+        assertContains(kt, "n.checkedAdd(1u.toUsize())")
+        assertContains(kt, "Vec.from(data, PrimitiveLayouts.U8)")
+        assertContains(kt, "p.rawAddress.toUsize()")
+        assertContains(kt, "Box.fromRaw<ULong>(p, PrimitiveLayouts.U64)")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.boxed.new")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.vec.fromRawParts")
+    }
 }

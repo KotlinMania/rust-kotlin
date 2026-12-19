@@ -1859,11 +1859,21 @@ private class KotlinFileImportSynthesizer(
 
     private fun isCoreOverloadableImport(line: String, activeCoreNs: String): Boolean {
         val afterImport = line.removePrefix("import ").trim()
-        if (" as " in afterImport || !afterImport.startsWith("$activeCoreNs.")) return false
-        val rel = afterImport.removePrefix("$activeCoreNs.")
-        val subpkg = rel.substringBeforeLast('.', missingDelimiterValue = "")
-        val simple = rel.substringAfterLast('.')
-        return simple.firstOrNull()?.isLowerCase() == true && subpkg in OVERLOADABLE_CORE_SUBPKGS
+        if (" as " in afterImport) return false
+        val simple = afterImport.substringAfterLast('.')
+        if (simple.firstOrNull()?.isLowerCase() != true) return false
+        if (afterImport.startsWith("$activeCoreNs.")) {
+            val rel = afterImport.removePrefix("$activeCoreNs.")
+            val subpkg = rel.substringBeforeLast('.', missingDelimiterValue = "")
+            return subpkg in OVERLOADABLE_CORE_SUBPKGS
+        }
+        val activeAllocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+        if (afterImport.startsWith("$activeAllocNs.")) {
+            val rel = afterImport.removePrefix("$activeAllocNs.")
+            val subpkg = rel.substringBeforeLast('.', missingDelimiterValue = "")
+            return subpkg in OVERLOADABLE_ALLOC_SUBPKGS
+        }
+        return false
     }
 
     private fun String?.nonBlankNormalizedNs(): String? =
@@ -1872,6 +1882,9 @@ private class KotlinFileImportSynthesizer(
     private companion object {
         val OVERLOADABLE_CORE_SUBPKGS =
             setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone", "hash")
+
+        val OVERLOADABLE_ALLOC_SUBPKGS =
+            setOf("boxed", "vec", "rawvec", "slice", "string", "sync", "rc", "collections.vecdeque", "collections.btree.map", "collections.btree.set", "io.error")
 
         val TRACKED_CORE_EXT_METHODS =
             setOf("clone", "len", "peekable", "asRef", "asPtr", "asMutPtr", "chunksMut", "splitFirstChunk", "splitFirstChunkMut", "chunks", "chunksExact", "chunksExactMut", "splitAt", "splitAtMut")

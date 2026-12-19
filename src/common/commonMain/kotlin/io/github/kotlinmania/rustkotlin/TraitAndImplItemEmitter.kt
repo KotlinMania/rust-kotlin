@@ -4359,21 +4359,32 @@ internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(
     val selfParameterized = isSelfParameterizedTraitName(traitKt)
     if (selfParameterized && borrowedMethods == null) return null
     val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
-    val expectedTrait = lookupDeclaredTraitAst(traitKt, expectedTraitPath) ?: return null
+    val expectedTrait = lookupDeclaredTraitAst(traitKt, expectedTraitPath)
     val matching =
+        expectedTrait != null &&
+            scopeItems.filterIsInstance<Item.Impl>().any { impl ->
+                val path = impl.traitPath?.path ?: return@any false
+                path.lastKotlinTypeName() == traitKt &&
+                    lookupDeclaredTraitAst(traitKt, path) == expectedTrait &&
+                    isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (ownerBase to traitKt) &&
+                    (
+                        !selfParameterized ||
+                            borrowedMethods.orEmpty().all { method ->
+                                impl.items.filterIsInstance<ImplItem.Fn>().any { !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == method }
+                            }
+                    )
+            }
+    if (matching) return "as$traitKt"
+    val hasLocalImplForOwner =
         scopeItems.filterIsInstance<Item.Impl>().any { impl ->
-            val path = impl.traitPath?.path ?: return@any false
-            path.lastKotlinTypeName() == traitKt &&
-                lookupDeclaredTraitAst(traitKt, path) == expectedTrait &&
-                isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (ownerBase to traitKt) &&
-                (
-                    !selfParameterized ||
-                        borrowedMethods.orEmpty().all { method ->
-                            impl.items.filterIsInstance<ImplItem.Fn>().any { !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == method }
-                        }
-                )
+            impl.traitPath?.path?.lastKotlinTypeName() == traitKt &&
+                extractDirectOwnerTypeName(impl.selfType, impl.generics) == ownerBase
         }
-    return if (matching) "as$traitKt" else null
+    if (!hasLocalImplForOwner && "$ownerBase.as$traitKt" in headerContext.crateCompanionExtensionSubpackages) {
+        registerCompanionExtensionImportIfNeeded("$ownerBase.as$traitKt", overloadable = true)
+        return "as$traitKt"
+    }
+    return null
 }
 
 internal fun KotlinJ2KEmitter.resolveSingleNullableWrapperField(wrapperSimple: String): String? {

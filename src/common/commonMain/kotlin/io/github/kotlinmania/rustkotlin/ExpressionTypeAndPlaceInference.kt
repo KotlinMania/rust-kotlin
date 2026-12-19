@@ -1627,6 +1627,20 @@ private class ExprTypeInferenceEngine(
                     return if (rawSegs.last() == "try_new_uninit_in") "Result<$boxTy, AllocError>" else boxTy
                 }
             }
+            if (rawSegs.size >= 2 &&
+                rawSegs[rawSegs.lastIndex - 1] == "Box" &&
+                rawSegs.last() == "into_raw" &&
+                "Box" !in inspector.declaredTypeNames
+            ) {
+                return "MutPtr"
+            }
+            if (rawSegs.size >= 2 &&
+                rawSegs[rawSegs.lastIndex - 1] == "Box" &&
+                rawSegs.last() == "into_non_null" &&
+                "Box" !in inspector.declaredTypeNames
+            ) {
+                return "NonNull"
+            }
         }
         if (isInCoreOrRustLangScope()) {
             val fnPath = (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)?.takeIf { it.qself == null }

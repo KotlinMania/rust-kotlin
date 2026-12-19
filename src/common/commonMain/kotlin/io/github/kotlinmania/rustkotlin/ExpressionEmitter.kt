@@ -530,78 +530,153 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                 val indexExpr = expr.index
                 val isVecBase = isMutableVecExpr(expr.expr, base, selfTypeName) || (asRefInnerBaseTy ?: rawBaseTy)?.asKotlinRenderedType()?.simpleName == "Vec"
                 if (indexExpr is Expr.Range) {
-                    val start = indexExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
-                    val end = indexExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
-                    val op =
-                        when (indexExpr.limits) {
-                            is RangeLimits.HalfOpen -> " until "
-                            is RangeLimits.Closed -> ".."
-                        }
                     val baseTy = asRefInnerBaseTy ?: rawBaseTy
-                    when {
-                        isVecBase -> {
-                            val startIdx = start ?: "0"
-                            val endExcl =
-                                when {
-                                    end == null -> {
-                                        recordMemberResolvedCoreExt("len")
-                                        if (headerContext.rawAbiMode) "($base).len()" else "($base).len().toIndex()"
+                    val ownerBase = baseTy?.headKotlinTypePath()?.simpleKotlinTypeName()
+                    val isCustomIndexImplType =
+                        !isVecBase &&
+                            ownerBase != null &&
+                            ownerBase !in setOf("List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "String", "Vec") &&
+                            baseTy !in PRIMITIVE_ARRAY_TYPES &&
+                            (
+                                "Index" in headerContext.crateOwnerImplementedTraits[ownerBase].orEmpty() ||
+                                    file.items.filterIsInstance<Item.Impl>().any { impl ->
+                                        !itemHasDocOnlyCfg(impl) &&
+                                            impl.traitPath?.path?.lastIdentText() == "Index" &&
+                                            extractDirectOwnerTypeName(impl.selfType, impl.generics) == ownerBase
                                     }
-                                    indexExpr.limits is RangeLimits.Closed -> "(($end) + 1)"
-                                    else -> end
-                                }
-                            when {
-                                start == null && end == null -> "($base).asSlice()"
-                                else -> "(($base).asSlice().subList($startIdx, $endExcl))"
+                            )
+                    if (isCustomIndexImplType) {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                        val startUsize = indexExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.USIZE, indent, selfTypeName) }
+                        val endUsize = indexExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.USIZE, indent, selfTypeName) }
+                        when {
+                            startUsize == null && endUsize == null -> {
+                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeFull")
+                                "$base[RangeFull()]"
+                            }
+                            startUsize != null && endUsize == null -> {
+                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeFrom")
+                                "$base[RangeFrom(start = $startUsize)]"
+                            }
+                            startUsize == null && endUsize != null && indexExpr.limits is RangeLimits.HalfOpen -> {
+                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeTo")
+                                "$base[RangeTo(end = $endUsize)]"
+                            }
+                            startUsize == null && endUsize != null && indexExpr.limits is RangeLimits.Closed -> {
+                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeToInclusive")
+                                "$base[RangeToInclusive(end = $endUsize)]"
+                            }
+                            startUsize != null && endUsize != null && indexExpr.limits is RangeLimits.HalfOpen -> {
+                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Range")
+                                "$base[Range(start = $startUsize, end = $endUsize)]"
+                            }
+                            else -> {
+                                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeInclusive")
+                                "$base[RangeInclusive.new($startUsize, $endUsize)]"
                             }
                         }
-                        baseTy == "String" ->
-                            when {
-                                start == null && end == null -> base
-                                start != null && end != null -> "$base.substring($start$op$end)"
-                                start != null -> "$base.substring($start)"
-                                else -> "$base.substring(0$op$end)"
+                    } else {
+                        val start = indexExpr.start?.let { renderKotlinBound(it, indent, selfTypeName) }
+                        val end = indexExpr.end?.let { renderKotlinBound(it, indent, selfTypeName) }
+                        val op =
+                            when (indexExpr.limits) {
+                                is RangeLimits.HalfOpen -> " until "
+                                is RangeLimits.Closed -> ".."
                             }
-                        baseTy != null && baseTy in PRIMITIVE_ARRAY_TYPES ->
-                            when {
-                                start == null && end == null -> base
-                                start != null && end != null -> "(($base).sliceArray($start$op$end))"
-                                start != null -> "(($base).sliceArray($start until $base.size))"
-                                else -> "(($base).sliceArray(0$op$end))"
-                            }
-                        headerContext.rawAbiMode ||
-                            headerContext.finalClasses ||
-                            baseTy?.startsWith("List<") == true ||
-                            baseTy?.startsWith("MutableList<") == true -> {
-                            val startIdx = start ?: "0"
-                            val endExcl =
+                        when {
+                            isVecBase -> {
+                                val startIdx = start ?: "0"
+                                val endExcl =
+                                    when {
+                                        end == null -> {
+                                            recordMemberResolvedCoreExt("len")
+                                            if (headerContext.rawAbiMode) "($base).len()" else "($base).len().toIndex()"
+                                        }
+                                        indexExpr.limits is RangeLimits.Closed -> "(($end) + 1)"
+                                        else -> end
+                                    }
                                 when {
-                                    end == null -> "($base).size"
-                                    indexExpr.limits is RangeLimits.Closed -> "(($end) + 1)"
-                                    else -> end
+                                    start == null && end == null -> "($base).asSlice()"
+                                    else -> "(($base).asSlice().subList($startIdx, $endExcl))"
                                 }
-                            when {
-                                start == null && end == null -> base
-                                else -> "(($base).subList($startIdx, $endExcl))"
                             }
-                        }
-                        else -> {
-                            if (start != null || end != null) {
-                                registerCoreMemberImport("mem", "get")
+                            baseTy == "String" ->
+                                when {
+                                    start == null && end == null -> base
+                                    start != null && end != null -> "$base.substring($start$op$end)"
+                                    start != null -> "$base.substring($start)"
+                                    else -> "$base.substring(0$op$end)"
+                                }
+                            baseTy != null && baseTy in PRIMITIVE_ARRAY_TYPES ->
+                                when {
+                                    start == null && end == null -> base
+                                    start != null && end != null -> "(($base).sliceArray($start$op$end))"
+                                    start != null -> "(($base).sliceArray($start until $base.size))"
+                                    else -> "(($base).sliceArray(0$op$end))"
+                                }
+                            headerContext.rawAbiMode ||
+                                headerContext.finalClasses ||
+                                baseTy?.startsWith("List<") == true ||
+                                baseTy?.startsWith("MutableList<") == true -> {
+                                val startIdx = start ?: "0"
+                                val endExcl =
+                                    when {
+                                        end == null -> "($base).size"
+                                        indexExpr.limits is RangeLimits.Closed -> "(($end) + 1)"
+                                        else -> end
+                                    }
+                                when {
+                                    start == null && end == null -> base
+                                    else -> "(($base).subList($startIdx, $endExcl))"
+                                }
                             }
-                            when {
-                                start == null && end == null -> base
-                                start != null && end != null -> "$base[$start$op$end]"
-                                start != null -> "$base[$start until $base.size]"
-                                else -> "$base[0$op$end]"
+                            else -> {
+                                if (start != null || end != null) {
+                                    registerCoreMemberImport("mem", "get")
+                                }
+                                when {
+                                    start == null && end == null -> base
+                                    start != null && end != null -> "$base[$start$op$end]"
+                                    start != null -> "$base[$start until $base.size]"
+                                    else -> "$base[0$op$end]"
+                                }
                             }
                         }
                     }
                 } else {
                     val idxRenderedTy = inferExprRenderedType(indexExpr, selfTypeName)?.removeSuffix("?")?.trim()
                     val baseTyForIdx = asRefInnerBaseTy ?: rawBaseTy
-                    val isHeldRange = idxRenderedTy.asKotlinRenderedType()?.singleArgOf("Range") == "Usize"
-                    if (idxRenderedTy == "IntRange" || idxRenderedTy == "UsizeRange" || isHeldRange) {
+                    val idxParsed = idxRenderedTy?.asKotlinRenderedType()
+                    val idxSimple = idxParsed?.simpleName
+                    val isUsizeRustRange =
+                        idxSimple == "RangeFull" ||
+                            (idxSimple in setOf("Range", "RangeInclusive", "RangeTo", "RangeToInclusive") && idxParsed?.singleTypeArg?.trim() == "Usize")
+                    val isListLikeBase =
+                        isVecBase ||
+                            baseTyForIdx?.startsWith("List<") == true ||
+                            baseTyForIdx?.startsWith("MutableList<") == true
+                    val isHeldRange = idxParsed?.singleArgOf("Range") == "Usize"
+                    if (isUsizeRustRange && isListLikeBase) {
+                        val range = renderExpr(indexExpr, indent, selfTypeName)
+                        val rangeAtom = atomicRecvExpr(indexExpr, range)
+                        val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
+                        val sliceBase = if (isVecBase) "$baseAtom.asSlice()" else baseAtom
+                        val isMutableListBase = baseTyForIdx?.startsWith("MutableList<") == true
+                        when {
+                            idxSimple == "RangeFull" -> sliceBase
+                            idxSimple == "Range" && !isMutableListBase ->
+                                "$sliceBase.slice($rangeAtom.let { it.start.toIndex() until it.end.toIndex() })"
+                            idxSimple == "Range" ->
+                                "$rangeAtom.let { rangeVal -> $sliceBase.subList(rangeVal.start.toIndex(), rangeVal.end.toIndex()) }"
+                            idxSimple == "RangeInclusive" ->
+                                "$rangeAtom.let { rangeVal -> $sliceBase.subList(rangeVal.start().toIndex(), rangeVal.end().toIndex() + 1) }"
+                            idxSimple == "RangeTo" ->
+                                "$rangeAtom.let { rangeVal -> $sliceBase.subList(0, rangeVal.end.toIndex()) }"
+                            idxSimple == "RangeToInclusive" ->
+                                "$rangeAtom.let { rangeVal -> $sliceBase.subList(0, rangeVal.end.toIndex() + 1) }"
+                            else -> "$sliceBase.slice($rangeAtom)"
+                        }
+                    } else if (idxRenderedTy == "IntRange" || idxRenderedTy == "UsizeRange" || isHeldRange) {
                         val range = renderExpr(indexExpr, indent, selfTypeName)
                         val idx =
                             when {

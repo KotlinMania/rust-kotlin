@@ -860,7 +860,18 @@ internal class TypeInference(
             is Expr.Try -> {
                 val of = expr(e.expr)
                 val result = unknown()
-                whenKnown(of) { type -> if (type.name in FALLIBLE) type.arguments.firstOrNull()?.let { unify(result, it) } }
+                val enclosingReturn = returned
+                whenKnown(of) { type ->
+                    if (type.name in FALLIBLE) type.arguments.firstOrNull()?.let { unify(result, it) }
+                    if (type.name == "Result" && type.arguments.size >= 2) {
+                        val curRet = known(enclosingReturn)
+                        if (curRet is RustType.Unknown) {
+                            unify(enclosingReturn, named("Result", unknown(), type.arguments[1]))
+                        } else if (curRet is RustType.Named && curRet.name == "Result" && curRet.arguments.size >= 2 && known(curRet.arguments[1]) is RustType.Unknown) {
+                            unify(curRet.arguments[1], type.arguments[1])
+                        }
+                    }
+                }
                 result
             }
             is Expr.ForLoop -> {

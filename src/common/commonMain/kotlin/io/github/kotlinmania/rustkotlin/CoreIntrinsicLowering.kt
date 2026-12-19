@@ -847,7 +847,7 @@ public object CoreIntrinsicLowering {
                     is SynType.Ptr -> argTy.elem
                     is SynType.Reference -> argTy.elem
                     else -> argTy
-                }
+                } ?: emitter.expressionTypes?.pointeeOf(firstArg)?.element
             }
 
     internal fun coreIntrinsicSignatureParameters(

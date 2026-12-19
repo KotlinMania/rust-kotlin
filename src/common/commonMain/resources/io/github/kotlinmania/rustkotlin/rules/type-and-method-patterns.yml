@@ -584,12 +584,6 @@ methodCallPatternRules:
   - { receiver: uninferredRecv, match: "to_lowercase", arity: 0, noTurbofish: true, unlessAnyInstanceMethod: "toLowercase", replace: "{recvAtom}.lowercase()" }
   - { receiver: uninferredRecv, match: "to_uppercase", arity: 0, noTurbofish: true, unlessAnyInstanceMethod: "toUppercase", replace: "{recvAtom}.uppercase()" }
   - { receiver: vec, match: "to_vec", arity: 0, noTurbofish: true, replace: "{recvAtom}.clone()" }
-  - receiver: listOrByteSlice
-    match: "to_vec"
-    arity: 0
-    noTurbofish: true
-    imports: ["{allocNs}.vec.Vec"]
-    replace: "Vec.from({recvAtom})"
 
   - { receiver: any, match: "filter_map", arity: 1, noTurbofish: true, unlessAnyInstanceMethod: "filterMap", replace: "{recvAtom}.mapNotNull({cb0})" }
   - { receiver: dequeOrIter, match: "as_slice", arity: 0, noTurbofish: true, replace: "{recvAtom}.toList()" }

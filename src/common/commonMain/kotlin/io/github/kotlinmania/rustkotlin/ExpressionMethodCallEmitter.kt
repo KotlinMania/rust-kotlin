@@ -1281,6 +1281,12 @@ private class MethodCallLoweringContext(
                                                 ?.removeSuffix("?")
                                                 ?.trim()
                                                 ?.let(emitter::resolveNumericKind)
+                                        } else if (rawMethod in PRIMITIVE_BINARY_OP_ARG_METHODS && argIdx == 0 && allMethodArgs.size == 1) {
+                                            inferredRecvTy
+                                                ?.removeSuffix("?")
+                                                ?.trim()
+                                                ?.let(emitter::resolveNumericKind)
+                                                ?: emitter.inferExprNumericKind(effectiveReceiverExpr, selfTypeName)
                                         } else {
                                             null
                                         }
@@ -7257,7 +7263,7 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
             (if (srcTy == null) inferredVecElement(srcExpr, selfTypeName) != null else srcTy.asKotlinRenderedType()?.simpleName == "Vec")
     val srcAtom = (if (isAtomicPostfixReceiver(srcExpr, srcRendered)) srcRendered else "($srcRendered)") + if (isVec) ".asSlice()" else ""
     val dstIsVec = "Vec" !in inspector.declaredTypeNames && dstTy?.asKotlinRenderedType()?.simpleName == "Vec"
-    if (!dstIsPrimArray && !dstIsListLike && !dstIsVec && rangeExpr == null) {
+    if (!dstIsPrimArray && !dstIsListLike && !dstIsVec && (rangeExpr == null || dstTy != null)) {
         return null
     }
     val dstIsPlain = dstAtom.all { it.isLetterOrDigit() || it == '_' || it == '.' }

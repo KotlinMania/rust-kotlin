@@ -1029,7 +1029,7 @@ internal fun KotlinJ2KEmitter.kotlinBuiltinTypeName(simpleType: String): String 
 private val STDLIB_EARLY_RULE_OWNED_TYPES: Set<String> =
     wordSet(
         "Result Option Box Cow NoDrop " +
-            "HashMap HashSet VecDeque Formatter Write DebugStruct DebugTuple DebugList DebugSet DebugMap",
+            "HashMap HashSet Formatter Write DebugStruct DebugTuple DebugList DebugSet DebugMap",
     )
 
 /**

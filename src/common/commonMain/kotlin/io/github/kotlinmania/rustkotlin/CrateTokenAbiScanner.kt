@@ -3146,7 +3146,19 @@ private class CrateAbiSessionScanner(
                                     val traitKt = rustTypeIdentToKotlin(rawTrait)
                                     val ownerKeyForIter = if (curSubpkg.isEmpty()) cOwnerKt else "$curSubpkg.$cOwnerKt"
                                     val ownerInSameFile = ownersByScopedKey[ownerKeyForIter]?.fileIdx == fileIdx
-                                    if (traitKt in setOf("Iterator", "DoubleEndedIterator") &&
+                                    val traitDecl = declaredTraitAsts["$curSubpkg.$traitKt"] ?: declaredTraitAsts[traitKt]
+                                    val isConditionalTraitAdapter =
+                                        traitKt in setOf("Iterator", "DoubleEndedIterator") ||
+                                            (
+                                                traitDecl != null &&
+                                                    (
+                                                        item.generics.whereClause != null ||
+                                                            item.generics.params.toList().any { p ->
+                                                                p is GenericParam.TypeParam && p.bounds.toList().isNotEmpty()
+                                                            }
+                                                    )
+                                            )
+                                    if (isConditionalTraitAdapter &&
                                         ownerInSameFile &&
                                         unwrapSynType(item.selfType) !is SynType.Reference &&
                                         item.generics.params
@@ -3155,7 +3167,6 @@ private class CrateAbiSessionScanner(
                                     ) {
                                         recordCompanionExtensionSubpkg(cOwnerKt, "as$traitKt", curSubpkg, isInstanceMethod = true)
                                     }
-                                    val traitDecl = declaredTraitAsts["$curSubpkg.$traitKt"] ?: declaredTraitAsts[traitKt]
                                     val registersDefaultForwardersForLocalOwner =
                                         traitDecl != null &&
                                             traitKt !in selfParameterizedTraits &&

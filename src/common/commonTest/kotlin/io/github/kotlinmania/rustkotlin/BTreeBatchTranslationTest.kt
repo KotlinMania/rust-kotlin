@@ -9158,7 +9158,7 @@ class BTreeBatchTranslationTest {
 
         val errorKt = renderSingleKotlinFile(errorSrc, mkCtx("io.error")).text
         assertContains(errorKt, "custom.deref().intoRaw().asPtr()")
-        assertContains(errorKt, "Box.fromRaw<io.github.kotlinmania.rustlang.core.error.Error>(ptr1).deref()")
+        assertContains(errorKt, "Box.fromRaw<io.github.kotlinmania.rustlang.core.error.Error>(ptr1, NativeHandleTypeLayout<io.github.kotlinmania.rustlang.core.error.Error>()).deref()")
         assertContains(errorKt, "public inline fun <reified E> Error.downcast()")
         assertContains(errorKt, "(e is E)")
         assertContains(errorKt, "if (downcastVal")
