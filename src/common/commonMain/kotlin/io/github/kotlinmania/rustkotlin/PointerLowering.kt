@@ -133,6 +133,7 @@ internal fun KotlinJ2KEmitter.shouldUseAddressBackedMutableReference(
     if (fixedScalarPointerCodec(resolved, ::crateHasItsOwn) != null) return true
     if (singleUnqualifiedPathIdent(resolved) in EXTENDED_SCALAR_POINTED_PRIMITIVES) return true
     if (resolved is SynType.Ptr || runtimeCellField(resolved) != null) return true
+    if (resolved is SynType.Reference && unwrapSynType(resolved.elem) is SynType.Slice) return true
     val resolvedPath = (resolved as? SynType.Path)?.path
     if (resolvedPath?.firstCleanIdent() in ADDRESS_BACKED_SYS_ROOTS) return true
     val rendered =

@@ -1692,19 +1692,23 @@ internal open class RustLiteralKotlinEmitter(
 
     open fun emitByteStrLiteral(lit: Lit.ByteStr): String {
         val bytes = lit.value.value()
-        val encoded =
-            if (bytes.any { it > Byte.MAX_VALUE.toUByte() }) {
-                "byteArrayOf(${bytes.joinToString(", ") { it.toByte().toString() }})"
-            } else {
-                "${renderKotlinDoubleQuotedString(bytes.joinToString("") { it.toInt().toChar().toString() })}.encodeToByteArray()"
-            }
         val expectedTarget =
             emitter.currentExpectedParseTargetType
                 ?: if (emitter.callArgumentNestingDepth == 0) emitter.currentEnclosingReturnRenderedType else null
-        return when (expectedTarget?.removeSuffix("?")?.trim()) {
-            "List<UByte>", "MutableList<UByte>" -> "$encoded.map { it.toUByte() }"
-            "UByteArray" -> "$encoded.toUByteArray()"
-            else -> encoded
+        val cleanTarget = expectedTarget?.removeSuffix("?")?.trim()
+        return if (bytes.any { it > Byte.MAX_VALUE.toUByte() }) {
+            val ubyteArrayExpr = "ubyteArrayOf(${bytes.joinToString(", ") { "${it}u.toUByte()" }})"
+            when (cleanTarget) {
+                "List<UByte>" -> "$ubyteArrayExpr.asList()"
+                "MutableList<UByte>" -> "$ubyteArrayExpr.toMutableList()"
+                else -> ubyteArrayExpr
+            }
+        } else {
+            val asciiEncoded = "${renderKotlinDoubleQuotedString(bytes.joinToString("") { it.toInt().toChar().toString() })}.encodeToByteArray()"
+            when (cleanTarget) {
+                "List<UByte>", "MutableList<UByte>" -> "$asciiEncoded.map { it.toUByte() }"
+                else -> "$asciiEncoded.toUByteArray()"
+            }
         }
     }
 
@@ -2019,6 +2023,9 @@ internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: 
             val localKt = scopeBuilder.resolveLocalKotlinName(rawSingle) ?: rustValueIdentToKotlin(rawSingle)
             currentStackMutRefLocals[localKt]?.let { storage ->
                 return "$storage.read()"
+            }
+            if (localKt in currentBoxedResultLocals) {
+                return "$localKt[0]"
             }
         }
     }
@@ -2973,11 +2980,11 @@ private class ExprPathResolutionEmitter(
             val fnKt = inspector.collidingTopLevelForeignFnRenames[cleanSingle] ?: rustFunctionIdentToKotlin(singleRaw)
             return "::$fnKt"
         }
-        // A function of another module of the crate, passed as a value. With one parameter it becomes a lambda later.
+        // A function of another module of the crate, passed as a value.
         if (singleRaw.first().isLowerCase() && scopeBuilder.resolveLocalKotlinName(cleanSingle) == null && cleanSingle !in emitter.activeGuardBindingSubstitutions) {
             val imported = scopeBuilder.resolveModuleBinding(cleanSingle)?.importedPath
             val function = imported?.let { emitter.importedCrateFunction(cleanSingle, it) }
-            if (function != null && function.sig.inputs.size > 1) return "::${rustFunctionIdentToKotlin(singleRaw)}"
+            if (function != null) return "::${rustFunctionIdentToKotlin(singleRaw)}"
         }
         if (cleanSingle == "drop" &&
             scopeBuilder.resolveLocalKotlinName("drop") == null &&

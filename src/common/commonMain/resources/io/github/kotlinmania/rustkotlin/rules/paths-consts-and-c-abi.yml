@@ -209,7 +209,7 @@ cAbiBridgeDescriptors:
 # Synthesized `core` Auto-Import & Extension Routing (`SourceTranslation.kt`)
 # ==============================================================================
 
-unsignedArrayIdents: "UByteArray UShortArray UIntArray ULongArray ubyteArrayOf ushortArrayOf uintArrayOf ulongArrayOf"
+unsignedArrayIdents: "UByteArray UShortArray UIntArray ULongArray ubyteArrayOf ushortArrayOf uintArrayOf ulongArrayOf toUByteArray toUShortArray toUIntArray toULongArray asUByteArray asUShortArray asUIntArray asULongArray"
 
 coreAutoImportRoutes:
   # Always-available core pointer, layout, extended-scalar, and debug-builder types

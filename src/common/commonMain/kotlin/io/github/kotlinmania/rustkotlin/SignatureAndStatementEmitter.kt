@@ -4810,9 +4810,24 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     .substringBeforeLast(") ->")
                                     .trim()
                             val singleSrcTy = KotlinTokenWalker.splitTopLevelCommaList(fnParamsStr).singleOrNull()?.trim()
+                            val expandedTarget = expandValueAlias(mappedKt) ?: mappedKt
                             if (singleSrcTy == mappedKt) {
                                 val resName = sourceResultName()
                                 "{ wArg0 -> $resName.Ok<$mappedKt, kotlin.Nothing>(wArg0) }"
+                            } else if (expandedTarget == "UByteArray" && singleSrcTy in setOf("List<UByte>", "MutableList<UByte>")) {
+                                val resName = sourceResultName()
+                                val arraySyn = targetArgSyn?.let(::unwrapSynType)?.takeIf { it is SynType.Array } ?: aliasTarget(mappedKt)?.let(::unwrapSynType)
+                                val lenExpr = (arraySyn as? SynType.Array)?.len
+                                if (lenExpr != null) {
+                                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.Usize")
+                                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.toUsize")
+                                    val errTy = bindOrQualifyResolvedCrossSymbol("$coreNs.array.TryFromSliceError")
+                                    val lenKt = renderTypedNumericInitializer(lenExpr, NumericKind.USIZE, "", selfTypeName)
+                                    "{ wArg0 -> if (wArg0.size.toUsize() == $lenKt) $resName.Ok<$mappedKt, $errTy>(wArg0.toUByteArray()) else $resName.Err<$mappedKt, $errTy>($errTy(Unit)) }"
+                                } else {
+                                    "{ wArg0 -> $resName.Ok<$mappedKt, kotlin.Nothing>(wArg0.toUByteArray()) }"
+                                }
                             } else {
                                 if (resolveNumericKind(mappedKt) != null || mappedKt in KOTLIN_JVM_VALUE_TYPES) {
                                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
@@ -7352,7 +7367,45 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
         if (arg is FnArg.Typed) {
             val rawParam = extractRawParamIdent(arg.patType.pat)
             if (rawParam != null && rawParam != "_") {
-                if (blockReassignsIdent(block, rawParam)) {
+                val mutRefParamPromoted =
+                    if (!headerContext.rawAbiMode &&
+                        shouldUseAddressBackedMutableReference(arg.patType.ty, selfTypeName) &&
+                        AddressableLocalUsageScanner(this, rawParam, selfTypeName).also { it.scan(block.stmts) }.mutRefTaken
+                    ) {
+                        val ktName = scopeBuilder.resolveLocalKotlinName(rawParam) ?: rustValueIdentToKotlin(rawParam)
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
+                        val paramTy = renderType(arg.patType.ty, selfTypeName)
+                        val hadNativeHandleImport = extraTypePathImports.any { it.endsWith(".NativeHandleTypeLayout") }
+                        val layoutExpr = resolveRenderedTypeLayoutExpr(paramTy)
+                        val storage = "${ktName}Storage"
+                        currentAddressableLocals = currentAddressableLocals + (ktName to storage)
+                        currentStackMutRefLocals = currentStackMutRefLocals + (ktName to storage)
+                        if (layoutExpr.startsWith("NativeHandleTypeLayout")) {
+                            if (!hadNativeHandleImport) {
+                                extraTypePathImports.removeAll { it.endsWith(".NativeHandleTypeLayout") }
+                            }
+                            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.TypeLayout")
+                            val slotName = "${ktName}Slot"
+                            shadows += "${innerIndent}var $slotName = $ktName"
+                            shadows +=
+                                "${innerIndent}val $storage = MutRef(0L, object : TypeLayout<$paramTy> {\n" +
+                                "$innerIndent    override val sizeBytes: Long get() = 8L\n" +
+                                "$innerIndent    override val alignBytes: Long get() = 8L\n" +
+                                "$innerIndent    override fun readNative(addr: Long): $paramTy = $slotName\n" +
+                                "$innerIndent    override fun writeNative(addr: Long, value: $paramTy) { $slotName = value }\n" +
+                                "$innerIndent})"
+                        } else {
+                            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
+                            shadows += "${innerIndent}val $storage = MutRef(allocateNativeCell($ktName, $layoutExpr).rawAddress, $layoutExpr)"
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                if (mutRefParamPromoted) {
+                    // Promoted to an address-backed MutRef cell above.
+                } else if (blockReassignsIdent(block, rawParam)) {
                     val ktName = scopeBuilder.resolveLocalKotlinName(rawParam) ?: rustValueIdentToKotlin(rawParam)
                     val shadowKt =
                         if (headerContext.isBatchCrateOutput) {

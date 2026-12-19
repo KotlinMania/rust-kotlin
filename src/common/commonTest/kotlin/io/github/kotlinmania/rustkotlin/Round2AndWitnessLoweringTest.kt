@@ -857,6 +857,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Ver(major = min.first.toUShort(), minor = min.second.toUByte())")
         assertContains(kt, "version == 0u")
         assertContains(kt, "flag != 0u.toUByte()")
+        assertContains(kt, "@Suppress(\"UnreachableCode\")")
         assertContains(kt, "error(\"unreachable\")")
 
         val splitSources =
@@ -2891,7 +2892,7 @@ class Round2AndWitnessLoweringTest {
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                 ),
             )
-        assertContains(memTakeKt, "take(bufs, { mutableListOf() })")
+        assertContains(memTakeKt, "return ((bufs).read()).also { (bufs).write(mutableListOf()) }")
         assertContains(memTakeKt, "take(x, defaultTFn)")
     }
 
@@ -4389,7 +4390,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public inline fun <reified T> of(): TypeId")
         assertContains(kt, "return typeId<T>()")
         assertContains(kt, "UByteArray(16) { 0u.toUByte() }")
-        assertContains(kt, "ArrayDeque(this.data).mapIndexed")
+        assertContains(kt, "this.data.mapIndexed")
         assertContains(kt, "is TypeKind.DynTrait -> true")
         assertContains(kt, "TraitImpl(vtable = vtable)")
         assertContains(kt, "?.let({ it.getVtable() })")

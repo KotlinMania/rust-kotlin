@@ -174,7 +174,7 @@ internal fun KotlinJ2KEmitter.renderItemMod(
             if (r.isBlank()) continue
             when {
                 sub is Item.Mod -> nestedModOutputs += r
-                isTestFn && r.lines().any { it.trimStart() == "@kotlin.test.Test" } -> modTestFns += r
+                isTestFn && r.lines().any { it.trimStart() == "@kotlin.test.Test" || it.trimStart() == "// Rust #[ignore]: omitted from default test execution" } -> modTestFns += r
                 else -> nonTestOutputs += r
             }
         }

@@ -1441,20 +1441,60 @@ internal class CallLoweringContext(
     private fun resolveCalleeEnumVariantTupleFieldType(
         plainCalleeBase: String,
         argIdx: Int,
+        callExpectedResultTy: String? = null,
     ): String? {
         val (_, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
-        calleeLookupKeys
-            .firstNotNullOfOrNull { k ->
-                emitter.inspector.enumVariantFieldTypes[k]
-                    ?.getOrNull(argIdx)
-                    ?.let { emitter.renderType(it, selfTypeName) }
-                    ?.takeIf { it.isNotEmpty() }
-            }?.let { return it }
-        return calleeLookupKeys.firstNotNullOfOrNull { k ->
-            (emitter.headerContext.crateEnumVariantTupleFieldTypes[k] ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k])
-                ?.getOrNull(argIdx)
-                ?.takeIf { it.isNotEmpty() }
+        val rawFieldTy =
+            calleeLookupKeys
+                .firstNotNullOfOrNull { k ->
+                    emitter.inspector.enumVariantFieldTypes[k]
+                        ?.getOrNull(argIdx)
+                        ?.let { emitter.renderType(it, selfTypeName) }
+                        ?.takeIf { it.isNotEmpty() }
+                }
+                ?: calleeLookupKeys.firstNotNullOfOrNull { k ->
+                    (emitter.headerContext.crateEnumVariantTupleFieldTypes[k] ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k])
+                        ?.getOrNull(argIdx)
+                        ?.takeIf { it.isNotEmpty() }
+                }
+                ?: return null
+        if (callExpectedResultTy != null) {
+            val parsedExpected = callExpectedResultTy.removeSuffix("?").trim().asKotlinRenderedType()
+            val ownerSimple = plainCalleeBase.substringBeforeLast('.', "").substringAfterLast('.')
+            val resolvedOwner = ownerSimple.takeIf { it.isNotEmpty() }?.let(emitter::resolveTypeAliasOwnerName)
+            if (parsedExpected != null &&
+                parsedExpected.typeArgs.isNotEmpty() &&
+                ownerSimple.isNotEmpty() &&
+                (parsedExpected.simpleName == ownerSimple || parsedExpected.simpleName == resolvedOwner)
+            ) {
+                val enumGenerics =
+                    emitter.file.items
+                        .filterIsInstance<Item.Enum>()
+                        .firstOrNull {
+                            val name = rustTypeIdentToKotlin(it.ident.toString())
+                            name == ownerSimple || name == resolvedOwner
+                        }?.generics
+                        ?: emitter
+                            .scopedAbiKeysForRenderedType(ownerSimple)
+                            .plus(listOfNotNull(ownerSimple, resolvedOwner))
+                            .distinct()
+                            .firstNotNullOfOrNull { key ->
+                                CrateFnAstRegistry.lookupStructGenerics(emitter.headerContext.crateFnAstRegistryKey, key)
+                            }
+                val formalTypeParams =
+                    enumGenerics
+                        ?.params
+                        ?.toList()
+                        ?.filterIsInstance<GenericParam.TypeParam>()
+                        ?.map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                        .orEmpty()
+                if (formalTypeParams.size == parsedExpected.typeArgs.size) {
+                    val subst = formalTypeParams.zip(parsedExpected.typeArgs).toMap()
+                    return substituteTypeParamsLexical(rawFieldTy, subst)
+                }
+            }
         }
+        return rawFieldTy
     }
 
     private fun hasDirectOrCrossFileCompanionMethod(
@@ -2388,7 +2428,7 @@ internal class CallLoweringContext(
                     totalArgs = rawArgs.size,
                     selfTypeName = selfTypeName,
                 )
-                ?: resolveCalleeEnumVariantTupleFieldType(calleeShape.basePath, argIdx)
+                ?: resolveCalleeEnumVariantTupleFieldType(calleeShape.basePath, argIdx, callExpectedResultTy)
                 ?: expectedParamSimpleType?.takeIf {
                     val clean = it.removeSuffix("?").trim()
                     clean.startsWith("Pair<") ||
@@ -2437,7 +2477,12 @@ internal class CallLoweringContext(
                     } else {
                         null
                     }
-                val numKind = (identityReturnTarget ?: literalType)?.let(emitter::resolveNumericKind)
+                val numKind =
+                    (
+                        identityReturnTarget
+                            ?: literalType
+                            ?: paramParseTarget.takeIf { emitter.isNumericLiteralOperand(argExpr) }
+                    )?.let(emitter::resolveNumericKind)
                 if (numKind != null) {
                     emitter.renderTypedNumericInitializer(argExpr, numKind, indent, selfTypeName)
                 } else {
@@ -5572,11 +5617,25 @@ private object MemTakeCallRule : CalleeDispatchRule() {
         if (isSimpleAssignablePlace) {
             val renderedPlace = emitter.renderExpr(mutRefTarget, ctx.indent, ctx.selfTypeName)
             val resetValue = witnessDefaultFn?.let { "$it()" } ?: directDefaultExpr
+            val placeTy = emitter.inferExprRenderedType(mutRefTarget, ctx.selfTypeName)
+            if (resetValue != null && mutableReferencePointeeType(placeTy) != null) {
+                return "($renderedPlace.read()).also { $renderedPlace.write($resetValue) }"
+            }
             if (resetValue != null && !renderedPlace.startsWith("MutRef(") && !renderedPlace.startsWith("RustMutableReference(")) {
                 return "($renderedPlace).also { $renderedPlace = $resetValue }"
             }
         }
-        return "${ctx.callee}(${ctx.renderArg(0)}, $defaultArg)"
+        val renderedArg0 = ctx.renderArg(0)
+        val resetValue = witnessDefaultFn?.let { "$it()" } ?: directDefaultExpr
+        if (resetValue != null && mutableReferencePointeeType(emitter.inferExprRenderedType(rawArg0, ctx.selfTypeName)) != null) {
+            return if (emitter.isSideEffectFreeExpr(rawArg0)) {
+                "(($renderedArg0).read()).also { ($renderedArg0).write($resetValue) }"
+            } else {
+                val refTmp = "takeRef${emitter.closureLabelCounter++}"
+                "run { val $refTmp = $renderedArg0; ($refTmp.read()).also { $refTmp.write($resetValue) } }"
+            }
+        }
+        return "${ctx.callee}($renderedArg0, $defaultArg)"
     }
 }
 
@@ -7367,6 +7426,7 @@ internal fun KotlinJ2KEmitter.coerceUByteArrayArgToCollection(
         !trimmed.endsWith(".asList()") &&
         !trimmed.endsWith(".toList()") &&
         !trimmed.endsWith(".toMutableList()") &&
+        !trimmed.endsWith(".map { it.toUByte() }") &&
         !trimmed.startsWith("List(") &&
         !trimmed.startsWith("listOf(") &&
         !trimmed.startsWith("MutableList(") &&

@@ -762,19 +762,52 @@ private class ExprTypeInferenceEngine(
         return "($paramsPlaceholder) -> $retType"
     }
 
-    private fun inferLoopBreakValueType(block: Block): String? {
+    private fun inferLoopBreakValueType(block: Block, loopLabel: String? = null): String? {
         var foundBreakExpr: Expr? = null
+        var nestedLoopDepth = 0
         val visitor =
             object : ScopedPredicateAstVisitor(skipNestedClosures = true) {
-                override fun visitExprLoop(e: Expr.Loop) {}
+                override fun visitExprLoop(e: Expr.Loop) {
+                    if (loopLabel == null) return
+                    nestedLoopDepth++
+                    try {
+                        super.visitExprLoop(e)
+                    } finally {
+                        nestedLoopDepth--
+                    }
+                }
 
-                override fun visitExprWhile(e: Expr.While) {}
+                override fun visitExprWhile(e: Expr.While) {
+                    if (loopLabel == null) return
+                    nestedLoopDepth++
+                    try {
+                        super.visitExprWhile(e)
+                    } finally {
+                        nestedLoopDepth--
+                    }
+                }
 
-                override fun visitExprForLoop(e: Expr.ForLoop) {}
+                override fun visitExprForLoop(e: Expr.ForLoop) {
+                    if (loopLabel == null) return
+                    nestedLoopDepth++
+                    try {
+                        super.visitExprForLoop(e)
+                    } finally {
+                        nestedLoopDepth--
+                    }
+                }
 
                 override fun visitExprBreak(e: Expr.Break) {
-                    val breakVal = e.expr
-                    if (breakVal != null && foundBreakExpr == null) {
+                    val breakVal = e.expr ?: return
+                    if (foundBreakExpr != null) return
+                    val breakLabel =
+                        e.label
+                            ?.ident
+                            ?.toString()
+                            ?.removePrefix("r#")
+                    if ((nestedLoopDepth == 0 && (breakLabel == null || breakLabel == loopLabel)) ||
+                        (nestedLoopDepth > 0 && loopLabel != null && breakLabel == loopLabel)
+                    ) {
                         foundBreakExpr = breakVal
                         markMatched()
                     }
@@ -1013,7 +1046,15 @@ private class ExprTypeInferenceEngine(
                         }
                     }
             is Expr.Match -> inferMatchResultType(expr)
-            is Expr.Loop -> inferLoopBreakValueType(expr.body)
+            is Expr.Loop ->
+                inferLoopBreakValueType(
+                    expr.body,
+                    expr.label
+                        ?.name
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#"),
+                )
             is Expr.Repeat -> {
                 val elemTy = emitter.inferExplicitArrayElementRenderedType(expr.expr, selfTypeName)
                 emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
@@ -1021,7 +1062,7 @@ private class ExprTypeInferenceEngine(
             is Expr.Lit ->
                 when (expr.lit) {
                     is Lit.Str -> "String"
-                    is Lit.ByteStr -> "ByteArray"
+                    is Lit.ByteStr -> "UByteArray"
                     is Lit.Bool -> "Boolean"
                     else -> null
                 }
@@ -1650,7 +1691,9 @@ private class ExprTypeInferenceEngine(
                     owner == "mem" && method == "take" && expr.args.size == 1 -> {
                         val arg0 = emitter.unwrapParenOrGroupExpr(expr.args.toList()[0])
                         val innerArg = if (arg0 is Expr.Reference) arg0.expr else arg0
-                        emitter.inferExprRenderedType(innerArg, selfTypeName)?.let { return it }
+                        emitter.inferExprRenderedType(innerArg, selfTypeName)?.let { raw ->
+                            return mutableReferencePointeeType(raw) ?: raw
+                        }
                     }
                     resolvedOwner == "NonNull" && (method == "new" || method == "new_unchecked" || method == "dangling") -> {
                         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.nonnull.NonNull")
@@ -2381,6 +2424,13 @@ private class ExprTypeInferenceEngine(
                 }
             }
             return lookupCrateStaticFnReturnType() ?: run {
+                if (methodKt == "default" && callArgs.isEmpty()) {
+                    val exp = emitter.currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+                    if (exp != null && exp.asKotlinRenderedType()?.simpleName in setOf(ownerKt, canonicalOwner)) {
+                        return@run exp
+                    }
+                    return@run fallbackOwnerWithPenult
+                }
                 if (methodKt in setOf("from", "tryFrom", "fromStr", "default")) {
                     val standaloneCand = "$methodKt${canonicalOwner}T"
                     if (standaloneCand in headerContext.crateSymbolSubpackages ||
@@ -3332,7 +3382,12 @@ private class ExprTypeInferenceEngine(
                         ?: nonNullFieldPointee
                         ?: parsedRecv?.singleArgOf("ArrayDeque")?.let { "List<$it>" }
                         ?: nominalAsRefReturn
-                        ?: lazyRecvType?.trim()?.takeIf { it.endsWith("?") }
+                        ?: lazyRecvType?.trim()?.takeIf {
+                            it.endsWith("?") ||
+                                it in PRIMITIVE_ARRAY_TYPES ||
+                                it.startsWith("List<") ||
+                                it.startsWith("MutableList<")
+                        }
                 }
             }
             !emitter.hasCrateDeclaredTrait("Iterator") &&
@@ -5080,8 +5135,15 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
 /** The function of the crate that [importedPath] brings into this file as [rawName]. */
 internal fun KotlinJ2KEmitter.importedCrateFunction(rawName: String, importedPath: String): Item.Fn? {
     val namespace = currentNamespacePrefix() ?: return null
-    val subpackage = importedPath.substringBeforeLast('.', "").takeIf { it.startsWith("$namespace.") }?.removePrefix("$namespace.") ?: return null
-    return CrateFnAstRegistry.lookupModuleFn(headerContext.crateFnAstRegistryKey, "$subpackage.$rawName")
+    val pkg = importedPath.substringBeforeLast('.', "")
+    val subpackage =
+        when {
+            pkg == namespace -> ""
+            pkg.startsWith("$namespace.") -> pkg.removePrefix("$namespace.")
+            else -> return null
+        }
+    val key = if (subpackage.isEmpty()) rawName else "$subpackage.$rawName"
+    return CrateFnAstRegistry.lookupModuleFn(headerContext.crateFnAstRegistryKey, key)
 }
 
 /**

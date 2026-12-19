@@ -374,7 +374,33 @@ internal abstract class MatchPatternTraversal(
             asCallee &&
                 !(segs.size >= 2 && emitter.isScreamingSnakeIdent(segs.last().cleanIdent()))
         val exprText = emitter.renderPathAsExpression(path, selfTypeName, asCallee = effectiveAsCallee)
-        return if (includeSubjectReceiver) "$subjectText == $exprText" else exprText
+        return if (includeSubjectReceiver) {
+            renderPatternEqualityCondition(subjectText, exprText, segs.lastOrNull()?.cleanIdent())
+        } else {
+            exprText
+        }
+    }
+
+    protected fun isArrayKotlinTypeName(ty: String?): Boolean {
+        val clean = ty?.removeSuffix("?")?.trim() ?: return false
+        return clean in PRIMITIVE_ARRAY_TYPES || clean.endsWith("Array") || clean.startsWith("Array<")
+    }
+
+    protected fun renderPatternEqualityCondition(
+        subjectExpr: String,
+        rhsExpr: String,
+        rawConstName: String? = null,
+    ): String {
+        val subjectTy = emitter.currentTypedLocals[subjectExpr]
+        val rhsTy =
+            emitter.currentTypedLocals[rhsExpr]
+                ?: rawConstName?.let { emitter.inspector.declaredConstTypes[it] }?.let { emitter.renderType(it, selfTypeName) }
+                ?: emitter.inspector.declaredConstTypes[rhsExpr]?.let { emitter.renderType(it, selfTypeName) }
+        return if (isArrayKotlinTypeName(subjectTy) || isArrayKotlinTypeName(rhsTy)) {
+            "$subjectExpr.contentEquals($rhsExpr)"
+        } else {
+            "$subjectExpr == $rhsExpr"
+        }
     }
 
     internal fun renderGuardWithPatternAccess(
@@ -555,7 +581,16 @@ internal class PatternPredicateInspector(
         when (val u = unwrapTransparent(pat)) {
             is Pat.Wild, is Pat.Rest, is Pat.Lit, is Pat.Path -> false
             is Pat.Range -> u.start == null || u.end == null
-            is Pat.Ident -> u.subpat?.let(::requiresBooleanCondition) ?: false
+            is Pat.Ident -> {
+                val raw = u.ident.toString().removePrefix("r#")
+                val isArrayConst =
+                    !isBindingPatIdent(u) &&
+                        isArrayKotlinTypeName(
+                            emitter.currentTypedLocals[rustConstIdentToKotlin(raw)]
+                                ?: emitter.inspector.declaredConstTypes[emitter.inspector.declaredConstNames[raw] ?: raw]?.let { emitter.renderType(it, selfTypeName) },
+                        )
+                isArrayConst || (u.subpat?.let(::requiresBooleanCondition) ?: false)
+            }
             is Pat.Or -> u.cases.toList().any(::requiresBooleanCondition)
             is Pat.Tuple -> u.elems.toList().any(::isDiscriminatingSubpattern)
             is Pat.Slice ->
@@ -944,8 +979,10 @@ internal class PatternBooleanConditionEmitter(
                     } else {
                         "$subjectExpr == null"
                     }
-                raw in emitter.inspector.declaredConstNames -> "$subjectExpr == ${emitter.inspector.declaredConstNames.getValue(raw)}"
-                emitter.isScreamingSnakeIdent(raw) && !emitter.isKnownScreamingSnakeEnumVariant(raw) -> "$subjectExpr == ${rustConstIdentToKotlin(raw)}"
+                raw in emitter.inspector.declaredConstNames ->
+                    renderPatternEqualityCondition(subjectExpr, emitter.inspector.declaredConstNames.getValue(raw), raw)
+                emitter.isScreamingSnakeIdent(raw) && !emitter.isKnownScreamingSnakeEnumVariant(raw) ->
+                    renderPatternEqualityCondition(subjectExpr, rustConstIdentToKotlin(raw), raw)
                 raw.first().isUpperCase() && pat.subpat == null -> {
                     val ktType = emitter.qualifyShadowedPatternVariantType(rustTypeIdentToKotlin(raw), subjectExpr, selfTypeName)
                     when {
@@ -1891,9 +1928,11 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
                     indent = indent,
                     selfTypeName = selfTypeName,
                     leadingInjectedLines = bindingLines,
+                    discardLastStmtValue = expr.elseBranch == null || (currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr),
                 )
             }
-        val elseSuffix = renderElseBranchSuffix(expr, indent, selfTypeName)
+        val isDiscardedIf = expr.elseBranch == null || (currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr)
+        val elseSuffix = renderElseBranchSuffix(expr, indent, selfTypeName, discardLastStmtValue = isDiscardedIf)
         return "if ($patHeader) $thenBlock$elseSuffix"
     }
     val savedParseTargetBeforeIf = currentExpectedParseTargetType
@@ -1939,9 +1978,10 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         if (nullChecked != null && !nullChecked.second) {
             currentSmartCastNonNullLocals = postCondSmartCast + nullChecked.first
         }
+        val isDiscardedIf = expr.elseBranch == null || (currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr)
         val thenText =
             try {
-                renderBlock(expr.thenBranch, indent, selfTypeName)
+                renderBlock(expr.thenBranch, indent, selfTypeName, discardLastStmtValue = isDiscardedIf)
             } finally {
                 currentSmartCastNonNullLocals = postCondSmartCast
             }
@@ -1950,7 +1990,7 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         }
         val elseSuffix =
             try {
-                renderElseBranchSuffix(expr, indent, selfTypeName)
+                renderElseBranchSuffix(expr, indent, selfTypeName, discardLastStmtValue = isDiscardedIf)
             } finally {
                 currentSmartCastNonNullLocals =
                     if (nullChecked != null && nullChecked.second && expr.elseBranch == null && blockAlwaysDiverges(expr.thenBranch)) {
@@ -2395,13 +2435,26 @@ internal fun KotlinJ2KEmitter.unwrapTransparentPat(pat: Pat): Pat =
         else -> pat
     }
 
-internal fun KotlinJ2KEmitter.renderElseBranchSuffix(expr: Expr.If, indent: String, selfTypeName: String?): String =
+internal fun KotlinJ2KEmitter.renderElseBranchSuffix(
+    expr: Expr.If,
+    indent: String,
+    selfTypeName: String?,
+    discardLastStmtValue: Boolean = false,
+): String =
     when (val elseBr = expr.elseBranch) {
         null -> ""
         else ->
             when (val elseTarget = elseBr.expr) {
-                is Expr.BlockExpr -> " else ${renderBlock(elseTarget.block, indent, selfTypeName)}"
-                is Expr.If -> " else ${renderExprIf(elseTarget, indent, selfTypeName)}"
+                is Expr.BlockExpr -> " else ${renderBlock(elseTarget.block, indent, selfTypeName, discardLastStmtValue = discardLastStmtValue)}"
+                is Expr.If -> {
+                    val prevDirect = currentDirectStmtExpr
+                    if (discardLastStmtValue) currentDirectStmtExpr = elseTarget
+                    try {
+                        " else ${renderExprIf(elseTarget, indent, selfTypeName)}"
+                    } finally {
+                        currentDirectStmtExpr = prevDirect
+                    }
+                }
                 else -> {
                     val rendered = renderExpr(elseTarget, indent, selfTypeName)
                     val coerced =
@@ -2452,6 +2505,7 @@ internal fun KotlinJ2KEmitter.renderExprWhile(expr: Expr.While, indent: String, 
                         indent = indent,
                         selfTypeName = selfTypeName,
                         leadingInjectedLines = bindingLines,
+                        discardLastStmtValue = true,
                     )
                 }
             return "while (true) $bodyBlock"
@@ -2467,6 +2521,7 @@ internal fun KotlinJ2KEmitter.renderExprWhile(expr: Expr.While, indent: String, 
                     indent = indent,
                     selfTypeName = selfTypeName,
                     leadingInjectedLines = bindingLines,
+                    discardLastStmtValue = true,
                 )
             }
         return "while ($patHeader) $bodyBlock"
@@ -2475,7 +2530,7 @@ internal fun KotlinJ2KEmitter.renderExprWhile(expr: Expr.While, indent: String, 
     val prevSmart = currentSmartCastNonNullLocals
     val bodyText =
         try {
-            renderBlock(expr.body, indent, selfTypeName)
+            renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
         } finally {
             currentSmartCastNonNullLocals = prevSmart
         }
@@ -2807,7 +2862,7 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                     val ktPatLocal = rustValueIdentToKotlin(rawEnumValIdent)
                     currentTypedLocals = currentTypedLocals + (ktPatLocal to elemRenderedTy) + (slotAccess to elemRenderedTy)
                 }
-                val bodyText = renderBlock(expr.body, indent, selfTypeName)
+                val bodyText = renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
                 val indices = part?.indices ?: indicesOf(mutEnumTargetExpr, safeIter, selfTypeName)
                 if (Regex("\\b${Regex.escape(idxVar)}\\b") !in bodyText) {
                     "for ($at in $indices) $bodyText"
@@ -2851,7 +2906,7 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                     val valRendered = renderTypedNumericInitializer(singleAssign.right, elemKind, "$indent    ", selfTypeName)
                     "for ($idxVar in $indices) {\n$indent    $slotAccess = $valRendered\n$indent}"
                 } else {
-                    val bodyText = renderBlock(expr.body, indent, selfTypeName)
+                    val bodyText = renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
                     "for ($idxVar in $indices) $bodyText"
                 }
             } finally {
@@ -3097,12 +3152,12 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
             if (bindings.isEmpty()) {
                 activeIgnoredForLoopDepth += 1
                 try {
-                    renderBlock(expr.body, indent, selfTypeName)
+                    renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
                 } finally {
                     activeIgnoredForLoopDepth -= 1
                 }
             } else {
-                renderBlock(expr.body, indent, selfTypeName)
+                renderBlock(expr.body, indent, selfTypeName, discardLastStmtValue = true)
             }
         val effectiveLoopHeader =
             if (bindings.size > 1) {
@@ -3311,6 +3366,7 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
         return renderBooleanExprMatch(expr, subject, isSimpleSubject, indent, selfTypeName, forceTaggedOptionScrutinee = isTaggedScrutinee)
     }
 
+    val isDiscardedMatchStmt = currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr
     val effectiveArms = expandOrArmsWithBindings(reorderedOptionArms)
     val unwrappedSubjExpr = unwrapParenOrGroupExpr(expr.expr)
     val mutRefWritebackTarget =
@@ -3363,6 +3419,7 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
                         selfTypeName = selfTypeName,
                         wrapBodyBeforeInArm = nextStartsWithIn,
                         mutRefWritebackTarget = mutRefWritebackTarget,
+                        discardPureArmBody = isDiscardedMatchStmt,
                     )
                 }
             } finally {
@@ -3942,6 +3999,7 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
     selfTypeName: String?,
     forceTaggedOptionScrutinee: Boolean = false,
 ): String {
+    val isDiscardedMatchStmt = currentDirectStmtExpr === expr && currentDirectTailReturnExpr !== expr
     val arms = expandOrArmsWithBindings(deduplicateComplementaryCfgArms(expr.arms))
     val wrapInRun = !isSimpleSubject
     return withMatchScrutineeScope(expr.expr, subject, bindFreshSubject = wrapInRun, selfTypeName = selfTypeName) { subjectVar ->
@@ -3976,6 +4034,7 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
                     scrutineeNumericKind = scrutineeNumericKind,
                     seenCatchAllNotNull = seenCatchAllNotNull,
                     seenNull = seenNull,
+                    discardPureArmBody = isDiscardedMatchStmt,
                 )
             seenNull = seenNull || armResult.isNull
             if (armResult.isElse) {
@@ -4167,6 +4226,16 @@ private fun KotlinJ2KEmitter.preservesConcreteTypeArgsOnSmartCast(
     return '<' !in castType || "<*" in castType
 }
 
+internal fun isPureDiscardedMatchArmBody(body: Expr): Boolean {
+    var cur = body
+    while (cur is Expr.Paren || cur is Expr.Group) {
+        cur = if (cur is Expr.Paren) cur.expr else (cur as Expr.Group).expr
+    }
+    return (cur is Expr.Path && cur.qself == null) ||
+        cur is Expr.Lit ||
+        (cur is Expr.Tuple && cur.elems.isEmpty())
+}
+
 internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
     arm: Arm,
     patCond: String,
@@ -4175,8 +4244,12 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
     selfTypeName: String?,
     wrapBodyBeforeInArm: Boolean,
     mutRefWritebackTarget: String? = null,
+    discardPureArmBody: Boolean = false,
 ): String {
     val triviaPrefix = renderLeadingTriviaForSpan(arm.span(), indent)
+    if (discardPureArmBody && isPureDiscardedMatchArmBody(arm.body)) {
+        return "$triviaPrefix$indent$patCond -> {}"
+    }
     val checkType = patCond.removePrefix("is ").trim()
     val isSingleSmartCast =
         patCond.startsWith("is ") &&
@@ -4212,6 +4285,7 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
                 wrapBodyBeforeInArm,
                 trailingLines = trailingLines,
                 finallyWritebackLines = finallyWritebackLines,
+                discardValue = discardPureArmBody,
             )
         "$triviaPrefix$indent$patCond -> $renderedBody"
     }
@@ -4234,6 +4308,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
     scrutineeNumericKind: NumericKind? = null,
     seenCatchAllNotNull: Boolean = false,
     seenNull: Boolean = false,
+    discardPureArmBody: Boolean = false,
 ): RenderedBooleanMatchArm {
     val triviaPrefix = renderLeadingTriviaForSpan(arm.span(), indent)
     val basePat = armPattern(arm)
@@ -4293,14 +4368,19 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 finallyWritebackLinesOut = finallyWritebackLines,
             )
         val renderedBody =
-            renderMatchArmBody(
-                arm.body,
-                bindings,
-                indent,
-                selfTypeName,
-                wrapBodyBeforeInArm = false,
-                finallyWritebackLines = finallyWritebackLines,
-            )
+            if (discardPureArmBody && isPureDiscardedMatchArmBody(arm.body)) {
+                "{}"
+            } else {
+                renderMatchArmBody(
+                    arm.body,
+                    bindings,
+                    indent,
+                    selfTypeName,
+                    wrapBodyBeforeInArm = false,
+                    finallyWritebackLines = finallyWritebackLines,
+                    discardValue = discardPureArmBody,
+                )
+            }
 
         val fullCond =
             when {
@@ -4333,6 +4413,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
     wrapBodyBeforeInArm: Boolean,
     trailingLines: List<String> = emptyList(),
     finallyWritebackLines: List<String> = emptyList(),
+    discardValue: Boolean = false,
 ): String {
     if (bindings.isNotEmpty() || trailingLines.isNotEmpty() || finallyWritebackLines.isNotEmpty()) {
         val savedTailOk = currentTailExpectsUnitResultOk
@@ -4356,6 +4437,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
                             isTailReturn = false,
                             isLastExecutableStmt = isTailStmt,
                             localSignatures = localSigs,
+                            discardValue = discardValue && isTailStmt,
                         )
                     } finally {
                         currentTailExpectsUnitResultOk = savedTailOk
@@ -4401,9 +4483,16 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
         return "{\n${blockLines.joinToString("\n")}\n$indent}"
     }
     if (bodyExpr is Expr.BlockExpr) {
-        return renderBlock(bodyExpr.block, indent, selfTypeName)
+        return renderBlock(bodyExpr.block, indent, selfTypeName, discardLastStmtValue = discardValue)
     }
-    val rawRendered = renderExpr(bodyExpr, indent, selfTypeName)
+    val prevDirectStmtExpr = currentDirectStmtExpr
+    if (discardValue) currentDirectStmtExpr = unwrapDiscardedStmtTarget(bodyExpr)
+    val rawRendered =
+        try {
+            renderExpr(bodyExpr, indent, selfTypeName)
+        } finally {
+            currentDirectStmtExpr = prevDirectStmtExpr
+        }
     val isJumpExpr = bodyExpr is Expr.Return || bodyExpr is Expr.Break || bodyExpr is Expr.Continue
     val rendered =
         if (currentTailExpectsUnitResultOk && !isJumpExpr) {

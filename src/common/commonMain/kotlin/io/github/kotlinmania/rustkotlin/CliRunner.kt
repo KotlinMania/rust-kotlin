@@ -1680,6 +1680,7 @@ private fun executeTranslate(
                     collectModuleCfgPartitions(
                         sourcesByRelPath = relTextMap,
                         partitionDirOverrides = rootProps?.partitionDirs.orEmpty(),
+                        cfgProfile = baseCfgProfile.copy(enabledFeatures = null),
                     )
                 val explicitFeats = parsed.cfgTargetProfile.enabledFeatures
                 var plan =

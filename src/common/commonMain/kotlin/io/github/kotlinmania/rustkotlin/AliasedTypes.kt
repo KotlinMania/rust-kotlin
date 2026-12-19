@@ -46,7 +46,7 @@ private fun KotlinJ2KEmitter.expandCrateAlias(type: String, name: String, typeAr
     return substituteAliasArguments(expanded, alias, typeArgs)
 }
 
-private fun substituteAliasArguments(expanded: String, alias: Item.ItemType?, typeArgs: List<String>): String {
+internal fun substituteAliasArguments(expanded: String, alias: Item.ItemType?, typeArgs: List<String>): String {
     val formals =
         alias
             ?.generics

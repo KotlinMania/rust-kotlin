@@ -99,8 +99,8 @@ class TranslatorSemanticsFixesTest {
         assertContains(swapper, "public fun swapWords(a: MutRef<Word>, b: MutRef<Word>)")
         assertContains(swapper, "a.read()")
         assertContains(swapper, "a.write(b.read())")
-        assertContains(swapper, "var a1 = a")
-        assertContains(swapper, "a1 = b1")
+        assertContains(swapper, "aStorage.read()")
+        assertContains(swapper, "aStorage.write(bStorage.read())")
     }
 
     @Test
@@ -1785,5 +1785,536 @@ class TranslatorSemanticsFixesTest {
         assertFalse("import io.github.kotlinmania.rustlang.core.ptr.constptr.len" in callerKt, callerKt)
         assertFalse("import io.github.kotlinmania.rustlang.core.ptr.mutptr.len" in callerKt, callerKt)
         assertFalse("import io.github.kotlinmania.rustlang.core.slice.len" in callerKt, callerKt)
+    }
+
+    @Test
+    fun crateResultTypeAliasSubstitutesTypeParamForOkAndErrConstructors() {
+        val files =
+            translateCrate(
+                "result-alias-subst",
+                "lib.rs" to
+                    """
+                    pub enum Error { Version }
+                    pub enum Status<T> { Complete(T), Partial }
+                    pub type Result<T> = core::result::Result<Status<T>, Error>;
+                    pub fn parse(flag: u8) -> Result<u8> {
+                        if flag == 0 {
+                            Ok(Status::Partial)
+                        } else if flag == 1 {
+                            Ok(Status::Complete(flag))
+                        } else {
+                            Err(Error::Version)
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val fnsKt = files("common/commonMain:DemoFunctions.kt")
+        assertContains(fnsKt, "RustResult.Ok<Status<UByte>, Error>(Status.Partial())")
+        assertContains(fnsKt, "RustResult.Ok<Status<UByte>, Error>(Status.Complete(flag))")
+        assertContains(fnsKt, "RustResult.Err<Status<UByte>, Error>(Error.Version)")
+    }
+
+    @Test
+    fun macroRulesMultiPunctFatArrowStopDoesNotSplitInclusiveRangePattern() {
+        val rust =
+            """
+            macro_rules! next {
+                (${'$'}bytes:ident) => {
+                    match ${'$'}bytes.next() {
+                        Some(b) => b,
+                        None => return None,
+                    }
+                };
+            }
+            macro_rules! expect {
+                (${'$'}bytes:ident.next() == ${'$'}pat:pat => ${'$'}ret:expr) => {
+                    expect!(next!(${'$'}bytes) => ${'$'}pat |? ${'$'}ret)
+                };
+                (${'$'}e:expr => ${'$'}pat:pat |? ${'$'}ret:expr) => {
+                    match ${'$'}e {
+                        v@${'$'}pat => v,
+                        _ => return ${'$'}ret,
+                    }
+                };
+            }
+            pub fn parse_digit(bytes: &mut core::slice::Iter<u8>) -> Option<u8> {
+                let d = expect!(bytes.next() == b'0'..=b'9' => None);
+                Some(d - b'0')
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("expect(bytes" in kt, kt)
+        assertContains(kt, "48u.toUByte()..57u.toUByte()")
+    }
+
+    @Test
+    fun labeledLoopValueBreakAndContinueTargetOuterLoop() {
+        val rust =
+            """
+            pub fn scan(bytes: &[u8]) -> &[u8] {
+                let mut i = 0usize;
+                let value_slice = 'value: loop {
+                    'ws: loop {
+                        if i >= bytes.len() {
+                            break 'value &bytes[0..0];
+                        }
+                        if bytes[i] == b' ' {
+                            i += 1;
+                            continue 'ws;
+                        }
+                        break 'value &bytes[i..];
+                    }
+                };
+                value_slice
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "val valueSlice =")
+        assertContains(kt, "run loopBlock")
+        assertContains(kt, "continue@wsLoop")
+        assertContains(kt, "return@loopBlock")
+    }
+
+    @Test
+    fun tryFromSliceWitnessForByteArrayAndTypeAliasGeneratesLengthCheckedUByteArray() {
+        val rust =
+            """
+            pub const BLOCK_SIZE: usize = 8;
+            pub type ByteBlock = [u8; BLOCK_SIZE];
+            pub fn peek_n<U>(buf: &[u8], n: usize) -> Option<U>
+            where
+                U: for<'a> TryFrom<&'a [u8]>,
+            {
+                let sub = buf.get(..n)?;
+                U::try_from(sub).ok()
+            }
+            pub fn use_both(buf: &[u8]) -> (Option<[u8; 8]>, Option<ByteBlock>) {
+                (peek_n::<[u8; 8]>(buf, 8), peek_n::<ByteBlock>(buf, BLOCK_SIZE))
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("UByteArray.tryFrom(" in kt, kt)
+        assertFalse("ByteBlock.tryFrom(" in kt, kt)
+        assertContains(kt, "wArg0.toUByteArray()")
+        assertContains(kt, "TryFromSliceError")
+    }
+
+    @Test
+    fun crossModuleCrateRootSingleArgFnValueAndToNeBytesIterCopiedEnumerate() {
+        val files =
+            translateCrate(
+                "fn-ref-and-iter",
+                "lib.rs" to
+                    """
+                    pub mod simd;
+                    pub fn is_token(b: u8) -> bool { b > 32 }
+                    """.trimIndent(),
+                "simd.rs" to
+                    """
+                    use crate::is_token;
+                    pub fn match_block(f: fn(u8) -> bool, block: [u8; 8]) -> usize {
+                        for (i, b) in block.iter().copied().enumerate() {
+                            if !f(b) { return i; }
+                        }
+                        8
+                    }
+                    pub fn run_check(x: usize) -> usize {
+                        let _ = match_block(is_token, [0u8; 8]);
+                        for (i, b) in x.to_ne_bytes().iter().copied().enumerate() {
+                            if b != 0 { return i; }
+                        }
+                        8
+                    }
+                    """.trimIndent(),
+            )
+        val simdKt = files("common/commonMain:simd/Simd.kt")
+        assertContains(simdKt, "matchBlock(::isToken")
+        assertContains(simdKt, "block.mapIndexed")
+        assertContains(simdKt, "toLeBytes().mapIndexed")
+        assertFalse(".iter()" in simdKt, simdKt)
+    }
+
+    @Test
+    fun disabledBareCfgFlagPrunesSimdModulesDuringPartitioning() {
+        val input = "/crate/src/lib.rs"
+        val sources =
+            mapOf(
+                input to "pub mod simd;",
+                "/crate/src/simd/mod.rs" to
+                    """
+                    mod swar;
+                    #[cfg(not(all(httparse_simd, target_arch = "x86_64")))]
+                    pub use self::swar::*;
+                    #[cfg(all(httparse_simd, target_arch = "x86_64"))]
+                    mod sse42;
+                    #[cfg(all(httparse_simd, target_arch = "x86_64"))]
+                    pub use self::sse42::*;
+                    """.trimIndent(),
+                "/crate/src/simd/swar.rs" to "pub fn scan() -> usize { 1 }",
+                "/crate/src/simd/sse42.rs" to "pub fn scan() -> usize { 2 }",
+            )
+        val files =
+            TestFilesHarness(
+                extraFiles = sources,
+                existingOutputContents = mapOf("/output/gradle.properties" to "project.namespace=io.github.kotlinmania.simddemo"),
+                directories = mapOf("/crate/src" to sources.keys.toList()),
+                rustKotlinProperties = RustKotlinProperties(projectNamespace = "io.github.kotlinmania.simddemo"),
+            )
+        files.run("translate", "-r", "--cfg", "!httparse_simd", "-o", "/output", "/crate/src")
+        val swarPath = "/output/src/common/commonMain/kotlin/io/github/kotlinmania/simddemo/simd/swar/Swar.kt"
+        val ssePath = "/output/src/targets/x86_64/x86_64Main/kotlin/io/github/kotlinmania/simddemo/simd/sse42/Sse42.kt"
+        assertContains(files.writes.keys, swarPath)
+        assertFalse(ssePath in files.writes.keys, files.writes.keys.toString())
+    }
+
+    @Test
+    fun mutableResultLocalWidensErrOrOkSubtypeToResultSupertype() {
+        val files =
+            translateCrate(
+                "mutable-result-local",
+                "lib.rs" to
+                    """
+                    pub enum Error { TooManyHeaders }
+                    pub enum Status<T> { Complete(T), Partial }
+                    pub type Result<T> = core::result::Result<Status<T>, Error>;
+                    pub fn parse(n: usize) -> Result<usize> {
+                        let mut result = Err(Error::TooManyHeaders);
+                        if n > 0 {
+                            result = Ok(Status::Complete(n));
+                        }
+                        result
+                    }
+                    """.trimIndent(),
+            )
+        val fnsKt = files("common/commonMain:DemoFunctions.kt")
+        assertContains(fnsKt, "val result = arrayOf<RustResult<Status<Usize>, Error>>(RustResult.Err<Status<Usize>, Error>(Error.TooManyHeaders))")
+        assertContains(fnsKt, "result[0] = RustResult.Ok<Status<Usize>, Error>(Status.Complete(n))")
+        assertContains(fnsKt, "return result[0]")
+    }
+
+    @Test
+    fun arrayConstPatternEqualityUsesContentEquals() {
+        val rust =
+            """
+            pub fn is_get(buf: Option<[u8; 4]>) -> bool {
+                const GET: [u8; 4] = *b"GET ";
+                match buf {
+                    Some(GET) => true,
+                    _ => false,
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, ".contentEquals(GET)")
+        assertFalse("== GET" in kt, kt)
+    }
+
+    @Test
+    fun discardedMatchStatementEmitsEmptyBracesForPureArms() {
+        val rust =
+            """
+            pub enum Status<T> { Complete(T), Partial }
+            pub fn step(opt: Option<u8>, st: Status<()>) -> Option<u8> {
+                ({
+                    match opt {
+                        Some(b) => b,
+                        None => return None,
+                    }
+                });
+                match st {
+                    Status::Complete(v) => v,
+                    Status::Partial => return None,
+                };
+                Some(1)
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "else -> {}")
+        assertContains(kt, "is Status.Complete -> {}")
+        assertFalse("val b = matchVal" in kt, kt)
+        assertFalse("val (v) = matchVal" in kt, kt)
+    }
+
+    @Test
+    fun discardedMatchInsideIfOrLoopArmEmitsEmptyBraces() {
+        val rust =
+            """
+            pub enum Status<T> { Complete(T), Partial }
+            pub fn run_step(flag: bool, opt: Option<u8>, st: Status<()>) -> Option<u8> {
+                if flag {
+                    match st {
+                        Status::Complete(v) => v,
+                        Status::Partial => return None,
+                    }
+                }
+                loop {
+                    match opt {
+                        Some(13) => {
+                            let _ = flag;
+                            match opt {
+                                Some(10) => 10,
+                                _ => return None,
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                Some(1)
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "is Status.Complete -> {}")
+        assertContains(kt, "10u.toUByte() -> {}")
+        assertFalse("val (v) = matchVal" in kt, kt)
+    }
+
+    @Test
+    fun byteStringLiteralsUseUnsignedTypesForDefaultAsRefToVecAndEquality() {
+        val rust =
+            """
+            pub fn take_slice(bytes: &[u8]) -> usize { bytes.len() }
+            pub fn check_bytes(value: &[u8]) {
+                let raw = b"foo.com\n";
+                let _ = raw;
+                let _ = take_slice(b"GET /".as_ref());
+                let v = b"GET /".to_vec();
+                let _ = v;
+                let utf8 = b"\xe3\x81\xb2";
+                let _ = utf8;
+                assert_eq!(value, b"baguette");
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "@file:OptIn(ExperimentalUnsignedTypes::class)")
+        assertContains(kt, "val raw = \"foo.com\\n\".encodeToByteArray().map { it.toUByte() }")
+        assertContains(kt, "takeSlice(\"GET /\".encodeToByteArray().map { it.toUByte() })")
+        assertContains(kt, "Vec.from((\"GET /\".encodeToByteArray().toUByteArray()).toList(), PrimitiveLayouts.U8)")
+        assertContains(kt, "val utf8 = ubyteArrayOf(227u.toUByte(), 129u.toUByte(), 178u.toUByte()).asList()")
+        assertContains(kt, "value == \"baguette\".encodeToByteArray().map { it.toUByte() }")
+    }
+
+    @Test
+    fun deriveDefaultChainPropagatesResultAndGenericEnumVariantPayloadType() {
+        val rust =
+            """
+            #[derive(Debug, PartialEq)]
+            pub enum Error { Bad }
+            #[derive(Debug, PartialEq)]
+            pub enum Status<T> { Complete(T), Partial }
+            #[derive(Default)]
+            pub struct Cfg { flag: bool }
+            impl Cfg {
+                pub fn set_flag(&mut self, v: bool) -> &mut Self {
+                    self.flag = v;
+                    self
+                }
+                pub fn parse(&self, buf: &[u8]) -> Result<Status<usize>, Error> {
+                    Ok(Status::Complete(buf.len()))
+                }
+            }
+            #[test]
+            fn parses() {
+                let res = Cfg::default().set_flag(true).parse(b"hi");
+                assert_eq!(res, Ok(Status::Complete(2)));
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "Result.Ok<Status<Usize>, Error>(Status.Complete(2u.toUsize()))")
+    }
+
+    @Test
+    fun subwordHalfOpenRangeWidensBothEndpointsToMatchingUnsignedType() {
+        val rust =
+            """
+            pub fn scan() -> usize {
+                let mut total = 0;
+                for b in 0..32_u8 {
+                    total += b as usize;
+                }
+                total
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "for (at in 0u until 32u)")
+    }
+
+    @Test
+    fun structReturningRawPointerFieldsSkipsStackFrameAllocation() {
+        val rust =
+            """
+            pub struct Bytes<'a> {
+                start: *const u8,
+                end: *const u8,
+                cursor: *const u8,
+                _p: core::marker::PhantomData<&'a ()>,
+            }
+            impl<'a> Bytes<'a> {
+                pub fn new(slice: &'a [u8]) -> Self {
+                    let start = slice.as_ptr();
+                    let end = unsafe { start.add(slice.len()) };
+                    Self { start, end, cursor: start, _p: core::marker::PhantomData }
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("withStackFrame" in kt, kt)
+        assertContains(kt, "val start = slice.asPtr()")
+    }
+
+    @Test
+    fun valueBreakingLoopWithoutBareBreakAndFalseCfgGuardOmitDeadCode() {
+        val rust =
+            """
+            pub fn scan(x: u64, flag: bool) -> u64 {
+                let v = 'outer: loop {
+                    if flag {
+                        break 'outer x;
+                    }
+                };
+                if cfg!(debug_assertions) && v > 10 {
+                    return 0;
+                }
+                v
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "@Suppress(\"UnreachableCode\")")
+        assertContains(kt, "error(\"unreachable\")")
+        assertFalse("if (false &&" in kt, kt)
+        assertContains(kt, "return v")
+    }
+
+    @Test
+    fun sliceMaybeUninitPointerAliasLowersWithoutNonNullFrom() {
+        val rust =
+            """
+            use core::mem::MaybeUninit;
+            pub struct Header { pub code: u8 }
+            pub unsafe fn deinit_slice_mut<'a, 'b, T>(s: &'a mut &'b mut [T]) -> &'a mut &'b mut [MaybeUninit<T>] {
+                let s: *mut &mut [T] = s;
+                let s = s as *mut &mut [MaybeUninit<T>];
+                &mut *s
+            }
+            pub unsafe fn assume_init_slice<T>(s: &mut [MaybeUninit<T>]) -> &mut [T] {
+                let s: *mut [MaybeUninit<T>] = s;
+                let s = s as *mut [T];
+                &mut *s
+            }
+            pub fn cast_and_call(headers: &mut [Header]) -> usize {
+                unsafe {
+                    let p: *mut [Header] = headers;
+                    let p = p as *mut [MaybeUninit<Header>];
+                    (&mut *p).len()
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertFalse("NonNull.from(" in kt, kt)
+        assertContains(kt, "sliceAsMaybeUninitMut(")
+        assertContains(kt, ".assumeInit()")
+    }
+
+    @Test
+    fun mutRefSliceMemTakeDropGuardAndMutIterSetLowerFaithfully() {
+        val rust =
+            """
+            use core::mem;
+            use core::mem::MaybeUninit;
+            pub struct Header { pub code: u8 }
+            pub fn parse_headers(headers: &mut &mut [MaybeUninit<Header>], n: u8) -> usize {
+                struct Guard<'r1, 'r2> {
+                    headers: &'r1 mut &'r2 mut [MaybeUninit<Header>],
+                    count: usize,
+                }
+                impl Drop for Guard<'_, '_> {
+                    fn drop(&mut self) {
+                        let hs = mem::take(self.headers);
+                        *self.headers = &mut hs[..self.count];
+                    }
+                }
+                let mut guard = Guard { headers, count: 0 };
+                let mut iter = guard.headers.iter_mut();
+                let slot = match iter.next() {
+                    Some(h) => h,
+                    None => return 0,
+                };
+                *slot = MaybeUninit::new(Header { code: n });
+                guard.count += 1;
+                guard.count
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "MutRef<MutableList<MaybeUninit<Header>>>")
+        assertContains(kt, "try {")
+        assertContains(kt, "finally {")
+        assertContains(kt, "guard.drop()")
+        assertContains(kt, ".listIterator()")
+        assertContains(kt, "iter.set(")
+    }
+
+    @Test
+    fun genericEnumUnitVariantEmitsStructuralEquality() {
+        val rust =
+            """
+            pub enum Status<T> {
+                Complete(T),
+                Partial,
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "public class Partial<T>() : Status<T>() {")
+        assertContains(kt, "override fun equals(other: Any?): Boolean = other is Partial<*>")
+        assertContains(kt, "override fun hashCode(): Int = \"Status::Partial\".hashCode()")
+        assertFalse("override fun toString()" in kt, kt)
+    }
+
+    @Test
+    fun mutRefSliceParamPromotionUsesLocalSlotWithoutNativeHandleRegistry() {
+        val rust =
+            """
+            pub struct Header { pub code: u8 }
+            fn inner(s: &mut &mut [Header]) -> usize {
+                let hs = core::mem::take(s);
+                *s = &mut hs[..1];
+                s.len()
+            }
+            pub fn outer(mut dst: &mut [Header]) -> usize {
+                inner(&mut dst)
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "var dstSlot = dst")
+        assertContains(kt, "object : TypeLayout<MutableList<Header>>")
+        assertFalse("allocateNativeCell(" in kt, kt)
+        assertFalse("NativeHandleTypeLayout" in kt, kt)
+    }
+
+    @Test
+    fun ignoreAndCfgAttrIgnoreAttributesOmitKotlinTestAnnotation() {
+        val rust =
+            """
+            #[test]
+            #[ignore]
+            fn always_ignored() {}
+
+            #[test]
+            #[cfg_attr(miri, ignore)]
+            fn miri_ignored() {}
+            """.trimIndent()
+        val defaultKt = renderSingleKotlinFile(rust).text
+        assertContains(defaultKt, "// Rust #[ignore]: omitted from default test execution\n    public fun alwaysIgnored()")
+        assertFalse("@kotlin.test.Test\n    public fun alwaysIgnored()" in defaultKt, defaultKt)
+        assertContains(defaultKt, "@kotlin.test.Test\n    public fun miriIgnored()")
+        assertFalse("@kotlin.test.Ignore" in defaultKt, defaultKt)
+
+        val miriKt =
+            renderSingleKotlinFile(
+                rust,
+                FileHeaderContext(cfgTargetProfile = CfgTargetProfile(enabledCfgFlags = setOf("miri"))),
+            ).text
+        assertContains(miriKt, "// Rust #[ignore]: omitted from default test execution\n    public fun alwaysIgnored()")
+        assertContains(miriKt, "// Rust #[ignore]: omitted from default test execution\n    public fun miriIgnored()")
+        assertFalse("@kotlin.test.Test" in miriKt, miriKt)
+        assertFalse("@kotlin.test.Ignore" in miriKt, miriKt)
     }
 }

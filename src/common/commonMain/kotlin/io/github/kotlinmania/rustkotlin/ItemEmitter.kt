@@ -64,6 +64,29 @@ internal fun extractRustPanicExpectation(attrs: List<Attribute>): RustPanicExpec
     return RustPanicExpectation(literal.value.value())
 }
 
+internal fun hasIgnoreTestAttribute(
+    attrs: List<Attribute>,
+    enabledCfgFlags: Set<String>,
+): Boolean {
+    for (attr in attrs) {
+        if (attr.path().isIdent("ignore")) return true
+        if (attr.path().isIdent("cfg_attr")) {
+            val meta = attr.meta
+            if (meta is Meta.List) {
+                val cursor = RustTokenCursor(meta.tokens.clone().toList())
+                val commaIdx = (0 until cursor.size).firstOrNull { cursor.punctCharAt(it) == ',' } ?: continue
+                val condCursor = RustTokenCursor(cursor.trees.subList(0, commaIdx))
+                if (condCursor.size != 1) continue
+                val flag = condCursor.cleanIdentAt(0) ?: continue
+                if (flag !in enabledCfgFlags) continue
+                val payloadCursor = RustTokenCursor(cursor.trees.subList(commaIdx + 1, cursor.size))
+                if (payloadCursor.size >= 1 && payloadCursor.cleanIdentAt(0) == "ignore") return true
+            }
+        }
+    }
+    return false
+}
+
 internal fun wrapRustPanicTestBody(
     body: String,
     indent: String,
@@ -285,6 +308,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
 ) {
     private val prevClosureLabel = emitter.currentClosureLabel
     private val prevLoopBreakLabel = emitter.currentLoopBreakLabel
+    private val prevLabeledLoopValueBreakLabels = emitter.currentLabeledLoopValueBreakLabels
+    private val prevLabeledLoopBreakLabels = emitter.currentLabeledLoopBreakLabels
     private val prevEnclosingFn = emitter.currentEnclosingFunctionName
     private val prevEnclosingRet = emitter.currentEnclosingReturnRenderedType
     private val prevEnclosingSynRet = emitter.currentEnclosingReturnSynType
@@ -315,6 +340,12 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val prevWitnesses = emitter.currentTypeParamWitnessCalls
     private val prevSharedBorrowRecv = emitter.currentReceiverIsSharedBorrow
     private val prevMutBorrowRecv = emitter.currentReceiverIsMutBorrow
+    private val prevAddressableLocals = emitter.currentAddressableLocals
+    private val prevStackMutRefLocals = emitter.currentStackMutRefLocals
+    private val prevSlicePointerAliases = emitter.currentSlicePointerAliases
+    private val prevMutListIterLocals = emitter.currentMutListIterLocals
+    private val prevMutIterElemToIter = emitter.currentMutIterElemToIter
+    private val prevBoxedResultLocals = emitter.currentBoxedResultLocals
 
     private fun activate(
         sig: Signature,
@@ -324,6 +355,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
     ) {
         emitter.currentClosureLabel = null
         emitter.currentLoopBreakLabel = null
+        emitter.currentLabeledLoopValueBreakLabels = emptyMap()
+        emitter.currentLabeledLoopBreakLabels = emptyMap()
         if (updateEnclosingFunctionName) {
             emitter.currentEnclosingFunctionName = rustFunctionIdentToKotlin(sig.ident.toString())
         }
@@ -411,6 +444,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.scopeBuilder.exitDef()
         emitter.currentClosureLabel = prevClosureLabel
         emitter.currentLoopBreakLabel = prevLoopBreakLabel
+        emitter.currentLabeledLoopValueBreakLabels = prevLabeledLoopValueBreakLabels
+        emitter.currentLabeledLoopBreakLabels = prevLabeledLoopBreakLabels
         if (updateEnclosingFunctionName) emitter.currentEnclosingFunctionName = prevEnclosingFn
         emitter.currentEnclosingReturnRenderedType = prevEnclosingRet
         emitter.currentEnclosingReturnSynType = prevEnclosingSynRet
@@ -441,6 +476,12 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentTypeParamWitnessCalls = prevWitnesses
         emitter.currentReceiverIsSharedBorrow = prevSharedBorrowRecv
         emitter.currentReceiverIsMutBorrow = prevMutBorrowRecv
+        emitter.currentAddressableLocals = prevAddressableLocals
+        emitter.currentStackMutRefLocals = prevStackMutRefLocals
+        emitter.currentSlicePointerAliases = prevSlicePointerAliases
+        emitter.currentMutListIterLocals = prevMutListIterLocals
+        emitter.currentMutIterElemToIter = prevMutIterElemToIter
+        emitter.currentBoxedResultLocals = prevBoxedResultLocals
     }
 
     companion object {
@@ -910,7 +951,13 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         val sb = StringBuilder()
         sb.append(renderLeadingTrivia(item, indent))
         sb.append(renderKDocFromAttributes(item.attrs, indent))
-        if (isTest) sb.append(indent).append("@kotlin.test.Test\n")
+        if (isTest) {
+            if (hasIgnoreTestAttribute(item.attrs, headerContext.cfgTargetProfile?.enabledCfgFlags.orEmpty())) {
+                sb.append(indent).append("// Rust #[ignore]: omitted from default test execution\n")
+            } else {
+                sb.append(indent).append("@kotlin.test.Test\n")
+            }
+        }
         val returnedByTest = currentEnclosingReturnRenderedType.takeIf { isTest && usesTaggedCoreResult() && it !in setOf(null, "Unit", "Nothing") }
         if (returnedByTest == null) sb.append(indent).append(sigHeader)
         if (platform is CfgModuleEmission.Common) return@withFunctionRenderScope sb.toString()
@@ -3261,7 +3308,12 @@ internal fun KotlinJ2KEmitter.renderEnumVariantClass(
             if (enumTypeParams.isEmpty()) {
                 sb.append("${indent}public data object $vName : $enumName($superCallArgs)")
             } else {
-                sb.append("${indent}public class $vName$enumTypeParams() : $enumName$enumTypeArgsUse($superCallArgs)")
+                val starArgs = (1..typeParamCount).joinToString(", ") { "*" }
+                val typeCheck = if (starArgs.isEmpty()) vName else "$vName<$starArgs>"
+                sb.append("${indent}public class $vName$enumTypeParams() : $enumName$enumTypeArgsUse($superCallArgs) {\n")
+                sb.append("$indent    override fun equals(other: Any?): Boolean = other is $typeCheck\n")
+                sb.append("$indent    override fun hashCode(): Int = \"$enumName::$vName\".hashCode()\n")
+                sb.append("$indent}")
             }
             return sb.toString()
         }

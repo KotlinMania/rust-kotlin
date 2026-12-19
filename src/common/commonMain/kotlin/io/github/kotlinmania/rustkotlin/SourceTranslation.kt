@@ -310,6 +310,10 @@ internal class KotlinJ2KEmitter(
     internal var readsBackByValue: Boolean = false
     internal var currentCopiedRead: CopiedRead? = null
     internal var currentStackMutRefLocals: Map<String, String> = emptyMap()
+    internal var currentSlicePointerAliases: Map<String, SlicePointerAlias> = emptyMap()
+    internal var currentMutListIterLocals: Set<String> = emptySet()
+    internal var currentMutIterElemToIter: Map<String, String> = emptyMap()
+    internal var currentBoxedResultLocals: Set<String> = emptySet()
     internal var currentBlockUsesStackFrame: Boolean = false
     internal var currentBlockStackFrameVar: String = "stackFrame"
     internal var activeBlockStackFrameVars: Set<String> = emptySet()
@@ -357,6 +361,8 @@ internal class KotlinJ2KEmitter(
     internal var currentFunctionParamPointerKinds: Map<String, List<String>> = emptyMap()
     internal var currentClosureLabel: String? = null
     internal var currentLoopBreakLabel: String? = null
+    internal var currentLabeledLoopValueBreakLabels: Map<String, String> = emptyMap()
+    internal var currentLabeledLoopBreakLabels: Map<String, String> = emptyMap()
     internal var currentClosureTupleElemType: String? = null
     internal var currentClosureSingleParamType: String? = null
     internal var closureLabelCounter: Int = 0
@@ -783,7 +789,7 @@ internal class KotlinJ2KEmitter(
             val rendered = TranslationSession.partialEmission?.takeIf { emitTestSuite }?.render(item, write) ?: write()
             if (rendered.isNotBlank()) {
                 val trimmed = rendered.trimEnd()
-                if (isTopLevelTestFn && trimmed.lines().any { it.trimStart() == "@kotlin.test.Test" }) {
+                if (isTopLevelTestFn && trimmed.lines().any { it.trimStart() == "@kotlin.test.Test" || it.trimStart() == "// Rust #[ignore]: omitted from default test execution" }) {
                     pendingTopLevelTestFns += trimmed
                 } else {
                     renderedItems += trimmed

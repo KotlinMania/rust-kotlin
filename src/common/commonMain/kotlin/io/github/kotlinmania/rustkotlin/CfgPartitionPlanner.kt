@@ -231,6 +231,7 @@ internal fun CfgTargetProfile.forPartitionWithOpenFeatures(partition: CfgSourceP
 internal fun collectModuleCfgPartitions(
     sourcesByRelPath: Map<String, String>,
     partitionDirOverrides: Map<String, Pair<String, String>> = emptyMap(),
+    cfgProfile: CfgTargetProfile = CfgTargetProfile(),
 ): CrateCfgPartitionPlan {
     if (sourcesByRelPath.isEmpty()) return CrateCfgPartitionPlan()
     val declNodesByTarget = linkedMapOf<String, MutableList<CfgModDeclRecord>>()
@@ -317,8 +318,19 @@ internal fun collectModuleCfgPartitions(
                 parentPrefixByChildPrefix[prefix]
                     ?: prefix.substringBeforeLast('/', missingDelimiterValue = "").takeIf { it.isNotEmpty() }
             val parentPartitions = parentPrefix?.let(::resolvePrefix) ?: corePartitions
-            val ownInnerPreds = fileInnerPredsByPrefix[prefix].orEmpty()
-            val declRecords = declNodesByTarget[prefix].orEmpty()
+            val ownInnerPreds =
+                fileInnerPredsByPrefix[prefix]
+                    .orEmpty()
+                    .map { it.restrictToSelectedFeatures(cfgProfile) }
+            val declRecords =
+                declNodesByTarget[prefix]
+                    .orEmpty()
+                    .map { rec ->
+                        CfgModDeclRecord(
+                            predicates = rec.predicates.map { it.restrictToSelectedFeatures(cfgProfile) },
+                            precedingArms = rec.precedingArms.map { it.restrictToSelectedFeatures(cfgProfile) },
+                        )
+                    }
 
             val ownPartitions =
                 classifyModulePredicates(
@@ -536,7 +548,12 @@ private fun CfgNode.restrictToSelectedFeatures(profile: CfgTargetProfile): CfgNo
             }
         }
         is CfgNode.Not -> inner.restrictToSelectedFeatures(profile).negated()
-        is CfgNode.BareFlag -> this
+        is CfgNode.BareFlag ->
+            when {
+                name in profile.disabledCfgFlags -> cfgFalse
+                name in profile.enabledCfgFlags -> cfgTrue
+                else -> this
+            }
     }
 
 /**
@@ -1344,7 +1361,7 @@ private fun classifySinglePredicateChain(
     val negatedFeatureNodes = mutableListOf<CfgNode>()
 
     for (pred in preds) {
-        if (isDefinitelyUnsupportedPredicate(pred)) {
+        if (pred == cfgFalse || isDefinitelyUnsupportedPredicate(pred)) {
             return unsupportedPartitions
         }
         collectPositiveAndNegatedSignals(
