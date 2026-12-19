@@ -1574,16 +1574,33 @@ private class MethodCallLoweringContext(
                                     }
                                 val argClean = argInferredForRange?.removeSuffix("?")?.trim()
                                 val argHead = argClean?.headKotlinTypePath()?.substringAfterLast('.')
-                                val argIsKotlinIter =
-                                    argHead == "Iterator" ||
+                                val bareArgIdent = rangeBoundsAdaptedArg.trim()
+                                val argLocalIsIterable =
+                                    bareArgIdent.isNotEmpty() &&
+                                        bareArgIdent.all { it.isLetterOrDigit() || it == '_' } &&
                                         (
-                                            argHead in emitter.activeTypeParamNames &&
-                                                emitter.currentTypeParamTraitBounds[argHead].orEmpty().let { bounds ->
-                                                    bounds.none { it == "Iterable" || it == "IntoIterator" } &&
-                                                        bounds.any {
-                                                            it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                            emitter.currentTypedLocals[bareArgIdent]
+                                                ?.removeSuffix("?")
+                                                ?.trim()
+                                                ?.headKotlinTypePath()
+                                                ?.let { localHead ->
+                                                    localHead == "Iterable" ||
+                                                        emitter.currentTypeParamTraitBounds[localHead].orEmpty().any { it == "Iterable" || it == "IntoIterator" }
+                                                } == true
+                                        )
+                                val argIsKotlinIter =
+                                    !argLocalIsIterable &&
+                                        (
+                                            argHead == "Iterator" ||
+                                                (
+                                                    argHead in emitter.activeTypeParamNames &&
+                                                        emitter.currentTypeParamTraitBounds[argHead].orEmpty().let { bounds ->
+                                                            bounds.none { it == "Iterable" || it == "IntoIterator" } &&
+                                                                bounds.any {
+                                                                    it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                                                }
                                                         }
-                                                }
+                                                )
                                         )
                                 when {
                                     "IntoIterator" in paramTraits && argIsKotlinIter ->
@@ -5824,7 +5841,8 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 ?.sig
                                 ?.hasSelfReceiver() == true ||
                             resolvedSigForOwner?.hasSelfReceiver() == true ||
-                            emitter.hasCrossFileDirectReceiverMethod(inferredRecvOwnerSimple, method, rawMethod, allMethodArgs.size)
+                            emitter.hasCrossFileDirectReceiverMethod(inferredRecvOwnerSimple, method, rawMethod, allMethodArgs.size) ||
+                            emitter.ownerImplementsTraitDeclaringMethod(inferredRecvOwnerSimple, rawMethod)
                     )
             val recvFullTy =
                 if (emitter.unwrapParenOrGroupExpr(expr.receiver).let { it is Expr.Path && it.path.isIdent("self") }) {
@@ -6055,6 +6073,12 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                     emitter.recordMemberResolvedCoreExt("len")
                                     "$receiver$defaultSingleDerefAccessor.len()"
                                 }
+                                rawMethod == "capacity" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.capacity()"
+                                rawMethod == "set_len" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.setLen($args)"
+                                rawMethod == "reserve_exact" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.reserveExact($args)"
+                                rawMethod == "as_mut_ptr" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.asMutPtr()"
+                                rawMethod == "as_ptr" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.asPtr()"
+                                rawMethod == "as_mut_slice" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.asMutSlice()"
                                 rawMethod == "is_empty" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.isEmpty()"
                                 rawMethod == "extend" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.extend($args)"
                                 rawMethod == "extend_from_slice" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.extendFromSlice($args)"
@@ -6975,6 +6999,49 @@ internal fun KotlinJ2KEmitter.tryResolvePathDependencyStandaloneFromCall(sourceT
         }
     val call = matches.singleOrNull()?.let(::bindOrQualifyResolvedCrossSymbol) ?: return null
     return "$call($payload)"
+}
+
+private fun KotlinJ2KEmitter.ownerImplementsTraitDeclaringMethod(
+    ownerSimple: String,
+    rawMethod: String,
+): Boolean {
+    if (ownerSimple.isEmpty()) return false
+    val resolvedSimple = resolveTypeAliasOwnerName(ownerSimple)
+    val implTraitsToCheck = linkedSetOf<Pair<String, Path?>>()
+    for (implItem in sameFileNestedItems(file.items).filterIsInstance<Item.Impl>()) {
+        if (!itemHasDocOnlyCfg(implItem) &&
+            implItem.traitPath != null &&
+            extractDirectOwnerTypeName(implItem.selfType, implItem.generics).let { it == ownerSimple || it == resolvedSimple }
+        ) {
+            implItem.traitPath!!.path.lastKotlinTypeName()?.let { trKt ->
+                implTraitsToCheck += trKt to (implItem.traitPath!!.path as Path?)
+            }
+        }
+    }
+    for (scopedKey in (scopedAbiKeysForRenderedType(ownerSimple) + listOfNotNull(ownerSimple, resolvedSimple.takeIf { it.isNotEmpty() })).distinct()) {
+        for (trKt in headerContext.crateOwnerImplementedTraits[scopedKey].orEmpty()) {
+            implTraitsToCheck += trKt to null
+        }
+    }
+    val visitedTraits = hashSetOf<String>()
+    val queue = ArrayDeque(implTraitsToCheck.toList())
+    while (queue.isNotEmpty()) {
+        val (curTr, curPath) = queue.removeFirst()
+        if (!visitedTraits.add(curTr)) continue
+        val decl = lookupDeclaredTraitAst(curTr, curPath) ?: continue
+        if (decl.items.any { tItem ->
+                tItem is TraitItem.Fn && tItem.sig.cleanFnName() == rawMethod && tItem.sig.hasSelfReceiver()
+            }
+        ) {
+            return true
+        }
+        for (sup in decl.supertraits.toList()) {
+            if (sup is TypeParamBound.Trait && sup.maybe == null) {
+                sup.path.lastKotlinTypeName()?.let { supKt -> queue.addLast(supKt to sup.path) }
+            }
+        }
+    }
+    return false
 }
 
 internal fun KotlinJ2KEmitter.renderIntToBytesMethodCall(

@@ -656,6 +656,8 @@ internal class CallLoweringContext(
             val targetIsNonBox =
                 turbofishSuffix.isEmpty() &&
                     !expectedTarget.isNullOrEmpty() &&
+                    pointeeTy != null &&
+                    expectedTarget.simpleKotlinTypeName() == pointeeTy.simpleKotlinTypeName() &&
                     expectedTarget !in setOf("Unit", "Any", "Any?", "*", "Nothing") &&
                     expectedTarget.asKotlinRenderedType()?.simpleName !in setOf("Box", "Result", "RustResult", "Option")
             if (pointeeTy != null) {
@@ -1876,6 +1878,30 @@ internal class CallLoweringContext(
                 .lookupStandaloneStaticTraitMethods(registry, candidateRelativeOwner, method)
                 .filter { candidate ->
                     if (candidate.arity != rawArgs.size) return@filter false
+                    if (method == "from" && rawArgs.size == 1) {
+                        val arg0Ty = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                        val arg0Head = arg0Ty?.headKotlinTypePath()?.simpleKotlinTypeName()
+                        val candSpec = CrateFnAstRegistry.lookupStandaloneTraitFn(registry, candidate.kotlinName)
+                        val candParamHead =
+                            candSpec
+                                ?.sig
+                                ?.typedParamSynTypeAt(0)
+                                ?.let {
+                                    emitter
+                                        .renderType(it, selfTypeName = null)
+                                        .removeSuffix("?")
+                                        .trim()
+                                        .headKotlinTypePath()
+                                        .simpleKotlinTypeName()
+                                }
+                        if (!arg0Head.isNullOrEmpty() &&
+                            !candParamHead.isNullOrEmpty() &&
+                            arg0Head != candParamHead &&
+                            candParamHead !in setOf("Any", "T", "U")
+                        ) {
+                            return@filter false
+                        }
+                    }
                     val trait = "$namespace.${candidate.trait}"
                     if (candidateExplicitTrait != null) return@filter candidateExplicitTrait == trait
                     val locallyDeclared =
@@ -6183,13 +6209,22 @@ private fun tryRenderDeclarativeCalleeRules(
                                 ?.trim()
                                 ?.asKotlinRenderedType()
                         val expectedSliceElem = expectedContainer?.singleArgOf("List", "MutableList")?.trim()
-                        if (expectedSliceElem != null &&
-                            rawPointeeLayout == "PrimitiveLayouts.C_UCHAR" &&
-                            expectedSliceElem == "UByte"
-                        ) {
-                            "PrimitiveLayouts.U8"
-                        } else {
-                            rawPointeeLayout
+                        val unwrappedArg0 = emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0])
+                        val isUntypedCastCall =
+                            unwrappedArg0 is Expr.MethodCall &&
+                                unwrappedArg0.method.cleanIdent() == "cast" &&
+                                unwrappedArg0.args.isEmpty() &&
+                                unwrappedArg0.turbofish == null
+                        when {
+                            isUntypedCastCall &&
+                                !expectedSliceElem.isNullOrEmpty() &&
+                                expectedSliceElem !in setOf("Any", "Any?", "*", "Nothing") ->
+                                emitter.resolveRenderedTypeLayoutExpr(expectedSliceElem)
+                            expectedSliceElem != null &&
+                                rawPointeeLayout == "PrimitiveLayouts.C_UCHAR" &&
+                                expectedSliceElem == "UByte" ->
+                                "PrimitiveLayouts.U8"
+                            else -> rawPointeeLayout
                         }
                     }
                     "maybeUninitCallLayout" ->

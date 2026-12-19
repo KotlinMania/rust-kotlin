@@ -214,7 +214,14 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
             ?.headKotlinTypePath()
             ?.let { base -> inspector.typeAliasTargets[base]?.let { renderType(it, selfTypeName) } }
     val inferredArgTy = aliasTargetTy ?: rawInferredArgTy
-    if (mutableReferencePointeeType(inferredArgTy) != null) {
+    val alreadyPointerRendered =
+        rendered.trim().let {
+            it.endsWith(".cast()") ||
+                it.endsWith(".asMutPtr()") ||
+                it.endsWith(".asConstPtr()") ||
+                it.endsWith(".asPtr()")
+        }
+    if (mutableReferencePointeeType(inferredArgTy) != null && !alreadyPointerRendered) {
         val recvAtom = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
         recordMemberResolvedCoreExt("asMutPtr")
         return if (ptrKind == "CONST_PTR") "$recvAtom.asMutPtr().asConstPtr()" else "$recvAtom.asMutPtr()"

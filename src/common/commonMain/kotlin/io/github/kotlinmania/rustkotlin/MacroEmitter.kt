@@ -14,6 +14,7 @@ import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Macro
@@ -2549,6 +2550,49 @@ private class ExprPathResolutionEmitter(
                 val ownerSyn = SynType.Path(null, Path.from(ownerSeg))
                 if (ownerRaw == "AtomicPtr" || emitter.isFnPtrSamEncodeType(ownerSyn)) {
                     return emitter.renderEncodeAssociatedConstExpr(ownerSyn, ownerKt, constKt, selfTypeName)
+                }
+            }
+        }
+        if (filtered.size == 2 && filtered[1].arguments is PathArguments.None) {
+            val firstSeg = filtered[0]
+            val firstRaw = firstSeg.ident.toString()
+            val cleanSecond = filtered[1].ident.toString().removePrefix("r#")
+            if (firstRaw != "Self" &&
+                emitter.isScreamingSnakeIdent(cleanSecond) &&
+                cleanSecond !in SIZED_TYPE_PROPERTY_NAMES
+            ) {
+                val ownerKt = rustTypeIdentToKotlin(firstRaw)
+                val constKt = rustConstIdentToKotlin(cleanSecond)
+                val hasGenericCompanionConst =
+                    sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
+                        !itemHasDocOnlyCfg(imp) &&
+                            imp.traitPath == null &&
+                            emitter.extractDirectOwnerTypeName(imp.selfType, imp.generics) == ownerKt &&
+                            imp.generics.params
+                                .toList()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                                .isNotEmpty() &&
+                            imp.items.filterIsInstance<ImplItem.Const>().any { c ->
+                                !implItemHasDocOnlyCfg(c) &&
+                                    rustConstIdentToKotlin(c.ident.toString()) == constKt &&
+                                    imp.generics.params.toList().filterIsInstance<GenericParam.TypeParam>().any { tp ->
+                                        synNodeMentionsRawIdent(tp.ident.cleanIdent()) { v ->
+                                            v.visitType(c.ty)
+                                            v.visitExpr(c.expr)
+                                        }
+                                    }
+                            }
+                    }
+                if (hasGenericCompanionConst) {
+                    val explicitArgs =
+                        (firstSeg.arguments as? PathArguments.AngleBracketed)
+                            ?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.map { emitter.renderType(it.type, selfTypeName).trim() }
+                            .orEmpty()
+                    val typeArgsSuffix = if (explicitArgs.isNotEmpty()) "<${explicitArgs.joinToString(", ")}>" else ""
+                    return "$ownerKt.$constKt$typeArgsSuffix()"
                 }
             }
         }

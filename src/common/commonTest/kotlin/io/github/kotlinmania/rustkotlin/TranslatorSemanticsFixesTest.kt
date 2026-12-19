@@ -2481,4 +2481,80 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "Box.fromRaw<Shared>(p, Shared.TYPE_LAYOUT)")
         assertContains(kt, "(md).deref().deref().cap")
     }
+
+    @Test
+    fun bytesWave4GenericConstPointerIdBoxFromRawAndBlanketCmpSkip() {
+        val rust =
+            """
+            use alloc::boxed::Box;
+            use alloc::vec::Vec;
+            use core::mem::ManuallyDrop;
+            use core::ops::{Bound, RangeBounds};
+            use core::ptr;
+
+            pub struct Vtable { pub id: usize }
+            static STATIC_VT: Vtable = Vtable { id: 1 };
+
+            pub struct Holder { pub vt: &'static Vtable }
+            impl Holder {
+                pub fn is_static(&self) -> bool {
+                    self.vt as *const Vtable == &STATIC_VT
+                }
+            }
+
+            pub struct Owned<T> { pub owner: T }
+            impl<T> Owned<T> {
+                const VTABLE: Vtable = Vtable { id: core::mem::size_of::<T>() };
+            }
+            pub fn owned_vt<T>() -> &'static Vtable {
+                &Owned::<T>::VTABLE
+            }
+
+            pub struct Shared { pub cap: usize }
+            pub fn box_from_raw_into_vec(shared: *mut Shared) -> Vec<u8> {
+                let b = unsafe { Box::from_raw(shared) };
+                let _md = ManuallyDrop::new(b);
+                Vec::new()
+            }
+
+            pub fn null_u8_add(n: usize) -> *const u8 {
+                ptr::null::<u8>().wrapping_add(n)
+            }
+
+            pub fn null_mut_u8_add(n: usize) -> *mut u8 {
+                ptr::null_mut::<u8>().wrapping_add(n)
+            }
+
+            pub fn range_start_inc(r: impl RangeBounds<usize>) -> usize {
+                match r.start_bound() {
+                    Bound::Excluded(n) => n.checked_add(1).unwrap(),
+                    _ => 0,
+                }
+            }
+
+            pub struct Foo;
+            impl PartialEq<[u8]> for Foo {
+                fn eq(&self, _other: &[u8]) -> bool { true }
+            }
+            impl<'a, T: ?Sized> PartialEq<&'a T> for Foo where Foo: PartialEq<T> {
+                fn eq(&self, other: &&'a T) -> bool { *self == **other }
+            }
+            impl<'a, T: ?Sized> PartialOrd<&'a T> for Foo where Foo: PartialOrd<T> {
+                fn partial_cmp(&self, other: &&'a T) -> Option<core::cmp::Ordering> {
+                    self.partial_cmp(&**other)
+                }
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rust).text
+        assertContains(kt, "this.vt === STATIC_VT")
+        assertContains(kt, "public fun <T> VTABLE(): Vtable")
+        assertContains(kt, "Owned.VTABLE<T>()")
+        assertContains(kt, "Box.fromRaw<Shared>(shared, Shared.TYPE_LAYOUT)")
+        assertFalse("Box.fromRaw<Shared>(shared, Shared.TYPE_LAYOUT).deref()" in kt, kt)
+        assertContains(kt, "ConstPtr(0L).wrappingAdd(n, PrimitiveLayouts.U8)")
+        assertContains(kt, "MutPtr(0L).wrappingAdd(n, PrimitiveLayouts.U8)")
+        assertContains(kt, "checkedAdd(1u.toUsize())")
+        assertFalse("partialCmpPartialOrd" in kt, kt)
+        assertContains(kt, "eq(other: List<UByte>)")
+    }
 }

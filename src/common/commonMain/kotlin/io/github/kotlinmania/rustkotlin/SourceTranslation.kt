@@ -2006,6 +2006,9 @@ private class BlanketImplAndOwnerMatcher(
         }
         val implTraitPath = impl.traitPath?.path
         val implTraitKt = implTraitPath?.lastKotlinTypeName()
+        if (implTraitKt == "From" && unwrapSynType(impl.selfType) is SynType.Reference) {
+            return null
+        }
         val isDeclaredTraitInterface =
             implTraitPath != null &&
                 implTraitKt != null &&

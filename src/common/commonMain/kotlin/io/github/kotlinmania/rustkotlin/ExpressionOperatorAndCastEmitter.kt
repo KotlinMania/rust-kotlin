@@ -412,6 +412,34 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             else -> null
         }
     if (pointerComparison != null && (leftPointer != null || rightPointer != null)) {
+        val eqOrNe = pointerComparison == "==" || pointerComparison == "!="
+        val unwrappedL = unwrapParenOrGroupExpr(expr.left)
+        val unwrappedR = unwrapParenOrGroupExpr(expr.right)
+        val leftCastSrc = (unwrappedL as? Expr.Cast)?.takeIf { unwrapSynType(it.ty) is SynType.Ptr }?.expr
+        val rightCastSrc = (unwrappedR as? Expr.Cast)?.takeIf { unwrapSynType(it.ty) is SynType.Ptr }?.expr
+        val leftRefTarget = (unwrappedL as? Expr.Reference)?.expr
+        val rightRefTarget = (unwrappedR as? Expr.Reference)?.expr
+        val objL = leftCastSrc ?: leftRefTarget
+        val objR = rightCastSrc ?: rightRefTarget
+        if (eqOrNe && objL != null && objR != null) {
+            val tyL = inferExprRenderedType(objL, selfTypeName)?.removeSuffix("?")?.trim()
+            val tyR = inferExprRenderedType(objR, selfTypeName)?.removeSuffix("?")?.trim()
+            val headL = tyL?.headKotlinTypePath()?.simpleKotlinTypeName()
+            val headR = tyR?.headKotlinTypePath()?.simpleKotlinTypeName()
+            val isNonPtrRefClass =
+                !headL.isNullOrEmpty() &&
+                    headL == headR &&
+                    rawPointerPointeeType(tyL) == null &&
+                    headL !in setOf("NonNull", "Ref", "MutRef", "AddressableLocal") &&
+                    headL !in KOTLIN_JVM_VALUE_TYPES &&
+                    headL !in setOf("Unit", "Usize", "Isize")
+            if (isNonPtrRefClass) {
+                val renderedL = renderExpr(objL, indent, selfTypeName)
+                val renderedR = renderExpr(objR, indent, selfTypeName)
+                val idOp = if (pointerComparison == "==") "===" else "!=="
+                return "($renderedL $idOp $renderedR)"
+            }
+        }
         val left = renderExpr(expr.left, indent, selfTypeName)
         val right = renderExpr(expr.right, indent, selfTypeName)
         val leftAddr = if (leftInferred?.trim()?.endsWith("?") == true) "(($left)?.rawAddress ?: 0L)" else "($left).rawAddress"
