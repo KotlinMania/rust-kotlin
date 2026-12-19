@@ -85,14 +85,14 @@ class TestConditionsTest {
     @Test
     fun aTestExpectsWhatTheCratesUsizeGives() {
         val tests = widths("common/commonTest:DemoInlineTests.kt").replace(Regex("\\s+"), " ")
-        assertContains(tests, "if (Usize.BITS == 64u) { check((ubyteArrayOf((len shr 40).toUByte(), 0u.toUByte())).contentEquals(expected)) }")
+        assertContains(tests, "if (Usize.BITS == 64u) { check(RustArray.of(PrimitiveLayouts.U8, (len shr 40).toUByte(), 0u.toUByte()) == expected) }")
         assertFalse("val unused = expected" in tests)
         assertContains(tests, "if (Usize.BITS == 64u) { check(r == null) } else {")
     }
 
     @Test
     fun aTestOfTheMachinesWordKeepsItsWidth() {
-        assertContains(widths("common/commonTest:DemoInlineTests.kt"), "val words = ulongArrayOf(0x89900aabbccddeefuL)")
+        assertContains(widths("common/commonTest:DemoInlineTests.kt"), "val words = RustArray.of(PrimitiveLayouts.U64, 0x89900aabbccddeefuL)")
         assertContains(widths("common/commonMain:DemoFunctions.kt"), "if (Usize.BITS == 64u) {")
     }
 

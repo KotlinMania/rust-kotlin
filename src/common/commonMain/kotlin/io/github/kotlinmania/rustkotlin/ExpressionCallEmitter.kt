@@ -5977,6 +5977,17 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
         val base = ctx.calleeBase
         val owner = base.substringBefore('.')
         val method = base.substringAfter('.', "")
+        if (!emitter.headerContext.rawAbiMode &&
+            owner in setOf("IoSlice", "IoSliceMut") &&
+            method == "new" &&
+            ctx.nonUnitArgs.size == 1 &&
+            owner !in emitter.inspector.declaredTypeNames
+        ) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.io.ioslice.$owner")
+            val factory = if (owner == "IoSlice") "fromSliceRef" else "fromSliceMut"
+            return "$owner.$factory(${ctx.renderArg(0)})"
+        }
         if (owner !in setOf("Vec", "RawVec", "VecDeque") || owner in emitter.inspector.declaredTypeNames) return null
         if (method !in setOf("new", "withCapacity", "tryWithCapacity", "from", "default", "fromRawParts")) return null
         val customYamlOverride =
@@ -6070,9 +6081,18 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
                 "Vec.$method<$elemTy>($capArg$optTrailingLayout)"
             }
             owner == "Vec" && method == "from" && ctx.nonUnitArgs.size == 1 -> {
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
                 val rawArg = ctx.renderArg(0)
                 val argTy = emitter.comparedType(ctx.nonUnitArgs[0], rawArg, ctx.selfTypeName)
+                if (!emitter.headerContext.rawAbiMode &&
+                    (rawArg.trim().startsWith("Vec.from(") || argTy?.asKotlinRenderedType()?.simpleName == "Vec")
+                ) {
+                    return rawArg
+                }
+                if (!emitter.headerContext.rawAbiMode && argTy != null) {
+                    val vecTarget = if (elemTy.isNotEmpty() && elemTy != "*") "Vec<$elemTy>" else "Vec<UByte>"
+                    emitter.tryResolveStandaloneFromIntoCall(argTy, vecTarget, rawArg)?.let { return it }
+                }
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
                 val coercedArg =
                     if (argTy != null && argTy in PRIMITIVE_ARRAY_TYPES && !rawArg.endsWith(".asList()")) {
                         "${emitter.atomicRecvExpr(ctx.nonUnitArgs[0], rawArg)}.asList()"
@@ -6310,6 +6330,13 @@ private object ZeroedAndPaddingCallRule : CalleeDispatchRule() {
                 val target = emitter.currentExpectedParseTargetType?.trim()?.removeSuffix("?")
                 when {
                     target in PRIMITIVE_ARRAY_TYPES -> "$target(0)"
+                    target?.startsWith("RustArray<") == true && target.endsWith(">") -> {
+                        val elemTy = target.removePrefix("RustArray<").removeSuffix(">").trim()
+                        val layoutExpr = emitter.resolveRustArrayElementLayoutExpr(null, elemTy, ctx.selfTypeName)
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.array.RustArray")
+                        "RustArray.zeroed(0, $layoutExpr)"
+                    }
                     target?.startsWith("MutableList<") == true -> "mutableListOf()"
                     target?.startsWith("List<") == true -> "emptyList()"
                     else -> emitter.renderIntLiteral("0", "")
@@ -6838,8 +6865,11 @@ private fun KotlinJ2KEmitter.renderArrayFromFunction(call: Expr.Call, indent: St
     if (path.takeLast(2) != listOf("array", "from_fn") || element == null || headerContext.rawAbiMode) return null
     val type = expressionTypes?.typeOf(call) as? SynType.Array ?: return null
     val length = normalizeArrayLengthToIntExpr(renderTypedNumericInitializer(type.len, NumericKind.I32, indent, selfTypeName), type.len, selfTypeName)
-    val constructor = renderType(type, selfTypeName).substringBefore('<')
-    return "$constructor($length) ${countedFromInt(renderExpr(element, indent, selfTypeName))}"
+    val elemRendered = renderType(type.elem, selfTypeName).trim()
+    val layoutExpr = resolveRustArrayElementLayoutExpr(type.elem, elemRendered, selfTypeName)
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+    return "RustArray.allocate($length, $layoutExpr) ${countedFromInt(renderExpr(element, indent, selfTypeName))}"
 }
 
 internal fun KotlinJ2KEmitter.renderExprCall(expr: Expr.Call, indent: String, selfTypeName: String?): String {
@@ -6999,7 +7029,7 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
     val (primRaw, _, isBigEndian) = resolvePrimitiveFromBytesSpec(expr) ?: return null
     val savedParseTarget = currentExpectedParseTargetType
     fun renderUByteArrayArg(target: Expr): String {
-        currentExpectedParseTargetType = "UByteArray"
+        currentExpectedParseTargetType = if (headerContext.rawAbiMode) "UByteArray" else "SliceRef<UByte>"
         return try {
             renderExpr(target, indent, selfTypeName)
         } finally {

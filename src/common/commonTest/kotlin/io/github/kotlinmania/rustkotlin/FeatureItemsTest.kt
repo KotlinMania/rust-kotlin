@@ -78,7 +78,7 @@ class FeatureItemsTest {
 
     @Test
     fun aFunctionBehindAFeatureIsInTheFeature() {
-        assertContains(file("features/alloc/allocMain:limb/LimbAlloc.kt"), "public fun <R> fold(limbs: List<Limb>, init: (Window) -> R, fold: (R, Window) -> R): R {")
+        assertContains(file("features/alloc/allocMain:limb/LimbAlloc.kt"), "public fun <R> fold(limbs: SliceRef<Limb>, init: (Window) -> R, fold: (R, Window) -> R): R {")
         assertContains(file("features/alloc/allocMain:error/ErrorFunctionsAlloc.kt"), "public fun <T> erased(arg0: T): KeyRejected = KeyRejected.tooSmall()")
         assertFalse("fun <R> fold(" in file("common/commonMain:limb/Limb.kt"))
     }
@@ -86,8 +86,8 @@ class FeatureItemsTest {
     @Test
     fun whatIsAlsoCompiledWithoutTheFeatureStaysInCommonCode() {
         val limb = file("common/commonMain:limb/Limb.kt")
-        assertContains(limb, "public fun rejectEven(a: List<Limb>): Result<Unit, Unit> =")
-        assertContains(limb, "public fun reduce(a: MutableList<Limb>) {")
+        assertContains(limb, "public fun rejectEven(a: SliceRef<Limb>): Result<Unit, Unit> =")
+        assertContains(limb, "public fun reduce(a: SliceMut<Limb>) {")
     }
 
     @Test
@@ -96,7 +96,7 @@ class FeatureItemsTest {
         for (name in listOf("bits.halfRoundedUp", "bits.trySub1", "error.tooSmall", "error.erased", "limb.fold", "limb.rejectEven", "n0.LIMBS_USED")) {
             assertContains(big, "import io.github.kotlinmania.demo.$name\n")
         }
-        assertContains(big, "public fun boxed(limbs: List<Limb>): List<Limb> = limbs.toList()")
+        assertContains(big, "public fun boxed(limbs: SliceRef<Limb>): SliceRef<Limb> = limbs.into()")
     }
 
     private companion object {

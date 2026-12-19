@@ -1467,16 +1467,26 @@ private class CrateAbiSessionScanner(
         val direct =
             if (fieldType.size == 1 && fieldType.groupAt(0, Delimiter.Bracket) != null) {
                 // The element may be an alias of a primitive, as ring's `[Limb; 2]` is.
-                fieldType.mapFieldTypeQuick(rawAbiMode, numericKinds = numericKinds, subpkg = subpkg)
+                fieldType.mapFieldTypeQuick(rawAbiMode = true, numericKinds = numericKinds, subpkg = subpkg)
             } else {
                 null
             }
         val throughAlias =
             fieldType.simplePathLeafIdent()?.let { leaf ->
                 val aliasKt = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
-                (aliasDefaults["$subpkg.$aliasKt"] ?: aliasDefaults[aliasKt])?.substringBefore('(')
+                val rawDef = aliasDefaults["$subpkg.$aliasKt"] ?: aliasDefaults[aliasKt]
+                when {
+                    rawDef == null -> null
+                    rawDef.startsWith("RustArray.zeroed(") ->
+                        rawDef
+                            .substringAfter("PrimitiveLayouts.", "")
+                            .substringBefore(")")
+                            .takeIf { it.isNotEmpty() }
+                            ?.let { "RUST_ARRAY:$it" }
+                    else -> rawDef.substringBefore('(')
+                }
             }
-        return (direct ?: throughAlias)?.takeIf { it in PRIMITIVE_ARRAY_TYPES }
+        return (direct ?: throughAlias)?.takeIf { it in PRIMITIVE_ARRAY_TYPES || it.startsWith("RUST_ARRAY:") }
     }
 
     private fun resolveTransparentNewtypes(): Map<String, String> {
@@ -5091,8 +5101,14 @@ private fun renderScannerConstOrStaticTypeQuick(
 ): String? =
     when (val u = unwrapSynType(ty)) {
         is SynType.Reference -> renderScannerConstOrStaticTypeQuick(u.elem, rawAbiMode)
-        is SynType.Slice -> renderScannerConstOrStaticTypeQuick(u.elem, rawAbiMode)?.let { "List<$it>" }
+        is SynType.Slice ->
+            renderScannerConstOrStaticTypeQuick(u.elem, rawAbiMode)?.let {
+                if (rawAbiMode) "List<$it>" else "SliceRef<$it>"
+            }
         is SynType.Array -> {
+            if (!rawAbiMode) {
+                return renderScannerConstOrStaticTypeQuick(u.elem, rawAbiMode)?.let { "RustArray<$it>" }
+            }
             val elemRaw = (unwrapSynType(u.elem) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
             when (elemRaw) {
                 "u8" -> "UByteArray"

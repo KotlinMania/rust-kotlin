@@ -590,8 +590,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "return this.value.fieldStorage")
         assertContains(kt, "val cFCreateFn = makeFn")
         assertContains(kt, "cFCreateFn(7)")
-        assertContains(kt, "CStr.fromBytesWithNul(\"abc\\u0000\".encodeToByteArray().map { it.toUByte() })")
-        assertContains(kt, "acceptBytes(\"hello\\u0000\".encodeToByteArray().map { it.toUByte() })")
+        assertContains(kt, "CStr.fromBytesWithNul(SliceRef.staticBytes(\"abc\\u0000\"))")
+        assertContains(kt, "acceptBytes(SliceRef.staticBytes(\"hello\\u0000\"))")
 
         val splitSources =
             mapOf(
@@ -702,7 +702,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "return@loopBlock0 true")
         assertContains(kt, "val items = Vec.new<Int>(PrimitiveLayouts.I32)")
         assertContains(kt, "UByte.tryFrom(valU64)")
-        assertContains(kt, "acceptBytes(part.asList())")
+        assertContains(kt, "acceptBytes(part)")
 
         val splitSources =
             mapOf(
@@ -805,8 +805,8 @@ class Round2AndWitnessLoweringTest {
             )
         val extKt = translateRustSourceToKotlin(recognizeRust(extRust), extHeader)
         assertContains(extKt, "version == 0u")
-        assertContains(extKt, "CStr.fromBytesUntilNul(part.asList())")
-        assertContains(extKt, "CStr.fromBytesUntilNul(List(4) { 0u.toUByte() })")
+        assertContains(extKt, "CStr.fromBytesUntilNul(part)")
+        assertContains(extKt, "CStr.fromBytesUntilNul(RustArray.zeroed(4, PrimitiveLayouts.U8))")
     }
 
     @Test
@@ -923,7 +923,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(runtimeKt, "getOffset(0u.toUsize())")
         assertContains(runtimeKt, "getOffset(sz)")
         assertContains(runtimeKt, "")
-        assertContains(runtimeKt, "fromBytes(part.asList())")
+        assertContains(runtimeKt, "fromBytes(part)")
         assertContains(runtimeKt, "VerificationError.from(tryResult.errValue())")
     }
 
@@ -1386,7 +1386,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Retained.fromRaw<Item>(p)")
         assertContains(kt, "cb(ptr, len) != 0u.toUByte()")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.asPtr")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asPtr")
+        assertContains(kt, "return Pair(a.encodeToByteArray().asPtr(), s.asPtr())")
     }
 
     @Test
@@ -1558,7 +1558,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "h.isKind()")
         assertFalse("h.deref().isKind()" in kt, "Trait method on Holder should not insert .deref():\n$kt")
         assertContains(kt, "fnPtr(a, (b).asConstPtr()) != 0u.toUByte()")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.asPtr")
+        assertContains(kt, "return (SliceRef.staticBytes(\"kCFAllocatorNull\\u0000\")).asPtr()")
         assertContains(kt, "?.deref()?.let")
     }
 
@@ -2194,9 +2194,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "172u.toUByte()")
         assertContains(kt, "16u.toUByte()..31u.toUByte()")
         assertContains(kt, "0xEDu.toUByte()")
-        assertContains(kt, "arr.asList()")
-        assertFalse(".asSlice()" in kt, kt)
-        assertFalse(".asMutSlice()" in kt, kt)
+        assertContains(kt, "arr.asSlice()")
+        assertContains(kt, "arr.asMutSlice()")
     }
 
     @Test
@@ -2362,7 +2361,7 @@ class Round2AndWitnessLoweringTest {
                     packageName = "io.github.kotlinmania.crate.escape",
                 ),
             )
-        assertContains(repeatKt, "MutableList<AsciiChar>(4) { AsciiChar.Null }")
+        assertContains(repeatKt, "RustArray.allocate(4, NativeHandleTypeLayout<AsciiChar>()) { AsciiChar.Null }")
     }
 
     @Test
@@ -2458,7 +2457,7 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(tupleKt, "tuple[0] as T")
-        assertContains(tupleKt, "listOf(")
+        assertContains(tupleKt, "RustArray.of(")
         assertFalse("floatArrayOf(" in tupleKt, tupleKt)
     }
 
@@ -2607,10 +2606,10 @@ class Round2AndWitnessLoweringTest {
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                 ),
             )
-        assertContains(sliceIfLetAndEscapeKt, ".size == 8")
-        assertContains(sliceIfLetAndEscapeKt, "ubyteArrayOf((rawBits shr 8).toUByte(), rawBits.toUByte())")
+        assertContains(sliceIfLetAndEscapeKt, ".len.toInt() == 8")
+        assertContains(sliceIfLetAndEscapeKt, "RustArray.of(PrimitiveLayouts.U8, (rawBits shr 8).toUByte(), rawBits.toUByte())")
         assertFalse("ab.toBeBytes()" in sliceIfLetAndEscapeKt, sliceIfLetAndEscapeKt)
-        assertContains(sliceIfLetAndEscapeKt, "this.data[0]")
+        assertContains(sliceIfLetAndEscapeKt, "this.data.getUnchecked(0u.toUsize())")
         assertContains(sliceIfLetAndEscapeKt, "public val EscapeIterInner.Companion.LITERAL_ESCAPE_START: UByte")
 
         val sipWitnessRs =
@@ -2693,8 +2692,8 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(derefForLoopKt, "import io.github.kotlinmania.rustlang.core.mem.take")
         assertFalse("io.util.take" in derefForLoopKt, derefForLoopKt)
-        assertContains(derefForLoopKt, "buf.deref().size")
-        assertContains(derefForLoopKt, "consumeBytes(buf.deref())")
+        assertContains(derefForLoopKt, "buf.len()")
+        assertContains(derefForLoopKt, "consumeBytes(buf.asSliceRef())")
 
         val tupleVarRs =
             """
@@ -2750,7 +2749,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(rangeAndUnionKt, "import io.github.kotlinmania.rustlang.core.ops.range.Range")
         assertContains(rangeAndUnionKt, "Range(start = 0u.toUByte(), end = 2u.toUByte())")
         assertContains(rangeAndUnionKt, "Range(start = 0u.toUByte(), end = 0u.toUByte())")
-        assertContains(rangeAndUnionKt, "(e.data.escapeSeq!!)[0]")
+        assertContains(rangeAndUnionKt, "(e.data.escapeSeq!!).getUnchecked(0u.toUsize())")
 
         val charHelpersRs =
             """
@@ -2892,7 +2891,7 @@ class Round2AndWitnessLoweringTest {
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                 ),
             )
-        assertContains(memTakeKt, "return ((bufs).read()).also { (bufs).write(mutableListOf()) }")
+        assertContains(memTakeKt, "return mem.take(bufs)")
         assertContains(memTakeKt, "take(x, defaultTFn)")
     }
 
@@ -3089,7 +3088,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, ".find({ x -> x > 0 })")
         assertContains(kt, "s.indexOfFirst({ c: Char -> c == 'a' }).takeIf { it >= 0 }")
         assertContains(kt, "{ _, b -> b }")
-        assertContains(kt, "MutableList<UByte>")
+        assertContains(kt, "SliceMut<UByte>")
         assertContains(kt, "NonNull.newUnchecked(p)")
         assertContains(kt, "AtomicPtr.new(f)")
     }
@@ -3189,8 +3188,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "NonZero.newUnchecked<NonZeroU8Inner, UByte>(UByte.MAX_VALUE)")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.writeFmt")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.fmt")
-        assertContains(kt, "public fun makeBuf(): MutableList<MaybeUninit<UByte>>")
-        assertContains(kt, "MutableList(8) { MaybeUninit.uninit(PrimitiveLayouts.U8) }")
+        assertContains(kt, "public fun makeBuf(): RustArray<MaybeUninit<UByte>>")
+        assertContains(kt, "RustArray.allocate(8, MaybeUninit.typeLayout<UByte>(PrimitiveLayouts.U8)) { MaybeUninit.uninit(PrimitiveLayouts.U8) }")
     }
 
     @Test
@@ -3468,7 +3467,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.get")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asAscii")
         assertContains(kt, "is ErrorData.Custom")
-        assertContains(kt, "this.write(bufs[0].deref())")
+        assertContains(kt, "this.write(bufs[0u.toUsize()].asSliceRef())")
         assertContains(kt, "v4?.let({ IpAddr.V4(it) })")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedMul as coreNumCheckedMul")
         assertContains(kt, "this.coreNumCheckedMul(other)")
@@ -3542,16 +3541,16 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.cmp")
-        assertContains(kt, "public fun Cursor<List<UByte>>.splitLen()")
-        assertContains(kt, "takeMutSlice(buf.chunksExactMut((buf.size + 1).toUsize()).intoRemainder())")
+        assertContains(kt, "public fun Cursor<SliceRef<UByte>>.splitLen()")
+        assertContains(kt, "takeMutSlice(buf)")
         assertContains(kt, "bytes.asAscii()!!")
         assertFalse(kt.contains(".asAscii().unwrap()"))
-        assertContains(kt, "UShortArray(8)")
+        assertContains(kt, "RustArray.zeroed(4, PrimitiveLayouts.U16)")
         assertContains(kt, "var current = Span(0u.toUsize(), 0u.toUsize())")
         assertFalse(kt.contains("Span.default()"))
         assertContains(kt, "segs[1] < 0x200u.toUShort()")
         assertContains(kt, "if (segment == 0u.toUShort())")
-        assertContains(kt, "for (at in groups.indices)")
+        assertContains(kt, "for (at in 0u.toUsize() until groups.len)")
         assertContains(kt, "groups[at] =")
     }
 
@@ -3651,8 +3650,8 @@ class Round2AndWitnessLoweringTest {
                         mapOf("Hasher.finish" to listOf("hash.sip")),
                 ),
             )
-        assertContains(kt, "sliceWrite(arr.chunksExactMut((arr.size + 1).toUsize()).intoRemainder())")
-        assertContains(kt, "listOf<UByte>()")
+        assertContains(kt, "sliceWrite(arr.asMutSlice())")
+        assertContains(kt, "SliceRef.empty(PrimitiveLayouts.U8)")
         assertContains(kt, "b.deref()")
         assertContains(kt, "kmCompareValues(startBound0.value, item)")
         assertContains(kt, "io.github.kotlinmania.rustlang.core.hash.backslash(c)")
@@ -4187,8 +4186,8 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(kt, "io.github.kotlinmania.rustlang.core.io.error.Error.from(ErrorKind.InvalidInput)")
         assertContains(kt, "ErrorKind.fromPrim(kindBits) ?: unreachableUnchecked()")
-        assertContains(kt, "sliceAsMaybeUninitMut(slice)")
-        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len, NativeHandleTypeLayout<MaybeUninit<T>>())")
+        assertContains(kt, "BorrowedBuf(buf = rustDerefPtr<SliceRef<MaybeUninit<T>>>")
+        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len, MaybeUninit.typeLayout(NativeHandleTypeLayout<T>()))")
         assertContains(kt, "addrOf(rustDerefPtr<BorrowedBuf<T>>(borrowedBuf).buf)")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).filled")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).init = init")
@@ -4197,12 +4196,12 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "tryFromTFn(result).ok()")
         assertContains(kt, "checkedAddTFn(zeroTVal, first)")
         assertContains(kt, "checkedMulTFn(result, 10u)")
-        assertContains(kt, "MutableList(4) { 0u.toUByte() }")
+        assertContains(kt, "RustArray.zeroed(4, PrimitiveLayouts.U8)")
         assertContains(kt, "UByte.tryFrom(wArg0)")
         assertContains(kt, "Ipv4Addr.from(groups.toUByteArray())")
-        assertContains(kt, "UShortArray(7) { 0u.toUShort() }")
+        assertContains(kt, "RustArray.zeroed(7, PrimitiveLayouts.U16)")
         assertContains(kt, "UShort.tryFrom(wArg0)")
-        assertContains(kt, "Ipv6Addr.from(head)")
+        assertContains(kt, "Ipv6Addr.from(head.toUShortArray())")
         assertContains(kt, "UShort.ZERO")
     }
 
@@ -4389,7 +4388,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public inline fun <reified T : TryAsDynCompatible> traitInfoOf(")
         assertContains(kt, "public inline fun <reified T> of(): TypeId")
         assertContains(kt, "return typeId<T>()")
-        assertContains(kt, "UByteArray(16) { 0u.toUByte() }")
+        assertContains(kt, "RustArray.zeroed(16, PrimitiveLayouts.U8)")
         assertContains(kt, "this.data.mapIndexed")
         assertContains(kt, "is TypeKind.DynTrait -> true")
         assertContains(kt, "TraitImpl(vtable = vtable)")
@@ -4397,7 +4396,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "rustDerefPtr<U>(pointer)")
         assertContains(kt, "state = 31 * state + (this.bytes).hashCode()")
         assertContains(kt, "matchVal.first != null && matchVal.second != null && matchVal.first!! >= 0xA0u.toUByte()")
-        assertContains(kt, "UShortArray(2) { 0u.toUShort() }")
+        assertContains(kt, "RustArray.zeroed(2, PrimitiveLayouts.U16)")
         assertTrue("<dyn Any>" !in kt && "Any.downcastUncheckedRef<T>(this)" !in kt)
     }
 
@@ -4795,7 +4794,7 @@ class Round2AndWitnessLoweringTest {
         assertFalse(kt.contains("cfContinueValueVal"), "ControlFlow::Continue(()) must not emit unused cfContinueValueVal:\n$kt")
         assertFalse(kt.contains("val k = v"), "Guard-only binding must not emit unused val k = v:\n$kt")
         assertFalse(kt.contains("val matchVal = "), "Simple type-check match must not emit unused val matchVal:\n$kt")
-        assertContains(kt, "val groups = UByteArray(4)", message = "Array local with only element writes must emit val:\n$kt")
+        assertContains(kt, "groups = RustArray.zeroed(4, PrimitiveLayouts.U8)")
         assertFalse(kt.contains("import kotlin.experimental.and"), "UInt & with C-enum toByte must not import experimental.and:\n$kt")
         assertFalse(kt.contains("import kotlin.experimental.or"), "UInt | with C-enum toByte must not import experimental.or:\n$kt")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.ptr.writeBytes"), "StructLayout writeBytes must not import core.ptr.writeBytes:\n$kt")

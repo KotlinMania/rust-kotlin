@@ -71,11 +71,11 @@ class UsizeArithmeticTest {
     fun whatKotlinCountsIsConverted() {
         for (part in listOf(
             "1u shl bit.toInt()",
-            ".take(n.toCount())",
-            ".take(Usize.MAX_VALUE.toCount())",
-            "(0u.toUsize() until list.size.toUsize()).reversed()",
+            ".take(n)",
+            ".take(Usize.MAX_VALUE)",
+            "(0u.toUsize() until list.len()).reversed()",
             "list[at] + list[at + 1u]",
-            ".alloc(PrimitiveLayouts.USIZE, list.size.toUsize())",
+            "stackFrame.alloc(PrimitiveLayouts.USIZE, list.len())",
         )) {
             assertContains(sizes, part)
         }
@@ -89,7 +89,7 @@ class UsizeArithmeticTest {
             "in 0..9 -> true",
             "n.clamp(1u.toUsize(), high)",
             "n.pow(3u)",
-            "public fun nothing(): List<Usize?>",
+            "public fun nothing(): RustArray<Usize?>",
             "listOf(1u.toUByte(), (-2).toShort(), n, true)",
             "(n.toULong().toString(16)) + \" \" + (\"0b\" + n.toULong().toString(2).padStart(4, '0'))",
         )) {

@@ -72,7 +72,7 @@ class CargoTestOfLibraryTest {
     @Test
     fun whatTheLibraryDeclaresIsKnown() {
         assertContains(test, "import io.github.kotlinmania.demo.seal.Key\n")
-        assertEquals(3, Regex.fromLiteral("val tag = UByteArray(TAG_LEN.toIndex()) { 0u.toUByte() }").findAll(test).count(), test)
+        assertEquals(3, Regex.fromLiteral("val tag = RustArray.zeroed(TAG_LEN.toIndex(), PrimitiveLayouts.U8)").findAll(test).count(), test)
         assertFalse("crate." in test, test)
     }
 
@@ -93,7 +93,7 @@ class CargoTestOfLibraryTest {
                 "src/lib.rs" to "pub const BYTES: [u8; 2] = [1, 2];",
                 "tests/reads.rs" to READS,
             )("commonTest:tests/reads/ReadsTests.kt")
-        assertContains(text, "listOf(Pair(1u.toUByte(), 2u.toUsize()), Pair(2u.toUByte(), 3u.toUsize()))")
+        assertContains(text, "RustArray.of(NativeHandleTypeLayout<Pair<UByte, Usize>>(), Pair(1u.toUByte(), 2u.toUsize()), Pair(2u.toUByte(), 3u.toUsize()))")
     }
 
     @Test

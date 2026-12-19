@@ -505,6 +505,8 @@ internal abstract class MatchPatternTraversal(
     protected inline fun visitSlicePattern(
         pat: Pat.Slice,
         subjectText: String,
+        isNativeSlice: Boolean = false,
+        isNativeMutSlice: Boolean = false,
         onFixedLength: (Int) -> Unit = {},
         onRestMinLength: (Int) -> Unit = {},
         onRestIdent: (Pat.Ident, String) -> Unit = { _, _ -> },
@@ -529,6 +531,18 @@ internal abstract class MatchPatternTraversal(
             val restAccess =
                 when {
                     restIdx == 0 && suffix.isEmpty() -> subjectText
+                    isNativeSlice -> {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.toUsize")
+                        val sliceFn = if (isNativeMutSlice) "sliceMut" else "slice"
+                        if (suffix.isEmpty()) {
+                            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.range.RangeFrom")
+                            "$subjectText.$sliceFn(RangeFrom(${restIdx}u.toUsize()))"
+                        } else {
+                            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.range.Range")
+                            "$subjectText.$sliceFn(Range(${restIdx}u.toUsize(), $subjectText.len - ${suffix.size}u))"
+                        }
+                    }
                     suffix.isEmpty() -> "$subjectText.subList($restIdx, $subjectText.size)"
                     else -> "$subjectText.subList($restIdx, $subjectText.size - ${suffix.size})"
                 }
@@ -536,7 +550,13 @@ internal abstract class MatchPatternTraversal(
         }
         for ((offset, sub) in suffix.withIndex()) {
             val tailOffset = suffix.size - offset
-            onElem(sub, "$subjectText[$subjectText.size - $tailOffset]")
+            val tailAccess =
+                if (isNativeSlice) {
+                    "$subjectText[$subjectText.len - ${tailOffset}u]"
+                } else {
+                    "$subjectText[$subjectText.size - $tailOffset]"
+                }
+            onElem(sub, tailAccess)
         }
     }
 
@@ -908,8 +928,19 @@ internal class PatternBooleanConditionEmitter(
                 emitter.combineAndConditions(parts)
             }
             is Pat.Slice -> {
+                val sliceTy = emitter.resolveScrutineeRenderedType(subjectExpr, selfTypeName, fallbackToSelf = false)
+                val sliceSimple =
+                    sliceTy
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.asKotlinRenderedType()
+                        ?.simpleName
+                val isNativeSlice =
+                    !emitter.headerContext.rawAbiMode && sliceSimple in setOf("SliceRef", "SliceMut", "RustArray")
+                val isNativeMutSlice = isNativeSlice && sliceSimple in setOf("SliceMut", "RustArray")
+                val lenProp = if (isNativeSlice) "$subjectExpr.len.toInt()" else "$subjectExpr.size"
                 val elemKind =
-                    emitter.currentTypedLocals[subjectExpr]
+                    (sliceTy ?: emitter.currentTypedLocals[subjectExpr])
                         ?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
                         ?.let(emitter::resolveNumericKind)
                 val savedKind = emitter.currentExpectedNumericKind
@@ -919,11 +950,13 @@ internal class PatternBooleanConditionEmitter(
                     visitSlicePattern(
                         pat = u,
                         subjectText = subjectExpr,
+                        isNativeSlice = isNativeSlice,
+                        isNativeMutSlice = isNativeMutSlice,
                         onFixedLength = { len ->
-                            parts += if (len == 0) "$subjectExpr.isEmpty()" else "$subjectExpr.size == $len"
+                            parts += if (len == 0) "$subjectExpr.isEmpty()" else "$lenProp == $len"
                         },
                         onRestMinLength = { minLen ->
-                            if (minLen > 0) parts += "$subjectExpr.size >= $minLen"
+                            if (minLen > 0) parts += "$lenProp >= $minLen"
                         },
                         onElem = { sub, access ->
                             parts += render(sub, access, indent, allowSmartCast)
@@ -1161,13 +1194,25 @@ private class PatternGuardAccessCollector(
                 forEachTupleSubpattern(u, subjectText) { sub, elemAccess ->
                     collect(sub, elemAccess, out, allowSmartCast)
                 }
-            is Pat.Slice ->
+            is Pat.Slice -> {
+                val sliceSimple =
+                    subjectType
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.asKotlinRenderedType()
+                        ?.simpleName
+                val isNativeSlice =
+                    !emitter.headerContext.rawAbiMode && sliceSimple in setOf("SliceRef", "SliceMut", "RustArray")
+                val isNativeMutSlice = isNativeSlice && sliceSimple in setOf("SliceMut", "RustArray")
                 visitSlicePattern(
                     pat = u,
                     subjectText = subjectText,
+                    isNativeSlice = isNativeSlice,
+                    isNativeMutSlice = isNativeMutSlice,
                     onRestIdent = { restIdent, access -> collect(restIdent, access, out, allowSmartCast) },
                     onElem = { sub, access -> collect(sub, access, out, allowSmartCast) },
                 )
+            }
             is Pat.Or -> {
                 val cases = u.cases.toList()
                 val caseMaps =
@@ -1381,12 +1426,30 @@ internal class MatchArmBindingExtractor(
                 val sliceTy =
                     knownSubjectType?.takeIf { it.isNotEmpty() }
                         ?: emitter.resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false)
+                val sliceSimple =
+                    sliceTy
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.asKotlinRenderedType()
+                        ?.simpleName
+                val isNativeSlice =
+                    !emitter.headerContext.rawAbiMode && sliceSimple in setOf("SliceRef", "SliceMut", "RustArray")
+                val isNativeMutSlice = isNativeSlice && sliceSimple in setOf("SliceMut", "RustArray")
                 val elemTy = sliceTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
-                val restTy = elemTy?.let { "List<$it>" }
+                val restTy =
+                    elemTy?.let {
+                        when {
+                            isNativeMutSlice -> "SliceMut<$it>"
+                            isNativeSlice -> "SliceRef<$it>"
+                            else -> "List<$it>"
+                        }
+                    }
                 val lines = mutableListOf<String>()
                 visitSlicePattern(
                     pat = u,
                     subjectText = subjectText,
+                    isNativeSlice = isNativeSlice,
+                    isNativeMutSlice = isNativeMutSlice,
                     onRestIdent = { restIdent, access ->
                         lines += extract(restIdent, access, indent, subjectAlreadySmartCast = false, knownSubjectType = restTy)
                     },
@@ -2741,7 +2804,7 @@ internal fun KotlinJ2KEmitter.renderMatchLit(lit: Lit, subjectType: String? = nu
     val savedParseTarget = currentExpectedParseTargetType
     val base =
         try {
-            if (lit is Lit.ByteStr && cleanSubjectType in setOf("List<UByte>", "MutableList<UByte>", "UByteArray")) {
+            if (lit is Lit.ByteStr && cleanSubjectType in setOf("List<UByte>", "MutableList<UByte>", "UByteArray", "SliceRef<UByte>", "SliceMut<UByte>", "RustArray<UByte>")) {
                 currentExpectedParseTargetType = cleanSubjectType
             }
             renderLit(lit)
@@ -2891,7 +2954,18 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                 if (Regex("\\b${Regex.escape(idxVar)}\\b") !in bodyText) {
                     "for ($at in $indices) $bodyText"
                 } else {
-                    val isCounted = !isLibraryVec(inferExprRenderedType(part?.base ?: mutEnumTargetExpr, selfTypeName))
+                    val targetTy = inferExprRenderedType(part?.base ?: mutEnumTargetExpr, selfTypeName)
+                    val isNativeSliceOrVec =
+                        isLibraryVec(targetTy) ||
+                            (
+                                !headerContext.rawAbiMode &&
+                                    targetTy
+                                        ?.removeSuffix("?")
+                                        ?.trim()
+                                        ?.asKotlinRenderedType()
+                                        ?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
+                            )
+                    val isCounted = !isNativeSliceOrVec
                     val count = if (part == null || part.start == "0") at else "$at - ${atomicBound(part.first)}"
                     val number = if (isCounted) "${if (count == at) at else "($count)"}.toUsize()" else count
                     "for ($at in $indices) ${bodyText.replaceFirst("{", "{\n$indent    val $idxVar = $number")}"
@@ -3224,7 +3298,9 @@ private fun isIndexableMutableSeqRenderedType(renderedType: String?): Boolean {
         clean == "I128Array" ||
         clean.startsWith("Array<") ||
         clean.startsWith("MutableList<") ||
-        clean.startsWith("ArrayList<")
+        clean.startsWith("ArrayList<") ||
+        clean.startsWith("SliceMut<") ||
+        clean.startsWith("RustArray<")
 }
 
 private fun KotlinJ2KEmitter.inferJointTupleMatchArmType(
@@ -3708,6 +3784,8 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
             "List",
             "Array",
             "Vec",
+            "SliceMut",
+            "RustArray",
             "ByteArray",
             "ShortArray",
             "IntArray",
@@ -3867,10 +3945,12 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
             " else $elseBlock"
         }
 
+    val isNativeSliceRecv = !headerContext.rawAbiMode && recvHead in setOf("SliceMut", "RustArray")
     val isCounted = headerContext.rawAbiMode || countedByKotlin(normalizedIdx) != null || !isPointerSized(idxExpr, selfTypeName)
     val boundsCheck =
         when {
             isVecRecv -> if (headerContext.rawAbiMode) "$idxSlot in 0 until $recvAtom.len()" else "$idxSlot < $recvAtom.len()"
+            isNativeSliceRecv -> if (isCounted) "$idxSlot in 0 until $recvAtom.len.toInt()" else "$idxSlot < $recvAtom.len"
             isCounted -> "$idxSlot in $recvAtom.indices"
             else -> "$idxSlot < $recvAtom.size.toUsize()"
         }

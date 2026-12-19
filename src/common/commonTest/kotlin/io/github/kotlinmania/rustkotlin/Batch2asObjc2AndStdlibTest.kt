@@ -218,7 +218,7 @@ class Batch2asObjc2AndStdlibTest {
         assertFalse("EncodeReturn" in miKt && "where R : EncodeReturn" in miKt, "Non-nominal EncodeReturn must be suppressed:\n$miKt")
 
         assertFalse("<Arguments" in defineKt || "<Return" in defineKt || ", T," in defineKt, "Dead pruned type params must be removed from addMethod:\n$defineKt")
-        assertContains(defineKt, "encodingsArgumentsVal: List<Encoding> = emptyList()")
+        assertContains(defineKt, "encodingsArgumentsVal: SliceRef<Encoding>")
         assertContains(defineKt, "encodingReturnReturnVal: Encoding")
         assertContains(defineKt, "impFFn: (F) -> Usize")
 

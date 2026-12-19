@@ -113,6 +113,7 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
     val bodyIndent = "$indent    "
     val preparation = mutableListOf<String>()
     val indexed = mutableListOf<String>()
+    val indexedIsNative = linkedSetOf<String>()
     val iterators = mutableListOf<String>()
     val references =
         sequences.mapIndexed { position, sequence ->
@@ -120,19 +121,31 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
                 (if (sequence in written) renderWrittenPart(sequence.source, indent, selfTypeName) else null)
                     ?: renderExpr(sequence.source, indent, selfTypeName)
             val isName = (sequence.source as? Expr.Path)?.let { it.qself == null && it.path.segments.len() == 1 } == true
+            val isNativeSliceOrArr =
+                !headerContext.rawAbiMode &&
+                    types[position]
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.asKotlinRenderedType()
+                        ?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
             when {
-                !isArrayOrListType(types[position]) -> {
+                !isArrayOrListType(types[position]) || rendered.contains(".asSequence()") || rendered.contains("generateSequence") -> {
                     val atom = if (isAtomicPostfixReceiver(sequence.source, rendered)) rendered else "($rendered)"
                     "zipIter$position".also {
                         preparation += "val $it = $atom.iterator()"
                         iterators += it
                     }
                 }
-                isName -> rendered.also(indexed::add)
+                isName ->
+                    rendered.also {
+                        indexed.add(it)
+                        if (isNativeSliceOrArr) indexedIsNative.add(it)
+                    }
                 else ->
                     "zipSlice$position".also {
                         preparation += "val $it = $rendered"
                         indexed += it
+                        if (isNativeSliceOrArr) indexedIsNative.add(it)
                     }
             }
         }
@@ -177,7 +190,13 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
                 }
                 activeGuardBindingSubstitutions = previousSubstitutions - names + slots
                 val block = renderBlock(body, loopIndent, selfTypeName)
-                val bound = if (indexed.size == 1) "${indexed.single()}.indices" else "0 until minOf(${indexed.joinToString(", ") { "$it.size" }})"
+                val bound =
+                    if (indexed.size == 1) {
+                        val single = indexed.single()
+                        if (single in indexedIsNative) "0 until $single.len.toInt()" else "$single.indices"
+                    } else {
+                        "0 until minOf(${indexed.joinToString(", ") { if (it in indexedIsNative) "$it.len.toInt()" else "$it.size" }})"
+                    }
                 val first = firstLines.joinToString("") { "\n$loopIndent    $it" }
                 "for ($index in $bound) {$first${block.trimStart().removePrefix("{")}"
             } finally {
@@ -190,7 +209,14 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
 
 internal fun isArrayOrListType(renderedType: String?): Boolean =
     renderedType != null &&
-        (renderedType in PRIMITIVE_ARRAY_TYPES || renderedType.startsWith("List<") || renderedType.startsWith("MutableList<"))
+        (
+            renderedType in PRIMITIVE_ARRAY_TYPES ||
+                renderedType.startsWith("List<") ||
+                renderedType.startsWith("MutableList<") ||
+                renderedType.startsWith("RustArray<") ||
+                renderedType.startsWith("SliceRef<") ||
+                renderedType.startsWith("SliceMut<")
+        )
 
 private fun KotlinJ2KEmitter.collectZippedSequences(chain: Expr, pattern: Pat, into: MutableList<ZippedSequence>): Boolean {
     val source = unwrapParenOrGroupExpr(unwrapTrailingIterReceiver(unwrapParenOrGroupExpr(chain)))

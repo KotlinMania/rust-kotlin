@@ -79,6 +79,11 @@ internal fun KotlinJ2KEmitter.wrappedKind(expr: Expr, selfTypeName: String?): Nu
             else -> null
         }
     if (operand != null) return wrappedKind(operand, selfTypeName)
+    if (value is Expr.Call && isWrappingConstructor(value.func)) {
+        value.args.toList().singleOrNull()?.let { arg ->
+            return inferExprNumericKind(arg, selfTypeName)?.takeIf { it.isIntegerNumericKind() }
+        }
+    }
     return wrappedKindOfType(inferExprRenderedType(value, selfTypeName))
 }
 

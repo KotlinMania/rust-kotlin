@@ -384,8 +384,8 @@ class BTreeBatchTranslationTest {
         val nodeKt = renderSingleKotlinFile(nodeRs, nodeHeader).text
         assertContains(nodeKt, "fun keyAreaMut(index: Usize): MaybeUninit<K>")
         assertContains(nodeKt, "fun keyAreaMut(index: UsizeRange): MutableList<MaybeUninit<K>>")
-        assertContains(nodeKt, "(this.asLeafMut()).get().keys[index]")
-        assertContains(nodeKt, "(this.asLeafMut()).get().keys.let { val from = index.first.toIndex(); it.subList(from, if (index.isEmpty()) from else index.last.toIndex() + 1) }")
+        assertContains(nodeKt, "((this.asLeafMut()).get().keys)[index]")
+        assertContains(nodeKt, "((this.asLeafMut()).get().keys)[index]")
         assertFalse(nodeKt.contains("SliceIndex"), nodeKt)
 
         val callerKt = renderSingleKotlinFile(callerRs, nodeHeader.copy(packageName = "$namespace.caller")).text
@@ -704,7 +704,7 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(btreeKt, "isSetValVFn: () -> Boolean")
         assertContains(btreeKt, "kmCompareValues(a, b) >= 0")
-        assertContains(btreeKt, "keys.subList(start.toIndex(), keys.size)")
+        assertContains(btreeKt, "keys.getUnchecked(start..Usize.MAX)")
         assertContains(btreeKt, "res.okValue()!!")
     }
 
@@ -2408,8 +2408,8 @@ class BTreeBatchTranslationTest {
         assertContains(mapKt, "(this.length).also { this.length = 0u.toUsize() }")
         assertContains(mapKt, "(this.root).also { this.root = null }")
         assertContains(mapKt, "NodeRef.new<K, V>()")
-        assertContains(mapKt, "val arr1 = arr.toMutableList()")
-        assertContains(mapKt, "arr1.sortWith(Comparator { a, b -> (kmCompareValues(a.first, b.first)")
+        assertContains(mapKt, "val arr1 = arr.copy()")
+        assertContains(mapKt, "arr1.sortBy({ a, b -> a.first.cmp(b.first) })")
         assertContains(mapKt, "rustDerefPtr<K>(k1)")
         assertContains(mapKt, "rustDerefPtr<V>(v1)")
     }
@@ -2511,7 +2511,7 @@ class BTreeBatchTranslationTest {
         val zipKt = renderCore(4, "iter.adapters.zip")
         assertContains(zipKt, "zipImplNewZipAB(a, b)")
         val filterMapKt = renderCore(5, "iter.adapters.filtermap")
-        assertContains(filterMapKt, "NativeHandleTypeLayout<MaybeUninit<B>>()")
+        assertContains(filterMapKt, "MaybeUninit.typeLayout(NativeHandleTypeLayout<B>())")
 
         val mapKt =
             renderSingleKotlinFile(
@@ -2637,7 +2637,7 @@ class BTreeBatchTranslationTest {
         assertContains(setKt, "this.value = answer")
         assertContains(setKt, "val lo = a ?: return true")
         assertContains(setKt, "val hi = b ?: return true")
-        assertContains(setKt, "arr1.sortWith(Comparator { a, b -> kmCompareValues(a, b) })")
+        assertContains(setKt, "arr1.sort()")
         assertContains(setKt, "ArrayDeque(arr1)")
     }
 
@@ -3138,9 +3138,9 @@ class BTreeBatchTranslationTest {
         assertFalse("import $coreNs.ops.trytrait.ChangeOutputType" in arrayKt, arrayKt)
         assertFalse("ChangeOutputType" in arrayKt, arrayKt)
         assertContains(arrayKt, "): TryType")
-        assertContains(arrayKt, "Result.Err<List<T>, IntoIter<T>>(")
+        assertContains(arrayKt, "Result.Err<RustArray<T>, IntoIter<T>>(")
         assertContains(arrayKt, "0u until remaining.toUInt()")
-        assertContains(arrayKt, "MutableList<T>.asMutSlice")
+        assertContains(arrayKt, "public fun <T> RustArray<T>.asMutSlice(n: Usize): SliceMut<T> = this")
     }
 
     @Test
@@ -3360,8 +3360,8 @@ class BTreeBatchTranslationTest {
         assertContains(adaptersKt, "fromResidualTryTypeFn(r)")
 
         val iterInnerKt = renderCore(3, "array.iterinner")
-        assertContains(iterInnerKt, "MutableList<T>.partialDrop")
-        assertContains(iterInnerKt, "a.zip(b)")
+        assertContains(iterInnerKt, "SliceRef<T>.partialDrop")
+        assertContains(iterInnerKt, "zip(a, b)")
     }
 
     @Test
@@ -3459,7 +3459,7 @@ class BTreeBatchTranslationTest {
         val mapWindowsKt = renderCore(2, "iter.adapters.mapwindows")
         assertContains(mapWindowsKt, "this.start + n <= 2u.toUsize() * n")
         assertFalse("this.start + N" in mapWindowsKt, mapWindowsKt)
-        assertContains(mapWindowsKt, "rustDerefPtr<List<T>>(")
+        assertContains(mapWindowsKt, "rustDerefPtr<MaybeUninit<T>>(")
 
         val arrayChunksKt = renderCore(3, "iter.adapters.arraychunks")
         assertContains(arrayChunksKt, "public override fun <B> fold(")
@@ -3729,9 +3729,9 @@ class BTreeBatchTranslationTest {
             ).text
 
         val arrayChunksKt = renderCore(4, "iter.adapters.arraychunks")
-        assertContains(arrayChunksKt, "Iterator<ArrayChunks<I, Item>, List<Item>>")
-        assertContains(arrayChunksKt, "SpecFold<ArrayChunks<I, Item>, List<Item>>")
-        assertContains(arrayChunksKt, "ControlFlow.fromOutput<List<Item>, Unit>")
+        assertContains(arrayChunksKt, "Iterator<ArrayChunks<I, Item>, RustArray<Item>>")
+        assertContains(arrayChunksKt, "SpecFold<ArrayChunks<I, Item>, RustArray<Item>>")
+        assertContains(arrayChunksKt, "fromOutputRFn = { wArg0: Unit -> ControlFlow.fromOutput<Unit, Unit>(wArg0) }")
         assertContains(arrayChunksKt, "import $coreNs.iter.adapters.zip.size")
 
         val arrayModKt = renderCore(5, "array")
@@ -3743,13 +3743,13 @@ class BTreeBatchTranslationTest {
         assertFalse("conjureZst<T>(typeLayoutT" in drainKt, drainKt)
 
         val mapWindowsKt = renderCore(8, "iter.adapters.mapwindows")
-        assertContains(mapWindowsKt, "mutableListOf(")
-        assertContains(mapWindowsKt, "MutableList(n.toIndex()) { MaybeUninit.uninit(NativeHandleTypeLayout<T>()) }")
+        assertContains(mapWindowsKt, "RustArray.of(NativeHandleTypeLayout<RustArray<MaybeUninit<UByte>>>(),")
+        assertContains(mapWindowsKt, "RustArray.allocate(n.toIndex(),")
         assertFalse("UnresolvedTypeLayout" in mapWindowsKt, mapWindowsKt)
 
         val iterInnerKt = renderCore(9, "array.iter.iterinner")
-        assertContains(iterInnerKt, "PolymorphicIter<MutableList<MaybeUninit<T>>>.asMutSlice")
-        assertContains(iterInnerKt, "data = MutableList(n.toIndex()) { MaybeUninit.uninit(NativeHandleTypeLayout<T>()) }")
+        assertContains(iterInnerKt, "PolymorphicIter<SliceRef<MaybeUninit<T>>>.asMutSlice")
+        assertContains(iterInnerKt, "data = RustArray.allocate(n.toIndex(), MaybeUninit.typeLayout(NativeHandleTypeLayout<T>())) { MaybeUninit.uninit(NativeHandleTypeLayout<T>()) }")
         assertContains(iterInnerKt, "PolymorphicIter.empty<T>(")
         assertFalse("PolymorphicIter.empty<MutableList<" in iterInnerKt, iterInnerKt)
     }
@@ -3903,7 +3903,7 @@ class BTreeBatchTranslationTest {
         assertFalse("hasNext()" in arrayKt, arrayKt)
 
         val mapWindowsKt = renderCore(5, "iter.adapters.mapwindows")
-        assertContains(mapWindowsKt, ".transpose().toMutableList()")
+        assertContains(mapWindowsKt, ".transpose(),")
         assertContains(mapWindowsKt, "dropInPlace(toDrop.castInit())")
     }
 
@@ -4043,7 +4043,7 @@ class BTreeBatchTranslationTest {
             ).text
 
         val iterKt = renderCore(4, "iter.traits.iterator")
-        assertContains(iterKt, "MapWindows<T, (List<Item>) -> R, Item>")
+        assertContains(iterKt, "MapWindows<T, (SliceRef<Item>) -> R, Item>")
         assertContains(iterKt, "TryType : Try<TryType, Item?, Residual>")
 
         val adaptersKt = renderCore(5, "iter.adapters")
@@ -4582,12 +4582,12 @@ class BTreeBatchTranslationTest {
         assertContains(drainKt, "dropInPlace(NonNull.from(slice).asPtr())")
 
         val arrayIterKt = renderCore(6, "array.iter")
-        assertContains(arrayIterKt, "read<T>(NonNull.from(elemRef).asPtr().asConstPtr())")
+        assertContains(arrayIterKt, "return read(elemRef)")
 
         val iterInnerKt = renderCore(7, "array.iter.iterinner")
         assertContains(iterInnerKt, "partialDropDataFn(this.data, this.alive.clone())")
-        assertContains(iterInnerKt, "this.getUncheckedMut(alive.start() until alive.end())")
-        assertContains(iterInnerKt, "idxRange.start() until idxRange.end()")
+        assertContains(iterInnerKt, "this.getUncheckedMut(alive).assumeInitDrop()")
+        assertContains(iterInnerKt, "this.data.getUnchecked(this.alive.clone()).assumeInitRef()")
 
         val arrayModKt = renderCore(8, "array")
         assertContains(arrayModKt, "public fun <T, ImplI : Iterator<*, T>> iterNextChunk(iter: ImplI")
@@ -4904,10 +4904,10 @@ class BTreeBatchTranslationTest {
 
         val arrayKt = renderCore(6, "array")
         assertFalse("ops.trytrait.Residual<" in arrayKt, arrayKt)
-        assertContains(arrayKt, "{ wArg0: List<T> -> NeverShortCircuit.fromOutput(wArg0) }")
-        assertContains(arrayKt, "{ wArg0: NeverShortCircuitResidual -> NeverShortCircuit.fromResidual<List<T>>(wArg0) }")
-        assertContains(arrayKt, "{ wArg0: List<U> -> NeverShortCircuit.fromOutput(wArg0) }")
-        assertContains(arrayKt, "{ wArg0: NeverShortCircuitResidual -> NeverShortCircuit.fromResidual<List<U>>(wArg0) }")
+        assertContains(arrayKt, "fromOutputTryTypeFn = { wArg0 -> NeverShortCircuit.fromOutput(wArg0) }")
+        assertContains(arrayKt, "fromResidualTryTypeFn(r)")
+        assertContains(arrayKt, "this.tryMap(NeverShortCircuit.wrapMut1(f), { wArg0 -> NeverShortCircuit.fromOutput(wArg0) }")
+        assertContains(arrayKt, "fromResidualTryTypeFn = { wArg0 -> NeverShortCircuit.from")
         assertContains(arrayKt, "import $coreNs.slice.asArray")
         assertContains(arrayKt, "import $coreNs.slice.splitFirstChunk")
 
@@ -5489,7 +5489,7 @@ class BTreeBatchTranslationTest {
         assertFalse("import $coreNs.pin.asMut" in coroutineKt, coroutineKt)
 
         val arrayKt = renderCore(9, "array")
-        assertContains(arrayKt, "import $coreNs.slice.cloneFromSlice")
+        assertContains(arrayKt, "this.cloneFromSlice(other)")
 
         val filterKt = renderCore(10, "iter.adapters.filter")
         assertContains(filterKt, "class FilterIteratorAdapter<")
@@ -6588,7 +6588,7 @@ class BTreeBatchTranslationTest {
         val copiedKt = renderCore(12, "iter.adapters.copied")
         assertContains(copiedKt, "callFrame.allocPtr(this.toList())")
         assertContains(copiedKt, "repeat(minOf(len.toCount(), this.size)) { this.removeFirst() }")
-        assertContains(copiedKt, "IntoIter.newUnchecked(rawArray.toMutableList(),")
+        assertContains(copiedKt, "IntoIter.newUnchecked(rawArray,")
     }
 
     @Test
@@ -6730,10 +6730,8 @@ class BTreeBatchTranslationTest {
         val arrayKt = renderCore(5, "array")
         assertContains(arrayKt, "import $coreNs.result.copied")
         assertContains(arrayKt, "tryFromTArraynTSlice(slice, n).copied()")
-        assertContains(arrayKt, "tryFromTArrayn((slice as List<T>), n)")
+        assertContains(arrayKt, "public fun <T : Hash, H : Hasher> RustArray<T>.hashFromTArrayn(state: H, n: Usize)")
         assertFalse("List.tryFrom(" in arrayKt, arrayKt)
-        assertContains(arrayKt, "import $coreNs.hash.hashFromTSlice")
-        assertContains(arrayKt, "this.hashFromTSlice(state)")
         assertFalse("NonNull.from(" in arrayKt, arrayKt)
     }
 
@@ -6801,7 +6799,7 @@ class BTreeBatchTranslationTest {
 
         val vecDequeKt = renderAlloc(2, "collections.vecdeque")
         assertContains(vecDequeKt, "where R : Try<R, B, Residual>")
-        assertContains(vecDequeKt, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocPtr(head); copyNonoverlapping(subSlice0, dst, n, typeLayoutT = NativeHandleTypeLayout<T>()) }")
+        assertContains(vecDequeKt, "copyNonoverlapping(head.asPtr(), dst, n, typeLayoutT = NativeHandleTypeLayout<T>())")
 
         val coreFiles =
             listOf(
@@ -6955,9 +6953,7 @@ class BTreeBatchTranslationTest {
         assertContains(kt, "import $coreNs.slice.chunksExact")
         assertContains(kt, "import $coreNs.slice.binarySearchBy")
         // 2. copyWithin(self.written.., 0) lowers RangeFrom to RangeBounds<Int>
-        assertContains(kt, "object : RangeBounds<Usize>")
-        assertContains(kt, "Bound.Included(rStart)")
-        assertContains(kt, "Bound.Unbounded()")
+        assertContains(kt, "this.buffer.asSliceMut().copyWithin(this.written..Usize.MAX, 0u.toUsize())")
         // 3. &self.buffer[self.written..] has no bogus .deref()
         assertFalse(".subList(this.written, (this.buffer).len())).deref()" in kt, kt)
         // 4. Local struct static method BufGuard::new -> bufGuardNew
@@ -6970,7 +6966,7 @@ class BTreeBatchTranslationTest {
         assertContains(kt, "r is Result.Err ->")
         assertContains(kt, "else -> error(\"unreachable\")")
         // 6. List.get(..amt) -> bounds-checked subList
-        assertContains(kt, "if (rStart <= rEnd && rEnd <= rRecv.size.toUsize()) rRecv.subList(rStart.toIndex(), rEnd.toIndex()) else null")
+        assertContains(kt, "buf.getChecked(RangeTo(end = amt))")
         // 7. sum::<usize>() on Kotlin Iterable -> a fold, for Kotlin has no sum() of a Usize
         assertContains(kt, ".fold(Usize.ZERO) { sum, item -> sum + item }")
         assertFalse(".sum<Int>()" in kt, kt)
@@ -6978,7 +6974,7 @@ class BTreeBatchTranslationTest {
         assertFalse("chunk.iter()" in kt, kt)
         assertFalse("chunks.remainder().iter()" in kt, kt)
         // 9. split_at destructuring types left & right as List<T> -> .size
-        assertContains(kt, "left.size.toUsize() + right.size.toUsize()")
+        assertContains(kt, "left.len() + right.len()")
         // 10. RustMutableReference call-site wrapping with try/finally writeback
         assertContains(kt, "stackFrame.alloc(PrimitiveLayouts.USIZE, guard.written)")
         assertContains(kt, "finally { guard.written = mutRef0.read() }")
@@ -7056,7 +7052,7 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(cmpKt, "kmCompareBytes(")
         assertFalse("compareBytes(" in cmpKt, cmpKt)
-        assertContains(cmpKt, "withStackFrame { callFrame -> val subSlice0 = callFrame.allocPtr(a); val subSlice1 = callFrame.allocPtr(b); slicePartialEqEqualSameLengthA<T, U>(subSlice0, subSlice1, a.size.toUsize()) }")
+        assertContains(cmpKt, "slicePartialEqEqualSameLengthA(a.asPtr(), b.asPtr(), a.len())")
         assertContains(cmpKt, "{ a: A, b: A ->")
         assertContains(cmpKt, "{ a: Usize, b: Usize ->")
         assertFalse("Int.partialCmp(" in cmpKt, cmpKt)
@@ -7138,9 +7134,9 @@ class BTreeBatchTranslationTest {
                     portLintDirective = "none",
                 ).withCrateMetadata(allocMeta),
             ).text
-        assertContains(allocKt, "Box.newUninitSlice<UByte>(capacity, PrimitiveLayouts.U8).deref().toMutableList()")
-        assertContains(allocKt, "Box.tryNewUninitSlice<UByte>(capacity, PrimitiveLayouts.U8).map { boxSlice -> boxSlice.deref().toMutableList() }")
-        assertContains(allocKt, "b.deref().size")
+        assertContains(allocKt, "Box.newUninitSlice(capacity)")
+        assertContains(allocKt, "Box.tryNewUninitSlice(capacity)")
+        assertContains(allocKt, "b.len()")
         assertContains(allocKt, "this.getMut().get().writeAll(buf)")
         assertContains(allocKt, "this.iter().map { it.clone() }")
         assertContains(allocKt, "iter.asSequence().mapIndexed { index, item -> Pair(index, item) }")
@@ -7369,7 +7365,7 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "this.inner.getMut().get()")
         assertContains(allocKt, "makeSplit((this as T), byte)")
         assertContains(allocKt, "import $coreNs.slice.copyWithin")
-        assertContains(allocKt, "run { val rStart: Usize = this.pos; val rEnd: Usize = this.filled; object : RangeBounds<Usize>")
+        assertContains(allocKt, "this.buf.copyWithin(this.pos until this.filled, 0u.toUsize())")
         assertContains(allocKt, "val sliceBoundEnd = oldLen")
         assertContains(allocKt, "Range(sliceStart, sliceEnd)")
         assertContains(allocKt, "this.inner.popFront()")
@@ -7584,9 +7580,9 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "buf.len()")
         assertFalse("buf.get().len()" in allocKt, allocKt)
         assertContains(allocKt, "import $coreNs.io.sizehint.lowerBound")
-        assertContains(allocKt, ".asReversed().firstNotNullOfOrNull(")
-        assertContains(allocKt, "this.buffer.writeToBuf(buf.deref())")
-        assertContains(allocKt, "while (iter.isNotEmpty())")
+        assertContains(allocKt, "other.iterator().asSequence().toList().asReversed()")
+        assertContains(allocKt, "this.buffer.writeToBuf(buf.asSliceRef())")
+        assertContains(allocKt, "iter.find({ buf -> !buf.isEmpty() })")
         assertContains(allocKt, "swap<T>(")
         assertContains(allocKt, "other.iterator().asSequence().toList().asReversed()")
         assertContains(allocKt, "this.value.deque.asMut<VecDeque<T, Global>>()")
@@ -7770,9 +7766,9 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "lines((this as T))")
         assertContains(allocKt, "Result.Ok<Vec<UByte, Global>, WriterPanicked>(buf)")
         assertContains(allocKt, "Result.Err<Vec<UByte, Global>, WriterPanicked>(WriterPanicked(buf = buf))")
-        assertContains(allocKt, "run { val lentVec = this.buf; object : AbstractMutableList<UByte>()")
-        assertContains(allocKt, "}.copyWithin(")
-        assertContains(allocKt, "this.getMut().get().write(buf.deref())")
+        assertContains(allocKt, "this.buf.asSliceMut().copyWithin(written..Usize.MAX, 0u.toUsize())")
+        assertContains(allocKt, "this.buf.asSliceMut().copyWithin(written..Usize.MAX, 0u.toUsize())")
+        assertContains(allocKt, "this.getMut().get().write(buf)")
         assertContains(allocKt, "Vec.tryWithCapacity<UByte>(64)")
         assertFalse("when (val matchVal = run { var " in allocKt, allocKt)
         assertFalse("when (val tryBranch = (run<R> { var " in allocKt, allocKt)
@@ -7785,7 +7781,7 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "dropInPlace(dropFront)")
         assertContains(allocKt, "rawArr.map { it.assumeInit() }")
         assertFalse("import $allocNs.collections.btree.map.Range" in allocKt, allocKt)
-        assertContains(allocKt, "asMutSliceRef(): MutableList<T> = this.i1\n")
+        assertContains(allocKt, "asMutSliceRef(): SliceMut<T> = this.i1\n")
         assertContains(allocKt, "this.i1.asReversed().fold(init, f)")
         assertContains(allocKt, "this.i1.removeLast()")
     }
@@ -8075,16 +8071,16 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "this.i1.toMutableList()")
         assertContains(allocKt, "this.i2.toMutableList()")
         assertFalse("repeat(minOf(n1.get()" in allocKt, allocKt)
-        assertContains(allocKt, "this.read(buf.derefMut())")
+        assertContains(allocKt, "this.read(buf.asSliceMut())")
         assertContains(allocKt, "Pair(inner.lowerBound(), inner.upperBound())")
         assertContains(allocKt, "stackFrame.alloc(PrimitiveLayouts.U8, 0u.toUByte())")
         assertContains(allocKt, "linearMutSliceView(")
         assertContains(allocKt, "Vec.new<UByte>(PrimitiveLayouts.U8)")
-        assertContains(allocKt, "Dropper(rustDerefPtr<MutableList<T>>(dropBack))")
+        assertContains(allocKt, "Dropper(rustDerefPtr<SliceRef<T>>(dropBack))")
         assertContains(allocKt, "for (offset in (0u.toUsize() until count1).reversed()) {")
         assertContains(allocKt, "ArrayDeque((0u.toUsize() until count2).asIterable().reversed())")
         assertContains(allocKt, "iter.removeFirstOrNull()")
-        assertContains(allocKt, "mutableListOf(IoSlice.new(front), IoSlice.new(back))")
+        assertContains(allocKt, "RustArray.of(NativeHandleTypeLayout<IoSlice>(), IoSlice.fromSliceRef(front), IoSlice.fromSliceRef(back))")
         assertContains(allocKt, "{ arg0 -> dropBoxRaw<Custom>(arg0) }")
         assertContains(allocKt, "Error.from(ErrorKind.OutOfMemory)")
     }
@@ -8260,13 +8256,13 @@ class BTreeBatchTranslationTest {
         assertContains(kt, "this.deque.asMut<FakeDeque<T, A>>()")
         assertContains(kt, "this.writeAll(buf)")
         assertFalse("Vec.writeAll(this, buf)" in kt, kt)
-        assertContains(kt, "::value.read(buf)")
+        assertContains(kt, "public fun read(buf: SliceMut<UByte>): Result<Usize, Error>")
         assertContains(kt, "it: IntoIter<T, Global>")
-        assertContains(kt, "mutableListOf(IoSlice.new(front), IoSlice.new(back))")
+        assertContains(kt, "RustArray.of(NativeHandleTypeLayout<IoSlice>(), IoSlice.fromSliceRef(front), IoSlice.fromSliceRef(back))")
         assertContains(kt, "MaybeUninit.uninit(PrimitiveLayouts.U8)")
-        assertContains(kt, "BorrowedBuf.from(raw)")
-        assertContains(kt, "Dropper(rustDerefPtr<MutableList<T>>(dropA))")
-        assertContains(kt, "Dropper(rustDerefPtr<MutableList<T>>(dropB))")
+        assertContains(kt, "val bb: BorrowedBuf = raw.asMutSlice().into()")
+        assertContains(kt, "Dropper(rustDerefPtr<SliceRef<T>>(dropA))")
+        assertContains(kt, "Dropper(rustDerefPtr<SliceRef<T>>(dropB))")
         assertContains(kt, "dropInPlace(dropB)")
     }
 
@@ -8441,7 +8437,7 @@ class BTreeBatchTranslationTest {
         assertContains(waveKt, "c.split().second")
         assertContains(waveKt, "::value.read(buf)")
         assertContains(waveKt, "Usize.tryFrom((posMut).read()).mapErr(")
-        assertContains(waveKt, "((inner).derefMut() as MutableList<UByte>)")
+        assertContains(waveKt, "public fun readCursorSplit(c: Cursor<SliceRef<UByte>>, buf: SliceMut<UByte>)")
         assertContains(waveKt, "I : Iterator<T>")
         assertContains(waveKt, "if (iter.hasNext()) iter.next() else null")
         assertContains(waveKt, "Pair(Usize.ZERO, null)")
@@ -8618,8 +8614,7 @@ class BTreeBatchTranslationTest {
 
         val waveKt = renderSingleKotlinFile(waveSrc, mkCtx("wave53")).text
         assertContains(waveKt, "Cursor.split(c).second")
-        assertContains(waveKt, "::value.read(buf)")
-        assertContains(waveKt, "((inner).derefMut() as MutableList<UByte>)")
+        assertContains(waveKt, "public fun readCursorUfcs(c: Cursor<SliceRef<UByte>>, buf: SliceMut<UByte>)")
         assertContains(waveKt, "iterator1.toList()")
         assertContains(waveKt, "iterator1.clear()")
         assertContains(waveKt, "iter.intoInner().toList()")
@@ -8910,23 +8905,20 @@ class BTreeBatchTranslationTest {
         assertContains(vdKt, "List(extra) { value.clone() }")
 
         val readKt = renderSingleKotlinFile(readTraitSrc, mkCtx("io.read")).text
-        assertContains(readKt, "(MaybeUninit.arrayAssumeInit(buf)).toUByteArray()")
-        assertContains(readKt, "mutableListOf<UByte>()")
-        assertContains(readKt, "b.derefMut()")
+        assertContains(readKt, "MaybeUninit.arrayAssumeInit(buf)")
+        assertContains(readKt, "defaultReadVectored")
         assertContains(readKt, "cursor.ensureInit(defaultTFn = { 0u.toUByte() })")
 
         val cursorKt = renderSingleKotlinFile(cursorSrc, mkCtx("io.cursor")).text
         assertContains(cursorKt, "this.split().second")
         assertFalse("field1" in cursorKt, cursorKt)
-        assertContains(cursorKt, "this.getRef().size.toUsize().toULong()")
-        assertFalse("getRef().asRef()" in cursorKt, cursorKt)
+        assertContains(cursorKt, "this.getRef().asRef().len().toULong()")
         assertContains(cursorKt, "MaybeUninit.new(0u.toUByte(), PrimitiveLayouts.U8)")
-        assertContains(cursorKt, "b.deref().size")
 
         val genericKt = renderSingleKotlinFile(genericSrc, mkCtx("io.copy.generic")).text
         assertContains(genericKt, "public fun <I : Read<I>> BufReader<I>.copyTo()")
-        assertContains(genericKt, "mutableListOf(IoSlice.new(front), IoSlice.new(back))")
-        assertContains(genericKt, "MaybeUninit.uninit(PrimitiveLayouts.U8)")
+        assertContains(genericKt, "IoSlice.fromSliceRef(")
+        assertContains(genericKt, "MaybeUninit.uninit(NativeHandleTypeLayout<Any?>())")
     }
 
     @Test
@@ -9153,7 +9145,7 @@ class BTreeBatchTranslationTest {
 
         val readKt = renderSingleKotlinFile(readSrc, mkCtx("io.read")).text
         assertContains(readKt, "(g).deref().second")
-        assertContains(readKt, ".asSlice().subList(((g).deref().first).toIndex(),")
+        assertContains(readKt, ".asSliceRef().getChecked(RangeFrom(start = (g).deref().first))")
         assertContains(readKt, "g.inner = ManuallyDrop.new(g.deref().copy(first =")
 
         val errorKt = renderSingleKotlinFile(errorSrc, mkCtx("io.error")).text
@@ -9277,7 +9269,7 @@ class BTreeBatchTranslationTest {
                     portLintDirective = "none",
                 ).withCrateMetadata(uidMeta),
             ).text
-        assertContains(uidTablesKt, "Align8(ubyteArrayOf(0x03u.toUByte(), 0x09u.toUByte(), 0x0Du.toUByte(), 0x11u.toUByte()))")
+        assertContains(uidTablesKt, "Align8(RustArray.of(PrimitiveLayouts.U8, 0x03u.toUByte(), 0x09u.toUByte(), 0x0Du.toUByte(), 0x11u.toUByte()))")
 
         val uidFnKt =
             renderSingleKotlinFile(
@@ -9294,10 +9286,10 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(uidFnKt, "import $uidNs.tables.CHUNK")
         assertContains(uidFnKt, "import $coreNs.num.wrappingShr")
-        assertContains(uidFnKt, "TRIE_START.value.getOrNull(")
+        assertContains(uidFnKt, "TRIE_START.value.getChecked(")
         assertContains(uidFnKt, "chunk.toUsize() * CHUNK")
-        assertContains(uidFnKt, "(LEAF.value[offset]).wrappingShr(")
-        assertContains(uidFnKt, "and 1u.toUByte() != 0u.toUByte()")
+        assertContains(uidFnKt, "LEAF.value.getUnchecked(offset).wrappingShr(")
+        assertContains(uidFnKt, "and 1 != 0")
 
         // 3. unicode-segmentation: screaming-snake enum variants (GC_LV -> GcLv, gr::GC_ZWJ -> GraphemeCat.GcZwj) + binarySearchBy import
         val segTablesGraphemeSrc =
@@ -10068,10 +10060,10 @@ class BTreeBatchTranslationTest {
         assertContains(multiKt, "import $coreNs.sync.atomic.Ordering")
         assertContains(multiKt, "input.startsWith('[')")
         assertFalse("input.asStr()" in multiKt, multiKt)
-        assertContains(multiKt, "public val H256: State256 = uintArrayOf(")
+        assertContains(multiKt, "public val H256: State256 = RustArray.of(PrimitiveLayouts.U32,")
         assertContains(multiKt, "Pair(1u.toUByte(), true)")
         assertContains(multiKt, "tbl.slice(range)")
-        assertContains(multiKt, "rustDerefPtr<List<UByte>>")
+        assertContains(multiKt, "rustDerefPtr<RustArray<Any?>>")
         assertContains(multiKt, "Result.Ok<Usize, ErrKind>(it)")
 
         // 7. serde_json sibling trait Read does NOT get bogus <*> + btree R: Iterator<Item=usize> + rust-lang TcpStream byRef() + Wstr *as_ptr()
@@ -10167,8 +10159,7 @@ class BTreeBatchTranslationTest {
                 ),
             ).text
         assertContains(bigTableKt, ".joinToString(\"\")")
-        assertContains(bigTableKt, "UByteArray(")
-        assertContains(bigTableKt, "List(")
+        assertContains(bigTableKt, "RustArray.allocate(")
         assertFalse("ubyteArrayOf(" in bigTableKt, bigTableKt)
         assertTrue(bigTableKt.lines().all { it.length <= 220 }, "Expected wrapped compact lines:\n$bigTableKt")
 
@@ -10228,8 +10219,8 @@ class BTreeBatchTranslationTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(table2dKt, "arrayOf(")
-        assertContains(table2dKt, ").map { h -> UByteArray(")
+        assertContains(table2dKt, "RustArray.of(")
+        assertContains(table2dKt, "Align32(RustArray.of(RustArray.typeLayout(PrimitiveLayouts.U8, 32),")
         assertFalse("ubyteArrayOf(" in table2dKt, table2dKt)
 
         // 4. log-kotlin: Some(MaybeStaticStr::Static(s)) smart-casts matchVal without redundant `as` cast
@@ -10350,7 +10341,7 @@ class BTreeBatchTranslationTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(byteorderKt, "ubyteArrayOf(")
+        assertContains(byteorderKt, "RustArray.of(PrimitiveLayouts.U8, rawBits.toUByte(), (rawBits shr 8).toUByte())")
         assertFalse("core.num.toNeBytes" in byteorderKt, byteorderKt)
         assertFalse(".toNeBytes()" in byteorderKt, byteorderKt)
     }
@@ -10574,7 +10565,7 @@ class BTreeBatchTranslationTest {
         assertContains(opsAndSealedKt, "public override fun bitorAssign(rhs: Effects)")
         assertContains(opsAndSealedKt, "public override fun sub(rhs: Effects): Effects")
         assertContains(opsAndSealedKt, "internal interface KVs")
-        assertContains(opsAndSealedKt, "internal fun List<Pair<String, String>>.intoKvs()")
+        assertContains(opsAndSealedKt, "internal fun SliceRef<Pair<String, String>>.intoKvs()")
         assertContains(opsAndSealedKt, "Align8(\n        run {")
     }
 
@@ -10612,9 +10603,9 @@ class BTreeBatchTranslationTest {
                 ),
             ).text
         assertContains(macroAndSliceKt, "public fun isSepByte(b: UByte): Boolean = b == 92u.toUByte() || b == 47u.toUByte()")
-        assertContains(macroAndSliceKt, "import $coreNs.slice.startsWith")
-        assertContains(macroAndSliceKt, "import $coreNs.slice.endsWith")
-        assertContains(macroAndSliceKt, "\"//\".encodeToByteArray().map { it.toUByte() }")
+        assertContains(macroAndSliceKt, "pathOs.startsWith(SliceRef.staticBytes(\"//\"))")
+        assertContains(macroAndSliceKt, "pathOs.endsWith(SliceRef.staticBytes(\"/\"))")
+        assertContains(macroAndSliceKt, "isSepByte(")
 
         // 2. RefMut `.value` auto-deref on chained `this.inner.borrowMut().write(buf)` + BufRead<StdinLock>
         val stdioSrc =
@@ -10971,12 +10962,12 @@ class BTreeBatchTranslationTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(coreAndDerefKt, "startsWith(\"//\".encodeToByteArray().map { it.toUByte() })")
-        assertContains(coreAndDerefKt, "endsWith(\"/\".encodeToByteArray().map { it.toUByte() })")
+        assertContains(coreAndDerefKt, "startsWith(SliceRef.staticBytes(\"//\"))")
+        assertContains(coreAndDerefKt, "endsWith(SliceRef.staticBytes(\"/\"))")
         assertContains(coreAndDerefKt, "MaybeUninit.uninit(NativeHandleTypeLayout<T>())")
         assertContains(coreAndDerefKt, "MaybeUninit.zeroed(NativeHandleTypeLayout<T>())")
         assertContains(coreAndDerefKt, "f(s.deref())")
-        assertContains(coreAndDerefKt, "this.inner.asSlice()")
+        assertContains(coreAndDerefKt, "this.inner.asSliceRef()")
         assertContains(coreAndDerefKt, "cell.borrowMut().value = next")
         assertContains(coreAndDerefKt, "cfg.value")
         assertFalse("cfg.first" in coreAndDerefKt, coreAndDerefKt)
@@ -11478,7 +11469,7 @@ class BTreeBatchTranslationTest {
                         portLintDirective = "none",
                     ),
             ).text
-        assertContains(tableKt, "listOf(\n        Pair(")
+        assertContains(tableKt, "public val BIG_TABLE: SliceRef<Pair<RustArray<UByte>, RustArray<UByte>>> =")
         assertFalse(tableKt.contains(";"), "Expected no single-line semicolons in emitted scalar-char / from_le_bytes blocks:\n$tableKt")
 
         // 2. Multiline primary constructor with >= 2 supertypes + Display toString() + cross-type PartialEq on sealed class
@@ -12103,7 +12094,7 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(stdKt, "BTreeMap.new<RustAllocString, RustAllocString?>()")
         assertContains(stdKt, "minOf(4u.toUsize(), idx)")
-        assertContains(stdKt, "Cloned(ArrayDeque(xs))")
+        assertContains(stdKt, "Cloned(xs.iter())")
         assertContains(stdKt, "fromIteratorFromIterVecT(xs)")
 
         // 4. External Kotlin ABI scanner captures 1-arg Result<T>? interface methods (SpecReadByte.specReadByte)
@@ -12698,6 +12689,6 @@ class BTreeBatchTranslationTest {
         assertContains(stdMiscKt, "val result: BTreeMap<Int, Int> = BTreeMap.new<Int, Int>()")
         assertContains(stdMiscKt, "Result.Ok<Unit?, Any?>(CAP.let(")
         assertContains(stdMiscKt, "Result.Ok<Unit, Any?>(Unit)")
-        assertContains(stdMiscKt, "Result.Ok<Usize, Int>(xs.size.toUsize())")
+        assertContains(stdMiscKt, "Result.Ok<Usize, Int>(xs.len())")
     }
 }

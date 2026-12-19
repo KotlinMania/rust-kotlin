@@ -12,7 +12,8 @@ private const val ARRAY_POINTER_CALL: String = ".asMutPtr()"
 internal fun isStackAllocatableArrayOrListType(renderedType: String?): Boolean {
     val raw = renderedType?.trim()?.removeSuffix("?")?.trim() ?: return false
     if (raw in PRIMITIVE_ARRAY_TYPES || raw == "CharArray" || raw == "String") return true
-    val head = raw.headKotlinTypePath()
+    val head = raw.headKotlinTypePath().simpleKotlinTypeName()
+    if (head in setOf("RustArray", "SliceRef", "SliceMut")) return false
     return head in setOf("Array", "List", "MutableList")
 }
 
@@ -139,7 +140,7 @@ internal fun KotlinJ2KEmitter.tryExtractArrayPointerArg(
         val pointer = "subSlice$nestSuffix$argIndex"
         return Triple("val $pointer = $local", pointer, readBack(pointee, pointer, argIndex, nestSuffix))
     }
-    val array = arrayBehindPointer(source, indent, selfTypeName) ?: return null
+    val array = arrayBehindPointer(source, indent, selfTypeName)?.takeUnless { it.isNativeSlice } ?: return null
     val pointer = "subSlice$nestSuffix$argIndex"
     val frameVar = acquireCallFrameVar()
     if (array.needsStackFrameAlloc && array.layout != null) {
@@ -220,6 +221,7 @@ internal class ArrayPointee(
     val layout: String?,
     val isOnlyRead: Boolean = false,
     val needsStackFrameAlloc: Boolean = false,
+    val isNativeSlice: Boolean = false,
 )
 
 /** Keeps what `let p = array.as_mut_ptr()` points to, for the calls [local] is handed to. */
@@ -232,7 +234,7 @@ internal fun KotlinJ2KEmitter.arrayBehindPointerLocal(expr: Expr): ArrayPointee?
     val source = unwrapTransparentCastExpr(unwrapMutPointerCasts(expr))
     val pointer = (source as? Expr.MethodCall)?.takeIf { it.method.cleanIdent() == "cast_const" && it.args.isEmpty() }?.receiver ?: source
     val pointee = extractSingleSegmentLocalKotlinName(unwrapParenOrGroupExpr(pointer))?.let { currentArrayPointerLocals[it] } ?: return null
-    return ArrayPointee(pointee.text, pointee.layout, isOnlyRead = true)
+    return ArrayPointee(pointee.text, pointee.layout, isOnlyRead = true, isNativeSlice = pointee.isNativeSlice)
 }
 
 /**
@@ -243,17 +245,34 @@ internal fun KotlinJ2KEmitter.elementLayoutBehindPointer(pointer: Expr, element:
     if (element !in activeTypeParamNames) return null
     val local = extractSingleSegmentLocalKotlinName(unwrapMutPointerCasts(pointer)) ?: return null
     val array = currentArrayPointerLocals[local]?.takeIf { it.layout == null } ?: return null
+    if (array.isNativeSlice) return "${array.text}.elementLayout"
     readsBackByValue = true
     return "${array.text}.elementLayout()"
 }
 
 internal fun KotlinJ2KEmitter.arrayBehindPointer(expr: Expr, indent: String, selfTypeName: String?): ArrayPointee? {
     val pointer = unwrapMutPointerCasts(expr) as? Expr.MethodCall ?: return null
-    if (pointer.method.cleanIdent() != "as_mut_ptr" || !pointer.args.isEmpty()) return null
+    val methodName = pointer.method.cleanIdent()
+    if (methodName !in setOf("as_mut_ptr", "as_ptr") || !pointer.args.isEmpty()) return null
     val recvLocal = extractSingleSegmentLocalKotlinName(unwrapParenOrGroupExpr(pointer.receiver))
     if (recvLocal != null && (recvLocal in currentAddressableLocals || recvLocal in currentAddressableArrayElementTypes)) {
         return null
     }
+    if (!headerContext.rawAbiMode &&
+        inferExprRenderedType(pointer.receiver, selfTypeName)
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.asKotlinRenderedType()
+            ?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
+    ) {
+        return ArrayPointee(
+            text = renderExpr(pointer.receiver, indent, selfTypeName),
+            layout = null,
+            isOnlyRead = true,
+            isNativeSlice = true,
+        )
+    }
+    if (methodName != "as_mut_ptr") return null
     if ("Vec" !in inspector.declaredTypeNames &&
         inferExprRenderedType(pointer.receiver, selfTypeName)
             ?.removeSuffix("?")

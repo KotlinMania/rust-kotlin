@@ -20,7 +20,7 @@ class OperatorOrderTest {
             )
         assertContains(kt, "fun masked(a: UInt, b: UInt, c: UInt): UInt {\n    return a or (b and c)\n")
         assertContains(kt, "fun mixed(a: UInt, b: UInt, c: UInt): UInt {\n    return a xor (b shl c.toInt())\n")
-        assertContains(kt, "fun indexed(a: List<UInt>): UInt {\n    return a[0] or (a[1] and 0xffu)\n")
+        assertContains(kt, "fun indexed(a: SliceRef<UInt>): UInt {\n    return a[0u.toUsize()] or (a[1u.toUsize()] and 0xffu)\n")
         assertContains(kt, "fun inOrder(a: UInt, b: UInt, c: UInt): UInt {\n    return a and b or c\n")
     }
 

@@ -8,7 +8,8 @@ import io.github.kotlinmania.syn.parse2
 /** `vec![0; n].into_boxed_slice()` as the list of `n` zeros that it is: nothing can be added to a `Box<[T]>`. */
 internal fun KotlinJ2KEmitter.renderBoxedSlice(expr: Expr.MethodCall, indent: String, selfTypeName: String?): String? {
     if (!isIntoBoxedSlice(expr)) return null
-    return renderRepeatedNumber(expr.receiver, expr, "List", indent, selfTypeName)
+    val target = if (!headerContext.rawAbiMode) "RustArray" else "List"
+    return renderRepeatedNumber(expr.receiver, expr, target, indent, selfTypeName)
 }
 
 /** What `Box::leak` lends of a boxed slice as the list that can be written to, which nothing else holds. */
@@ -21,6 +22,14 @@ internal fun KotlinJ2KEmitter.renderLeakedSlice(expr: Expr.Call, indent: String,
             .singleOrNull()
             ?.let(::unwrapExprParens) as? Expr.MethodCall ?: return null
     if (!isIntoBoxedSlice(boxed)) return null
+    if (!headerContext.rawAbiMode) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+        renderRepeatedNumber(boxed.receiver, boxed, "RustArray", indent, selfTypeName)?.let { return "$it.also { it.disarmCleaner() }" }
+        val copied = (unwrapExprParens(boxed.receiver) as? Expr.MethodCall)?.takeIf { it.method.cleanIdent() == "to_vec" && it.args.isEmpty() }?.receiver
+        val list = withExpectedTargetAndKind(null, null) { renderExpr(copied ?: boxed, indent, selfTypeName) }
+        return "RustArray.fromSliceCopy(${atomicRecvExpr(copied ?: boxed, list)}).also { it.disarmCleaner() }"
+    }
     renderRepeatedNumber(boxed.receiver, boxed, "MutableList", indent, selfTypeName)?.let { return it }
     val copied = (unwrapExprParens(boxed.receiver) as? Expr.MethodCall)?.takeIf { it.method.cleanIdent() == "to_vec" && it.args.isEmpty() }?.receiver
     val list = withExpectedTargetAndKind(null, null) { renderExpr(copied ?: boxed, indent, selfTypeName) }
@@ -42,7 +51,7 @@ private fun KotlinJ2KEmitter.renderRepeatedNumber(
     val expected =
         currentExpectedParseTargetType
             ?.asKotlinRenderedType()
-            ?.takeIf { it.simpleName in setOf("List", "MutableList") }
+            ?.takeIf { it.simpleName in setOf("List", "MutableList", "RustArray", "SliceRef", "SliceMut") }
             ?.typeArgs
             ?.singleOrNull()
     val type = expected ?: inferredElementType(boxed) ?: inferExprRenderedType(element, selfTypeName) ?: return null
@@ -53,6 +62,16 @@ private fun KotlinJ2KEmitter.renderRepeatedNumber(
         withExpectedTargetAndKind(null, NumericKind.I32) {
             normalizeArrayLengthToIntExpr(renderTypedNumericInitializer(count, NumericKind.I32, indent, selfTypeName), count, selfTypeName)
         }
+    if (list == "RustArray") {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.array.RustArray")
+        val layoutExpr = resolveRustArrayElementLayoutExpr(null, type, selfTypeName)
+        return if (isZeroLiteralExpr(element)) {
+            "RustArray.zeroed($size, $layoutExpr)"
+        } else {
+            "RustArray.filled($size, $value, $layoutExpr)"
+        }
+    }
     return "$list($size) { $value }"
 }
 

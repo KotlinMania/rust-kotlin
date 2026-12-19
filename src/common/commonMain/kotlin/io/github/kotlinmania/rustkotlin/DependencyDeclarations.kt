@@ -67,8 +67,9 @@ private fun rustTypeOf(kotlin: String): String? {
             emptyList()
         }
     return when (name) {
-        "List" -> "&[${arguments.single()}]"
-        "MutableList" -> "&mut [${arguments.single()}]"
+        "List", "SliceRef" -> "&[${arguments.single()}]"
+        "MutableList", "SliceMut" -> "&mut [${arguments.single()}]"
+        "RustArray" -> "[${arguments.single()}]"
         "Pair", "Triple" -> arguments.joinToString(", ", "(", ")")
         "Result", "RustResult" -> if (arguments.size == 2) "Result${arguments.bracketed()}" else null
         in RUST_NAMES -> RUST_NAMES.getValue(name)

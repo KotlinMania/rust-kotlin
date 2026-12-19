@@ -5269,7 +5269,10 @@ internal fun KotlinJ2KEmitter.renderBuiltinCompanionExtensionConst(
 ): String {
     val (sb, vis) = beginItemHeaderAndVisibility(renderLeadingTrivia(item, indent), item.attrs, item.vis, indent, isLocalItem)
     val ty = renderType(item.ty, selfTypeName)
-    val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
+    val expr =
+        withExpectedTargetAndKind(ty, resolveNumericKind(ty)) {
+            renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
+        }
     if (expr == "$selfTypeName.$constName") return ""
     return sb.append("${indent}${vis}val $receiver.$constName: $ty get() = $expr").toString()
 }
@@ -5505,7 +5508,10 @@ internal fun KotlinJ2KEmitter.renderGenericCompanionConstAsFn(
         val tpRendered = renderTypeParameters(implGenerics, selfTypeName = selfTypeName)
         val whereRendered = renderWhereClause(implGenerics.whereClause, selfTypeName = selfTypeName, ownerGenerics = implGenerics)
         val ty = renderType(item.ty, selfTypeName)
-        val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
+        val expr =
+            withExpectedTargetAndKind(ty, resolveNumericKind(ty)) {
+                renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
+            }
         val tpPrefix = if (tpRendered.isEmpty()) "" else "$tpRendered "
         sb.append("${indent}${vis}fun $tpPrefix$name(): $ty$whereRendered = $expr").toString()
     }
@@ -5522,7 +5528,10 @@ internal fun KotlinJ2KEmitter.renderImplItemConst(
     val (sb, vis) = beginItemHeaderAndVisibility(renderLeadingTrivia(item, indent), item.attrs, item.vis, indent, isLocalItem)
     val name = disambiguateName(rustConstIdentToKotlin(item.ident.toString()), scopeSignatures)
     val ty = renderType(item.ty, selfTypeName)
-    val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
+    val expr =
+        withExpectedTargetAndKind(ty, resolveNumericKind(ty)) {
+            renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
+        }
     val effectiveVis = if (isOverride) "${vis}override " else vis
     val assigned =
         when {

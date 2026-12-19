@@ -391,7 +391,7 @@ internal class InferredCalls(
                 if (folded !is Expr.MethodCall) return folded
                 val name = e.method.cleanIdent()
                 val type = (types!!.typeOf(e.receiver) as? RustType.Named)?.item?.takeIf(crate.index::isSlice)
-                val isOwn = type == null || name == "deref" || name == "deref_mut" || name == "clone" || crate.index.hasMethod(type, name)
+                val isOwn = type == null || name in setOf("deref", "deref_mut", "clone", "into") || crate.index.hasMethod(type, name)
                 if (!isOwn && (name == "as_ref" || name == "as_mut")) return sliceOf(folded.receiver, name == "as_mut")
                 folded.copy(
                     receiver = if (isOwn) folded.receiver else sliceOf(folded.receiver, writesSlice(name)),

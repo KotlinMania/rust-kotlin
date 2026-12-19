@@ -132,29 +132,29 @@ class PassedFunctionsTest {
     @Test
     fun aPartOfAnArrayOfLimbsIsWrittenInPlace() {
         val mont = crate("common/commonTest:mont/MontInlineTests.kt")
-        assertContains(mont, "override fun set(index: Int, element: ULong): ULong = array[index].also { array[index] = element }")
-        assertContains(mont, "}.subList(0, rInput.size)")
+        assertContains(mont, "val r1 = r.sliceMut(RangeTo(end = rInput.len()))")
+        assertContains(mont, "r1.copyFromSlice(rInput)")
         assertContains(mont, "check(r2 == expectedR)")
     }
 
     @Test
     fun aFunctionOfABodyHasTheTypeArgumentThatItsResultTells() {
         val ec = crate("common/commonTest:ec/EcInlineTests.kt")
-        assertContains(ec, "fun <E : Encoding> consumeElem(q1: Modulus, elems: List<String>, i: Usize): Elem<E> {")
-        assertContains(ec, "val x = consumeElem<E>(q, elems.asSlice(), 0u.toUsize())")
+        assertContains(ec, "fun <E : Encoding> consumeElem(q1: Modulus, elems: SliceRef<String>, i: Usize): Elem<E> {")
+        assertContains(ec, "val x = consumeElem<E>(q, elems.asSliceRef(), 0u.toUsize())")
         assertContains(ec, "val expected: TestPoint<Unencoded> = consumePoint<Unencoded>(q, \"abcd, abcdefgh\")")
     }
 
     @Test
     fun anOptionalVectorIsComparedByItsElements() {
-        assertContains(crate("common/commonTest:hkdf/HkdfInlineTests.kt"), "check(expectedPublic?.asSlice() == pair.publicKey().asRef())")
+        assertContains(crate("common/commonTest:hkdf/HkdfInlineTests.kt"), "check(expectedPublic?.asSlice().asSliceRef() == pair.publicKey().asRef())")
     }
 
     @Test
     fun aTraitOfOneInstanceOfAGenericStructIsOfTheStruct() {
         val hkdf = crate("common/commonTest:hkdf/HkdfInlineTests.kt")
         assertContains(hkdf, ") : KeyType {")
-        assertContains(hkdf, ".expand(listOf(info.asSlice()), My(out.len()))")
+        assertContains(hkdf, ".expand(RustArray.of(Vec.typeLayout(PrimitiveLayouts.U8), info), My(out.len()))")
     }
 
     private companion object {

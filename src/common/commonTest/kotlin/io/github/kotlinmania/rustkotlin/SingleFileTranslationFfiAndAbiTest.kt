@@ -1795,7 +1795,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(kernelStructs, "clsNameCtorArg: Pwstr")
         assertContains(kernelStructs, "public var clsName: Pwstr = clsNameCtorArg")
         assertContains(kernelStructs, "public var ioVal: UInt")
-        assertContains(kernelStructs, "public var majorFunction: List<DriverDispatch>")
+        assertContains(kernelStructs, "public var majorFunction: RustArray<DriverDispatch>")
         assertContains(kernelStructs, "selfRef: MutPtr = MutPtr(0L)")
         assertContains(kernelStructs, "clsName: Pwstr = MutPtr(0L)")
 

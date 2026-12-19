@@ -231,9 +231,9 @@ class Batch2avObjc2BatchDTest {
         assertContains(callerKt, "blanketDefinedIvarsHelperHasIvars<Unit, NSObject, AnyThread<*>, MyObj, MyObj>")
         assertContains(callerKt, "ivar.typeEncoding().asRef().toStr()")
         assertContains(callerKt, "ivar.optEncoding()!!.asRef().toStr()")
-        assertContains(callerKt, "cls.instanceVariables().asRef().size")
-        assertContains(callerKt, "cls.instanceVariables().asRef()[0]")
-        assertContains(callerKt, "fromUtf8Unchecked(raw.asList())")
+        assertContains(callerKt, "cls.instanceVariables().asRef().len()")
+        assertContains(callerKt, "cls.instanceVariables().asRef()[0u.toUsize()]")
+        assertContains(callerKt, "fromUtf8Unchecked(raw)")
         assertContains(callerKt, "b.convertDefinedReturn()")
     }
 }

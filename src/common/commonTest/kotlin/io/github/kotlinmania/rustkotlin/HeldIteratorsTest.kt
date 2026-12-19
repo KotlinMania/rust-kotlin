@@ -91,9 +91,9 @@ class HeldIteratorsTest {
     @Test
     fun anExactSizeIteratorIsNotErasedToCollection() {
         val limb = file("common/commonMain:limb/Limb.kt")
-        assertContains(limb, "public fun unstrippedBeBytes(limbs: List<ULong>): ExactSizeIterator<*, UByte>")
-        assertContains(limb, "limbs.asReversed().iter(),")
-        assertContains(limb, "public fun beBytes(limbs: List<ULong>): LeadingZerosStripped<UByte>")
+        assertContains(limb, "public fun unstrippedBeBytes(limbs: SliceRef<ULong>): ExactSizeIterator<*, UByte>")
+        assertContains(limb, "limbs.toList().asReversed().iter(),")
+        assertContains(limb, "public fun beBytes(limbs: SliceRef<ULong>): LeadingZerosStripped<UByte>")
         assertFalse("Collection<" in limb, limb)
     }
 
@@ -102,7 +102,7 @@ class HeldIteratorsTest {
     fun aRepeatedValueFillsWhatIsLeft() {
         val limb = file("common/commonMain:limb/Limb.kt")
         assertContains(limb, "(inputLimbs.asSequence() + generateSequence { 0uL }).iterator()")
-        assertContains(limb, "for (zipIdx in result.indices)")
+        assertContains(limb, "for (zipIdx in 0 until result.len.toInt())")
         assertContains(limb, ".rchunks(8u.toUsize()).toList()")
     }
 

@@ -452,7 +452,8 @@ methodCallPatternRules:
     arity: 0
     noTurbofish: true
     rawOrFinalReplace: "{derefRecv}.encodeToByteArray().asUByteArray()"
-    replace: "{derefRecv}.encodeToByteArray().map {{ it.toUByte() }}"
+    imports: ["{coreNs}.array.RustArray"]
+    replace: "RustArray.fromUtf8({derefRecv})"
 
   - { phase: preArg, receiver: refCellString, match: "as_str", arity: 0, noTurbofish: true, replace: "{recvAtom}.value" }
   - { phase: preArg, receiver: plainStringOrUnboundAsStr, match: "as_str", arity: 0, noTurbofish: true, replace: "{recv}" }
@@ -862,7 +863,7 @@ atomicSingleValueMethods: "store swap fetch_add fetch_sub fetch_and fetch_or fet
 stringLikeTypes: "String CharSequence StringBuilder"
 optionBorrowIdentityMethods: "as_deref as_deref_mut as_ref as_mut"
 sizedCollectionPrefixes: ["List<", "MutableList<", "Set<", "MutableSet<", "Map<", "MutableMap<", "Collection<", "ArrayDeque<"]
-intoIterCollectionPrefixes: ["Iterable<", "Collection<", "List<", "MutableList<", "Set<", "MutableSet<"]
+intoIterCollectionPrefixes: ["Iterable<", "Collection<", "List<", "MutableList<", "Set<", "MutableSet<", "SliceRef<", "SliceMut<", "RustArray<"]
 stdlibIntTypes: "Byte Short Int Long I128 Isize UByte UShort UInt ULong U128 Usize"
 
 tryIntoFromOnlyTargetsBySrc:
@@ -875,7 +876,7 @@ tryIntoFromOnlyTargetsBySrc:
   ULong: "I128 U128"
 
 coreSliceOrPtrMethods: "asPtr asMutPtr chunksMut chunks chunksExact chunksExactMut binarySearch binarySearchBy binarySearchByKey partitionPoint splitAt splitAtMut splitAtChecked splitAtMutChecked splitAtUnchecked splitAtMutUnchecked copyWithin rotateLeft rotateRight swapWithSlice"
-nonSliceCoreOwnerTypes: "MaybeUninit ConstPtr MutPtr AddressableLocal Ref MutRef SliceRef SliceMut"
+nonSliceCoreOwnerTypes: "MaybeUninit ConstPtr MutPtr AddressableLocal Ref MutRef SliceRef SliceMut RustArray"
 peekMacroMethods: "peek peek2 peek3"
 callbackWrapMethods: "map map_err and_then or_else any all filter find position take_while skip_while for_each flat_map filter_map"
 
@@ -954,7 +955,7 @@ strPrimitiveParseMethods:
 
 mapSimpleNames: "MutableMap Map LinkedHashMap HashMap"
 setSimpleNames: "MutableSet Set LinkedHashSet HashSet"
-indexedSliceBases: "List MutableList Array ArrayDeque"
+indexedSliceBases: "List MutableList Array ArrayDeque SliceRef SliceMut RustArray"
 
 nonOptionMethodNames: "ok_or ok_or_else is_ok is_err is_some is_none map_err to_lowercase to_uppercase"
 optionChainPreservingMethods: "map and_then flatten or or_else as_ref as_mut cloned copied filter"
@@ -1171,7 +1172,7 @@ rawMemoryAndLayoutIdents:
   - "read_unaligned write_unaligned read_volatile write_volatile addr_of addr_of_mut"
   - "copy_nonoverlapping NonNull TypeLayout PrimitiveLayouts"
 
-managedSliceBases: "List MutableList ArrayList String CharSequence LinearSliceView LinearMutSliceView ByteSlice MutByteSlice"
+managedSliceBases: "List MutableList ArrayList String CharSequence LinearSliceView LinearMutSliceView ByteSlice MutByteSlice SliceRef SliceMut RustArray"
 viewOffsetSliceBases: "LinearSliceView LinearMutSliceView ByteSlice MutByteSlice"
 pointerCastMethods: "cast cast_mut cast_const"
 pointerContainerWrappers: "NonNull Vec Box Unique"

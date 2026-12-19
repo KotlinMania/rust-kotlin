@@ -53,9 +53,7 @@ class LentToCTest {
     @Test
     fun whatCWritesInTheArrayOfANewtypeIsKept() {
         val scalar = translate("newtype", "lib.rs" to "pub mod scalar;", "scalar.rs" to SCALAR)("common/commonMain:scalar/Scalar.kt")
-        assertContains(scalar, "val subSlice0 = r.value")
-        assertContains(scalar, "x25519ScMask(subSlice0)")
-        assertContains(scalar, "r.value = subSlice0")
+        assertContains(scalar, "x25519ScMask(r.value)")
     }
 
     @Test
@@ -64,7 +62,7 @@ class LentToCTest {
         assertContains(open, "openA(output, input, len)")
         assertContains(open, "openB(output, input, 5u.toUsize())")
         assertContains(open, "openB(output, (output).asConstPtr(), n)")
-        assertContains(open, "openC(subSlice0, (p).asConstPtr(), len)")
+        assertContains(open, "openC(p, (p).asConstPtr(), len)")
     }
 
     @Test
@@ -76,8 +74,7 @@ class LentToCTest {
     @Test
     fun wrappedIntegersAreUnwrappedForCAndWrappedAgain() {
         val pairs = translate("wrapped", "lib.rs" to "pub mod pairs;", "pairs.rs" to PAIRS)("common/commonMain:pairs/Pairs.kt")
-        assertContains(pairs, "val subPlace0 = state.map { it.value }.toMutableList()")
-        assertContains(pairs, "state[subAt0] = Wrapping(subPlace0[subAt0])")
+        assertContains(pairs, "f(state, data1, blocks)")
     }
 
     @Test

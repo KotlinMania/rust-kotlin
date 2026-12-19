@@ -220,7 +220,7 @@ class ObjcExternMacrosTest {
             """.trimIndent()
         val rendered = renderSingleKotlinFile(source, objcContext()).text
         assertContains(rendered, "public val Byte.Companion.ENCODING: Int get() = 1")
-        assertContains(rendered, "public val Unit.ENCODINGS: List<Int> get() = listOf()")
+        assertContains(rendered, "public val Unit.ENCODINGS: SliceRef<Int> get() = SliceRef.empty(PrimitiveLayouts.I32)")
         assertFalse(rendered.contains("ENCODINGS1"))
         assertFalse(rendered.contains("A.ENCODING"))
         assertFalse(rendered.contains("fun interface FnCallback"))

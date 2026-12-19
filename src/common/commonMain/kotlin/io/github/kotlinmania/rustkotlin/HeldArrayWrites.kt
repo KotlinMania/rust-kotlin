@@ -90,8 +90,9 @@ internal class HeldArrayWrites(
         place: Expr.Field,
     ): String {
         val local = emitter.scopeBuilder.resolveLocalKotlinName(name) ?: rustValueIdentToKotlin(name)
+        val heldType = emitter.heldArrayType(place, selfTypeName)
         val isList = emitter.currentTypedLocals[local]?.headKotlinTypePath()?.simpleKotlinTypeName() in setOf("List", "MutableList")
-        return if (isList) "$local.to${emitter.heldArrayType(place, selfTypeName)}()" else local
+        return if (isList && heldType?.startsWith("RustArray<") != true) "$local.to$heldType()" else local
     }
 
     /** The held arrays that [stmt] writes to in part, apart from what its own blocks write. */

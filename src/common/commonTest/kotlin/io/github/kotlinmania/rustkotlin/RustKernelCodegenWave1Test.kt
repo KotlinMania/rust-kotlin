@@ -161,7 +161,7 @@ class RustKernelCodegenWave1Test {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.MutRef")
         assertContains(kt, "fun bump(c: MutRef<Int>)")
         assertContains(kt, "withStackFrame { stackFrame ->")
-        assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.size)")
+        assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.len.toInt())")
         assertContains(kt, "stackFrame.alloc(PrimitiveLayouts.I32, 41)")
         assertContains(kt, ".writeCopyFrom(src)")
         assertFalse(kt.contains("AddressableArrayLocal"), kt)

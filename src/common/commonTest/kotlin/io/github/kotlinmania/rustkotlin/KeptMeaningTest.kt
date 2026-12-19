@@ -66,9 +66,9 @@ class KeptMeaningTest {
         assertContains(der, "matchVal == null -> ")
         assertFalse("!= null &&" in der, der)
         val sha = read("common/commonMain:sha/Sha.kt")
-        assertContains(sha, "UByteArray((TWICE + 1u).toIndex())")
-        assertContains(sha, "PrimitiveArrayLayouts.uLongArray((3u.toUsize() * Limbs.MAX).toIndex())")
-        assertContains(sha, "PrimitiveArrayLayouts.uLongArray(n.toIndex())")
+        assertContains(sha, "RustArray.zeroed((TWICE + 1u).toIndex(), PrimitiveLayouts.U8)")
+        assertContains(sha, "RustArray.zeroed((3u.toUsize() * Limbs.MAX).toIndex(), PrimitiveLayouts.U64)")
+        assertContains(sha, "RustArray.typeLayout(PrimitiveLayouts.U64, n.toIndex())")
         assertContains(sha, "(hi * 0x10u.toUByte()).toUByte() or lo")
         assertContains(sha, "@Suppress(\"UNCHECKED_CAST\")\n    val a1 = tupleVal1[0] as W32")
     }
@@ -77,8 +77,8 @@ class KeptMeaningTest {
     fun aWriteThroughThePartsOfASliceReachesTheArray() {
         val counter = translate("parts", "lib.rs" to "pub mod counter;", "counter.rs" to COUNTER)("common/commonMain:counter/Counter.kt")
         assertContains(counter, "val elements = this.value")
-        assertContains(counter, "elements[elements.size.toUsize() - 4u] = ")
-        assertContains(counter, "elements[elements.size.toUsize() - 1u] = ")
+        assertContains(counter, "elements[elements.len() - 4u],")
+        assertContains(counter, "elements[elements.len() - 1u] = ")
     }
 
     @Test
@@ -98,14 +98,14 @@ class KeptMeaningTest {
     @Test
     fun aListThatAMethodTakesAsAnArrayIsWrittenBack() {
         val packet = translate("packet", "lib.rs" to "pub mod packet;", "packet.rs" to PACKET)("common/commonMain:packet/Packet.kt")
-        assertContains(packet, "val subSlice0 = len.toUByteArray()")
-        assertContains(packet, "len[subIdx0] = subSlice0[subIdx0]")
+        assertContains(packet, "val (len: SliceMut<UByte>, rest) = split(plaintext, 4u.toUsize())")
+        assertContains(packet, "cipher.encryptBlock(len, 4u.toUsize())")
     }
 
     @Test
     fun whatTheTestsOfEveryArchitectureCallIsCommon() {
         val read = translate("tested", "lib.rs" to "pub mod arch;", "arch.rs" to ARCH)
-        assertContains(read("common/commonMain:arch/Arch.kt"), "public fun words(counter: UIntArray): UIntArray")
+        assertContains(read("common/commonMain:arch/Arch.kt"), "public fun words(counter: RustArray<UInt>): RustArray<UInt>")
         assertContains(read("common/commonMain:arch/Arch.kt"), "public expect fun width(): UInt")
         assertContains(read("targets/aarch64/aarch64Main:arch/ArchAarch64.kt"), "public actual fun width(): UInt = 2u")
     }
@@ -113,15 +113,15 @@ class KeptMeaningTest {
     @Test
     fun aFunctionOfAnEnumIsNotTheVariantOfThatName() {
         val failure = translate("variant", "lib.rs" to "pub mod failure;", "failure.rs" to FAILURE)("common/commonMain:failure/Failure.kt")
-        assertContains(failure, "public fun make(p: List<UByte>): Failure = Failure.partial(p)")
-        assertContains(failure, "Failure.partialInner(p.size.toUsize())")
+        assertContains(failure, "public fun make(p: SliceRef<UByte>): Failure = Failure.partial(p)")
+        assertContains(failure, "Failure.partialInner(p.len())")
     }
 
     @Test
     fun anImplementationBesideTheModuleOfItsTypeIsKept() {
         val plain = translate("beside", "lib.rs" to "pub mod plain;", "plain.rs" to PLAIN)("common/commonMain:plain/Plain.kt")
         assertContains(plain, "public open fun size(): Usize =")
-        assertContains(plain, "public fun fromSlice(padding: List<UByte>?): Plain =")
+        assertContains(plain, "public fun fromSlice(padding: SliceRef<UByte>?): Plain =")
     }
 
     @Test

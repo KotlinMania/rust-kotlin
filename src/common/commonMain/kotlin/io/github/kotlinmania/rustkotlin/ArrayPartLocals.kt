@@ -43,13 +43,23 @@ internal class ArrayRange(
 }
 
 /** The indices of [list], the Kotlin text of [expr], by the type that it is indexed by: a `Vec` takes a `usize`. */
-internal fun KotlinJ2KEmitter.indicesOf(expr: Expr, list: String, selfTypeName: String?): String =
-    if (isLibraryVec(inferExprRenderedType(expr, selfTypeName))) {
-        recordMemberResolvedCoreExt("len")
-        "0u.toUsize() until $list.len()"
-    } else {
-        "$list.indices"
+internal fun KotlinJ2KEmitter.indicesOf(expr: Expr, list: String, selfTypeName: String?): String {
+    val inferred = inferExprRenderedType(expr, selfTypeName)
+    return when {
+        isLibraryVec(inferred) -> {
+            recordMemberResolvedCoreExt("len")
+            "0u.toUsize() until $list.len()"
+        }
+        !headerContext.rawAbiMode &&
+            inferred
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.asKotlinRenderedType()
+                ?.simpleName in setOf("SliceRef", "SliceMut", "RustArray") ->
+            "0u.toUsize() until $list.len"
+        else -> "$list.indices"
     }
+}
 
 /** Whether [type] is the library's `Vec` where its functions take a `usize` as they do in Rust. */
 internal fun KotlinJ2KEmitter.isLibraryVec(type: String?): Boolean =
@@ -128,7 +138,10 @@ internal fun KotlinJ2KEmitter.renderWrittenPart(
     mutableArrayPart(borrow, indent, selfTypeName)?.let { return it.value }
     val type = expandValueAlias(inferExprRenderedType(part.expr, selfTypeName))?.trim() ?: return null
     val isVec = type.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
-    return if (isVec || liveArrayViewType(type) != null) renderExpr(borrow, indent, selfTypeName) else null
+    val isNativeMutSlice =
+        !headerContext.rawAbiMode &&
+            type.asKotlinRenderedType()?.simpleName in setOf("SliceMut", "RustArray")
+    return if (isVec || isNativeMutSlice || liveArrayViewType(type) != null) renderExpr(borrow, indent, selfTypeName) else null
 }
 
 /** `array[range].fill(x)`: Kotlin's own function for a range of an array. */

@@ -269,7 +269,7 @@ class Batch2bcObjc2BatchKTest {
         val kt = translateRustSourceToKotlin(recognizeRust(rs), FileHeaderContext("io.github.kotlinmania.sample", "io.github.kotlinmania.sample"))
         assertContains(kt, "Bool.YES.asRaw().toUsize()")
         assertFalse("Bool.YES: Self" in kt, kt)
-        assertContains(kt, "emptyList<Encoding>()")
+        assertContains(kt, "SliceRef<Encoding>")
         assertContains(kt, "b.cls.asPtr().cast()")
         assertContains(kt, "Retained.fromRaw<CustomObject>(rawFn())")
         assertContains(kt, "id((-3).toByte()) == expectedI8")

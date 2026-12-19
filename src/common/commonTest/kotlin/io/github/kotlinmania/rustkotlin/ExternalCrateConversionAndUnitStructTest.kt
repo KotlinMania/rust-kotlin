@@ -43,24 +43,24 @@ class ExternalCrateConversionAndUnitStructTest {
             translate(
                 source,
                 mapOf(
-                    "Input.from#1" to listOf("List<UByte>"),
-                    "Input.fromUByteSlice#1" to listOf("List<UByte>"),
+                    "Input.from#1" to listOf("SliceRef<UByte>"),
+                    "Input.fromUByteSlice#1" to listOf("SliceRef<UByte>"),
                 ),
             )
         assertContains(kt, "import $libraryNs.input.Input")
-        assertContains(kt, "val input: Input = Input.fromUByteSlice(slice)")
+        assertContains(kt, "val input: Input = Input.from(slice)")
         assertFalse(".into()" in kt, kt)
     }
 
     @Test
     fun intoCallsFromWhenTheLibraryHasOnlyTheFromImpl() {
-        val kt = translate(source, mapOf("Input.from#1" to listOf("List<UByte>")))
+        val kt = translate(source, mapOf("Input.from#1" to listOf("SliceRef<UByte>")))
         assertContains(kt, "val input: Input = Input.from(slice)")
     }
 
     @Test
     fun intoIsLeftAloneWhenTheLibraryHasNoFromForTheValue() {
-        val kt = translate(source, mapOf("Input.from#1" to listOf("List<UInt>")))
+        val kt = translate(source, mapOf("Input.from#1" to listOf("SliceRef<UInt>")))
         assertContains(kt, "slice.into()")
     }
 

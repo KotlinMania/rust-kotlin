@@ -266,7 +266,7 @@ class SingleFileTranslationSynAndMacrosTest {
         assertTrue(helperPos >= 0 && helperPos < callPos)
         assertContains(kt, "closure@{ x ->")
         assertContains(kt, "return@closure true")
-        assertEquals(2, Regex("ArrayDeque\\(items\\)\\.removeFirstOrNull\\(\\)").findAll(kt).count())
+        assertEquals(2, Regex("items\\.iter\\(\\)\\.next\\(\\)").findAll(kt).count())
         assertContains(kt, "(if (step > 0u && !anyZero) 1u else 0u).toUByte()")
     }
 
@@ -478,7 +478,7 @@ class SingleFileTranslationSynAndMacrosTest {
             }
             """.trimIndent()
         val spanKt = renderSingleKotlinFile(spanSource, spanHeader).text
-        assertEquals(9, Regex("public fun (Span|List<Span>|DelimSpan)\\.intoSpans").findAll(spanKt).count())
+        assertEquals(9, Regex("public fun (Span|RustArray<Span>|DelimSpan)\\.intoSpans").findAll(spanKt).count())
         assertContains(spanKt, "import io.github.kotlinmania.procmacro2.DelimSpan")
 
         val spannedHeader = synHeader("spanned.rs")
@@ -1025,7 +1025,7 @@ class SingleFileTranslationSynAndMacrosTest {
 
         assertContains(kt, "// Preserve '🦀' in line comments")
         assertContains(kt, "Triple('\\'', 0x1f980, 0x1f63b)")
-        assertContains(kt, "List(4) { 0x1f680 }")
+        assertContains(kt, "RustArray.filled(4, 0x1f680, PrimitiveLayouts.I32)")
         assertContains(kt, "\"keep '🦀' inside raw string\"")
         assertContains(kt, "\"keep '😻' inside cooked string\"")
         assertFalse(kt.contains("\\uf980"))

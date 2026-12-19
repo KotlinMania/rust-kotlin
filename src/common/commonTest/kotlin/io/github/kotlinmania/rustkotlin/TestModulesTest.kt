@@ -105,7 +105,7 @@ class TestModulesTest {
     @Test
     fun aMemberThatOnlyTestsCompileIsAnExtensionInTheTests() {
         val key = members("common/commonTest:key/KeyInlineTests.kt")
-        assertContains(key, "public fun Key.bytesForTest(): List<UByte> = this.bytes.asList()")
+        assertContains(key, "public fun Key.bytesForTest(): SliceRef<UByte> = this.bytes")
         assertContains(key, "public fun Key.signDuringTest(n: UInt): UInt = this.sign(n)")
         assertContains(members("common/commonTest:bb/boolmask/BoolmaskInlineTests.kt"), "public val BoolMask.Companion.TRUE: BoolMask get() = BoolMask(ULong.MAX_VALUE)")
         assertFalse("bytesForTest" in members("common/commonMain:key/Key.kt"))
@@ -125,26 +125,26 @@ class TestModulesTest {
     @Test
     fun twoFunctionsThatAnUnderscoreTellsApartKeepTwoNames() {
         val kinds = keys("common/commonTest:kinds/KindsInlineTests.kt")
-        assertContains(kinds, "internal fun x25519(privateKey: List<UByte>, publicKey: List<UByte>): Vec<UByte, Global> = x25519Inner(privateKey, publicKey).unwrap()")
-        assertContains(kinds, "internal fun x25519Inner(privateKey: List<UByte>, publicKey: List<UByte>): Result<Vec<UByte, Global>, Unspecified> {")
+        assertContains(kinds, "internal fun x25519(privateKey: SliceRef<UByte>, publicKey: SliceRef<UByte>): Vec<UByte, Global> = x25519Inner(privateKey, publicKey).unwrap()")
+        assertContains(kinds, "internal fun x25519Inner(privateKey: SliceRef<UByte>, publicKey: SliceRef<UByte>): Result<Vec<UByte, Global>, Unspecified> {")
     }
 
     @Test
     fun aTypeArgumentThatIsOnlyConvertedIsTheSlice() {
         val sources = keys("common/commonMain:keys/Keys.kt")
-        assertContains(sources, "public fun UnparsedPublicKey<List<UByte>>.verify(message: List<UByte>, signature: List<UByte>): Result<Unit, Unspecified> =")
-        assertContains(sources, "public fun from(aad: List<UByte>): Aad<List<UByte>> = Aad(aad)")
+        assertContains(sources, "public fun UnparsedPublicKey<SliceRef<UByte>>.verify(message: SliceRef<UByte>, signature: SliceRef<UByte>): Result<Unit, Unspecified> =")
+        assertContains(sources, "public fun from(aad: SliceRef<UByte>): Aad<SliceRef<UByte>> = Aad(aad)")
         val tests = keys("common/commonTest:keys/KeysInlineTests.kt")
-        assertContains(tests, "UnparsedPublicKey.new(A, publicKey.asSlice()).verify(msg.asSlice(), msg.asSlice())")
-        assertContains(tests, "val key = UnparsedPublicKey.new(A, ubyteArrayOf(0x01u.toUByte(), 0x02u.toUByte(), 0x03u.toUByte()).asList())")
-        assertContains(random("common/commonTest:signature/SignatureInlineTests.kt"), "UnparsedPublicKey.new(1u.toUByte(), publicKey.asSlice()).verify(msg.asSlice(), sig.asSlice())")
+        assertContains(tests, "UnparsedPublicKey.new(A, publicKey).verify(msg.asSliceRef(), msg.asSliceRef())")
+        assertContains(tests, "val key = UnparsedPublicKey.new(A, RustArray.of(PrimitiveLayouts.U8, 0x01u.toUByte(), 0x02u.toUByte(), 0x03u.toUByte()))")
+        assertContains(random("common/commonTest:signature/SignatureInlineTests.kt"), "UnparsedPublicKey.new(1u.toUByte(), publicKey).verify(msg.asSliceRef(), sig.asSliceRef())")
     }
 
     @Test
     fun aVectorThatGrowsIsLentAsWhatTheFunctionAsks() {
         val tests = keys("common/commonTest:keys/KeysInlineTests.kt")
-        assertContains(tests, "key.sealInPlaceAppendTag(Aad.from(aad.asSlice()), run { val grownVec = inOut; object : AsMut<MutableList<UByte>>, Extend<UByte> {")
-        assertContains(tests, "openWithin({ inOut: MutableList<UByte>, from: RangeFrom<Usize> -> key.openWithin(inOut, from) }).unwrap()")
+        assertContains(tests, "key.sealInPlaceAppendTag(Aad.from(aad), run { val grownVec = inOut; object : AsMut<SliceMut<UByte>>, Extend<UByte> {")
+        assertContains(tests, "openWithin({ inOut: SliceMut<UByte>, from: RangeFrom<Usize> -> key.openWithin(inOut, from) }).unwrap()")
     }
 
     @Test
@@ -156,8 +156,8 @@ class TestModulesTest {
 
     @Test
     fun aMethodThatEveryTypeOfATraitHasIsFound() {
-        assertContains(random("common/commonMain:rand/Rand.kt"), "public fun fill(dest: MutableList<UByte>): Result<Unit, Unspecified> = this.fillImpl(dest)")
-        assertContains(random("common/commonTest:agreement/AgreementInlineTests.kt"), "check(rng.fill(run { val lentVec = buf; object : AbstractMutableList<UByte>() {")
+        assertContains(random("common/commonMain:rand/Rand.kt"), "public fun fill(dest: SliceMut<UByte>): Result<Unit, Unspecified> = this.fillImpl(dest)")
+        assertContains(random("common/commonTest:agreement/AgreementInlineTests.kt"), "check(rng.fill(buf.asSliceMut()).isOk())")
     }
 
     @Test
@@ -176,13 +176,13 @@ class TestModulesTest {
     @Test
     fun anArrayKeepsItsValueWhenTheNameItCameFromIsWritten() {
         val functions = copies("common/commonMain:bb/BbFunctions.kt")
-        assertContains(functions, "    val before = block.copyOf()\n")
-        assertContains(functions, Regex("""val chosen =\s+\(if \(pick\) \{\s+block\s+\} else \{\s+seed\s+\}\)\.copyOf\(\)"""))
+        assertContains(functions, "    val before = block.copy()\n")
+        assertContains(functions, Regex("""val chosen =\s+\(if \(pick\) \{\s+block\s+\} else \{\s+seed\s+\}\)\.copy\(\)"""))
         assertContains(functions, "    val last = block\n")
         val tests = copies("common/commonTest:bb/BbInlineTests.kt")
-        assertContains(tests, Regex("""\} else \{\s+out\s+\}\)\.copyOf\(\)"""))
-        assertContains(tests, "check((refOut).contentEquals(out))")
-        assertContains(tests, ".expose()[0] and 0x0fu.toUByte()) == 0u.toUByte()")
+        assertContains(tests, Regex("""\} else \{\s+out\s+\}\)\.copy\(\)"""))
+        assertContains(tests, "check(refOut == out)")
+        assertContains(tests, ".expose()[0u.toUsize()] and 0x0fu.toUByte()) == 0u.toUByte()")
     }
 
     private companion object {

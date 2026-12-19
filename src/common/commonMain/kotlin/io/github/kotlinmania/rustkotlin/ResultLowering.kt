@@ -653,6 +653,12 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
     val rawRewrittenRhs = rewriteEmptyListEqualitySide(rawRhs, effectiveLeftType)
     val leftIsStdVec = effectiveLeftType?.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
     val rightIsStdVec = effectiveRightType?.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
+    val leftIsNativeSlice =
+        !headerContext.rawAbiMode &&
+            cleanLeftType?.asKotlinRenderedType()?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
+    val rightIsNativeSlice =
+        !headerContext.rawAbiMode &&
+            cleanRightType?.asKotlinRenderedType()?.simpleName in setOf("SliceRef", "SliceMut", "RustArray")
     val leftIsListLike =
         cleanLeftType?.asKotlinRenderedType()?.simpleName in setOf("List", "MutableList") ||
             rawRewrittenLhs.startsWith("listOf(") ||
@@ -664,28 +670,48 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
             rawRewrittenRhs.startsWith("emptyList<") ||
             rawRewrittenRhs == "emptyList()"
     val lhs =
-        if (leftIsStdVec && rightIsListLike && !rawRewrittenLhs.endsWith(".asSlice()")) {
-            val atom =
-                if (rawRewrittenLhs.endsWith(".deref()") || isAtomicPostfixReceiver(left, rawRewrittenLhs)) {
-                    rawRewrittenLhs
-                } else {
-                    "($rawRewrittenLhs)"
-                }
-            "$atom.asSlice()"
-        } else {
-            rawRewrittenLhs
+        when {
+            leftIsStdVec && rightIsNativeSlice && !rawRewrittenLhs.endsWith(".asSliceRef()") -> {
+                val atom =
+                    if (rawRewrittenLhs.endsWith(".deref()") || isAtomicPostfixReceiver(left, rawRewrittenLhs)) {
+                        rawRewrittenLhs
+                    } else {
+                        "($rawRewrittenLhs)"
+                    }
+                "$atom.asSliceRef()"
+            }
+            leftIsStdVec && rightIsListLike && !rawRewrittenLhs.endsWith(".asSlice()") -> {
+                val atom =
+                    if (rawRewrittenLhs.endsWith(".deref()") || isAtomicPostfixReceiver(left, rawRewrittenLhs)) {
+                        rawRewrittenLhs
+                    } else {
+                        "($rawRewrittenLhs)"
+                    }
+                "$atom.asSlice()"
+            }
+            else -> rawRewrittenLhs
         }
     val rhs =
-        if (rightIsStdVec && leftIsListLike && !rawRewrittenRhs.endsWith(".asSlice()")) {
-            val atom =
-                if (rawRewrittenRhs.endsWith(".deref()") || isAtomicPostfixReceiver(right, rawRewrittenRhs)) {
-                    rawRewrittenRhs
-                } else {
-                    "($rawRewrittenRhs)"
-                }
-            "$atom.asSlice()"
-        } else {
-            rawRewrittenRhs
+        when {
+            rightIsStdVec && leftIsNativeSlice && !rawRewrittenRhs.endsWith(".asSliceRef()") -> {
+                val atom =
+                    if (rawRewrittenRhs.endsWith(".deref()") || isAtomicPostfixReceiver(right, rawRewrittenRhs)) {
+                        rawRewrittenRhs
+                    } else {
+                        "($rawRewrittenRhs)"
+                    }
+                "$atom.asSliceRef()"
+            }
+            rightIsStdVec && leftIsListLike && !rawRewrittenRhs.endsWith(".asSlice()") -> {
+                val atom =
+                    if (rawRewrittenRhs.endsWith(".deref()") || isAtomicPostfixReceiver(right, rawRewrittenRhs)) {
+                        rawRewrittenRhs
+                    } else {
+                        "($rawRewrittenRhs)"
+                    }
+                "$atom.asSlice()"
+            }
+            else -> rawRewrittenRhs
         }
     renderSequenceEquality(left to lhs, comparedType(left, lhs, selfType), right to rhs, comparedType(right, rhs, selfType), negate)?.let { return it }
     renderNullLiteralEqualityFold(lhs, rhs, negate)?.let { return it }

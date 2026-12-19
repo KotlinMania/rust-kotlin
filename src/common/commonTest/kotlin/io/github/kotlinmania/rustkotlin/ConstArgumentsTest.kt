@@ -59,12 +59,12 @@ class ConstArgumentsTest {
     @Test
     fun aTypeHoldsItsLengthAndItsFunctionsAreGivenIt() {
         val chunks = demo("declarations")("common/commonMain:chunks/Chunks.kt")
-        assertContains(chunks, "public var value: List<T>,\n    public val n: Usize,\n)")
+        assertContains(chunks, "public var value: SliceRef<T>,\n    public val n: Usize,\n)")
         assertContains(chunks, "public open fun clone(): Chunks<T> = Chunks(value, n)")
-        assertContains(chunks, "public fun <T> asChunks(slice: List<T>, n: Usize): Pair<Chunks<T>, List<T>> {")
+        assertContains(chunks, "public fun <T> asChunks(slice: SliceRef<T>, n: Usize): Pair<Chunks<T>, SliceRef<T>> {")
         assertContains(chunks, "return Pair(Chunks(chunks, n), rest)")
         assertContains(chunks, "return Part(data = data, len = len)")
-        assertContains(chunks, "public fun zeroed(n: Usize): Table = Table(ULongArray(n.toIndex()) { 0uL }, n)")
+        assertContains(chunks, "public fun zeroed(n: Usize): Table = Table(RustArray.zeroed(n.toIndex(), PrimitiveLayouts.U64), n)")
     }
 
     @Test
@@ -86,8 +86,8 @@ class ConstArgumentsTest {
     @Test
     fun aTraitsFunctionForAnArrayIsGivenItsLength() {
         val lib = translate("arrays", "lib.rs" to ARRAYS)("common/commonMain:DemoFunctions.kt")
-        assertContains(lib, "public fun three(): UByteArray = fresh<UByteArray>({ zeroedUByteArrayn(3u.toUsize()) })")
-        assertContains(lib, "public fun zeroedUByteArrayn(n: Usize): UByteArray = UByteArray(n.toIndex()) { 0u.toUByte() }")
+        assertContains(lib, "public fun three(): RustArray<UByte> = fresh<RustArray<UByte>>({ zeroedUByteArrayn(3u.toUsize()) })")
+        assertContains(lib, "public fun zeroedUByteArrayn(n: Usize): RustArray<UByte> = RustArray.zeroed(n.toIndex(), PrimitiveLayouts.U8)")
     }
 
     private companion object {

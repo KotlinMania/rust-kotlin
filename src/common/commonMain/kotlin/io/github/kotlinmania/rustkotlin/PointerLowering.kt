@@ -1586,6 +1586,12 @@ private class SourcePointerLayoutResolver(
             val elemRendered = emitter.renderType(resolved.elem, selfType)
             val length = emitter.renderUsize(resolved.len, "", selfType)
             val lengthInt = emitter.normalizeArrayLengthToIntExpr(length, resolved.len, selfType)
+            if (!emitter.headerContext.rawAbiMode) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                val elementLayout = resolve(resolved.elem, selfType, available, substitutions, visiting + rendered) ?: return null
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.array.RustArray")
+                return "RustArray.typeLayout($elementLayout, $lengthInt)"
+            }
             val primFactory = emitter.primitiveArrayLayoutFactory(resolved.elem, elemRendered, emitter.activeCfgProfile.pointerWidth.toLong())
             if (primFactory != null) {
                 return importMem("PrimitiveArrayLayouts", "PrimitiveArrayLayouts.$primFactory($lengthInt)")
