@@ -2641,4 +2641,84 @@ class TranslatorSemanticsFixesTest {
         assertContains(kt, "this.putU8(b)")
         assertFalse("this.deref().putU8" in kt, kt)
     }
+
+    @Test
+    fun bytesWave6TraitDefaultSelfTakeAdapter() {
+        val out =
+            translateCrate(
+                "bytes-wave6-take-adapter",
+                "lib.rs" to
+                    """
+                    pub mod buf;
+                    pub mod bytes_mut;
+                    pub use buf::{Buf, BufMut};
+                    pub use bytes_mut::BytesMut;
+                    """.trimIndent(),
+                "buf/mod.rs" to
+                    """
+                    mod buf_impl;
+                    mod buf_mut;
+                    mod take;
+                    pub use buf_impl::Buf;
+                    pub use buf_mut::BufMut;
+                    pub use take::Take;
+                    """.trimIndent(),
+                "buf/buf_impl.rs" to
+                    """
+                    use super::Take;
+
+                    pub trait Buf {
+                        fn remaining(&self) -> usize;
+                        fn chunk(&self) -> &[u8];
+                        fn advance(&mut self, cnt: usize);
+                        fn copy_to_bytes(&mut self, len: usize) -> crate::BytesMut {
+                            use super::BufMut;
+                            let mut ret = crate::BytesMut::with_capacity(len);
+                            ret.put(self.take(len));
+                            ret
+                        }
+                        fn take(self, limit: usize) -> Take<Self> where Self: Sized {
+                            Take { inner: self, limit }
+                        }
+                    }
+                    """.trimIndent(),
+                "buf/buf_mut.rs" to
+                    """
+                    pub unsafe trait BufMut {
+                        fn remaining_mut(&self) -> usize;
+                        fn put<T: super::Buf>(&mut self, mut _src: T) where Self: Sized {}
+                    }
+                    """.trimIndent(),
+                "buf/take.rs" to
+                    """
+                    use super::Buf;
+
+                    pub struct Take<T> {
+                        pub inner: T,
+                        pub limit: usize,
+                    }
+
+                    impl<T: Buf> Buf for Take<T> {
+                        fn remaining(&self) -> usize { self.inner.remaining().min(self.limit) }
+                        fn chunk(&self) -> &[u8] { self.inner.chunk() }
+                        fn advance(&mut self, cnt: usize) { self.inner.advance(cnt); }
+                    }
+                    """.trimIndent(),
+                "bytes_mut.rs" to
+                    """
+                    use crate::buf::BufMut;
+
+                    pub struct BytesMut;
+                    impl BytesMut {
+                        pub fn with_capacity(_n: usize) -> BytesMut { BytesMut }
+                    }
+                    unsafe impl BufMut for BytesMut {
+                        fn remaining_mut(&self) -> usize { 0 }
+                        fn put<T: crate::buf::Buf>(&mut self, mut _src: T) where Self: Sized {}
+                    }
+                    """.trimIndent(),
+            )
+        val bufImpl = out("common/commonMain:buf/bufimpl/BufImpl.kt")
+        assertContains(bufImpl, "ret.put(this.take(len).asBuf())")
+    }
 }

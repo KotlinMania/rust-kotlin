@@ -5577,7 +5577,10 @@ internal fun KotlinJ2KEmitter.resolveSignatureRequiredTraitForArg(
                 }
             }
             for (pred in sigGenerics.wherePredicatesList()) {
-                if (pred is WherePredicate.TypePredicate && renderType(pred.boundedTy, selfTypeName) == identKt) {
+                if (pred is WherePredicate.TypePredicate &&
+                    singleUnqualifiedPathIdent(unwrapSynType(pred.boundedTy)) != "Self" &&
+                    renderType(pred.boundedTy, selfTypeName = null) == identKt
+                ) {
                     pred.bounds.toList().forEach(::recordTraitBound)
                 }
             }
@@ -5729,7 +5732,10 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
                 }
             }
             for (pred in sigGenerics.wherePredicatesList()) {
-                if (pred is WherePredicate.TypePredicate && renderType(pred.boundedTy, selfTypeName) == identKt) {
+                if (pred is WherePredicate.TypePredicate &&
+                    singleUnqualifiedPathIdent(unwrapSynType(pred.boundedTy)) != "Self" &&
+                    renderType(pred.boundedTy, selfTypeName = null) == identKt
+                ) {
                     pred.bounds.toList().forEach(::recordTraitBound)
                 }
             }
