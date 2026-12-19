@@ -2719,6 +2719,7 @@ class TranslatorSemanticsFixesTest {
                     """.trimIndent(),
             )
         val bufImpl = out("common/commonMain:buf/bufimpl/BufImpl.kt")
+        assertContains(bufImpl, "public interface Buf<T : Buf<T>>")
         assertContains(bufImpl, "ret.put(this.take(len).asBuf())")
     }
 }

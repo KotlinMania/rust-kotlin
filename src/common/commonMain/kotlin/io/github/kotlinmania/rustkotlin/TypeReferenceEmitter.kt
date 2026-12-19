@@ -3935,7 +3935,7 @@ internal fun KotlinJ2KEmitter.isPrimitiveOnlyLocalTrait(ktTrait: String): Boolea
         }
 }
 
-private fun synTypeHasSelfInsideInvariantTypeArg(ty: SynType): Boolean =
+internal fun synTypeHasSelfInsideInvariantTypeArg(ty: SynType): Boolean =
     when (val u = unwrapSynType(ty)) {
         is SynType.Reference -> synTypeHasSelfInsideInvariantTypeArg(u.elem)
         is SynType.Ptr -> synTypeHasSelfInsideInvariantTypeArg(u.elem)

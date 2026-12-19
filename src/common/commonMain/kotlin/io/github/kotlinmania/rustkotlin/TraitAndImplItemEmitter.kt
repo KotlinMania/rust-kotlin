@@ -2837,8 +2837,25 @@ private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
             .filterIsInstance<TraitItem.Fn>()
             .mapNotNull { it.default }
     if (defaultBlocks.isEmpty()) return Triple(emptyList(), emptySet(), false)
+    val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
+    val selfWrappingAdapterMethods =
+        item.items
+            .filterIsInstance<TraitItem.Fn>()
+            .filter { !traitItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() }
+            .mapNotNull { tItem ->
+                val retSyn = (tItem.sig.output as? ReturnType.TypeReturn)?.ty ?: return@mapNotNull null
+                if (!synTypeHasSelfInsideInvariantTypeArg(retSyn)) return@mapNotNull null
+                val wrapperSimple = unwrapSynType(retSyn).unqualifiedPath()?.lastKotlinTypeName() ?: return@mapNotNull null
+                val hasAdapter =
+                    "$wrapperSimple.as$traitName" in headerContext.crateCompanionExtensionSubpackages ||
+                        scopeItems.filterIsInstance<Item.Impl>().any { impl ->
+                            isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (wrapperSimple to traitName)
+                        }
+                if (hasAdapter) tItem.sig.cleanFnName() else null
+            }.toSet()
     val calledFns = linkedSetOf<String>()
     var callsTraitMethodOnNonSelf = false
+    var callsSelfWrappingAdapter = false
     var hasAnyMethodCall = false
     val visitor =
         object : ScopedBlockAstVisitor() {
@@ -2854,15 +2871,18 @@ private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
                 if (!isSelfReceiver && rawMethod in traitInstanceMethodRawNames) {
                     callsTraitMethodOnNonSelf = true
                 }
+                if (isSelfReceiver && rawMethod in selfWrappingAdapterMethods) {
+                    callsSelfWrappingAdapter = true
+                }
                 super.visitExprMethodCall(e)
             }
         }
     for (blk in defaultBlocks) visitor.visitBlock(blk)
-    if (calledFns.isEmpty() && !callsTraitMethodOnNonSelf && !(hasAnyMethodCall && assocTypeNames.isNotEmpty())) {
+    if (calledFns.isEmpty() && !callsTraitMethodOnNonSelf && !callsSelfWrappingAdapter && !(hasAnyMethodCall && assocTypeNames.isNotEmpty())) {
         return Triple(emptyList(), emptySet(), false)
     }
 
-    var requiresSelfBound = callsTraitMethodOnNonSelf
+    var requiresSelfBound = callsTraitMethodOnNonSelf || callsSelfWrappingAdapter
     val assocSet = assocTypeNames.toSet()
     val requiredAssocs = linkedSetOf<String>()
     if (hasAnyMethodCall && assocSet.isNotEmpty()) {
